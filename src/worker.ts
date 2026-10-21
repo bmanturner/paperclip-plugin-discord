@@ -628,13 +628,14 @@ export async function enrichApprovalPayload(
   const failedIssueIds: string[] = [];
 
   try {
-    const approval = await fetchApprovalRecord(
+    const { record: approval, failure } = await fetchApprovalRecord(
       ctx,
       approvalId,
       companyId,
       opts.baseUrl,
       opts.apiKey,
     );
+    if (failure) degradedDetails.push(`approval record: ${failure}`);
     if (approval) {
       // The event payload is the record of what fired, so it wins on conflict.
       for (const [key, value] of Object.entries(approval.payload ?? {})) {
