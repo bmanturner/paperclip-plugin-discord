@@ -906,21 +906,10 @@ async function ingestInbound(
   if (mapping.entityType === "escalation") {
     // Route to escalation response
     const escalationCompanyId = mapping.companyId || "default";
-    let record = await ctx.state.get({
-      scopeKind: "company",
-      scopeId: escalationCompanyId,
-      stateKey: `escalation_${mapping.entityId}`,
-    }) as EscalationRecord | null;
-    // Backward-compat fallback: check "default" scope if company-scoped read returns null
-    if (!record && escalationCompanyId !== "default") {
-      record = await ctx.state.get({
-        scopeKind: "company",
-        scopeId: "default",
-        stateKey: `escalation_${mapping.entityId}`,
-      }) as EscalationRecord | null;
-    }
+    // Falls back to the legacy "default" scope, which newer hosts may refuse.
+    const record = await getEscalation(ctx, mapping.entityId, mapping.companyId || undefined);
 
-    // Two state reads happened above; nothing has been written yet.
+    // Up to two state reads happened above; nothing has been written yet.
     if (!isLive()) return "stale";
 
     if (record && record.status === "pending") {
