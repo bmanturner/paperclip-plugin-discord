@@ -3,8 +3,9 @@
  * Paperclip tasks, and the community liaison answers in the thread.
  *
  * Each configured forum channel is an intake queue. A new post (a forum thread)
- * is screened first (src/sensitive-screen.ts): security, safety, personal-data
- * and under-13 posts take the private route and never become a real task. Any
+ * is screened first (src/sensitive-screen.ts): safety, threat, under-13,
+ * harassment, security, account, personal-info and privacy posts take the
+ * private route (an approved fixed reply, or silence) and never become a real task. Any
  * other post files one task, owned by the liaison agent when public replies
  * are on (the owner agent otherwise). The liaison files the owner's triage
  * task from a fixed form (`discord_intake_triage`).
@@ -30,11 +31,13 @@
  */
 import { setTimeout as delay } from "node:timers/promises";
 import type { Issue, PluginContext, ToolResult } from "@paperclipai/plugin-sdk";
+import { DISCLOSURE_LINE } from "./approved-texts.js";
 import { INTAKE_DEFAULTS } from "./constants.js";
 import { CommunityOutbox, discordRequest, type DiscordResult } from "./community-outbox.js";
 import {
   ALWAYS_DRAFT_KINDS,
   isReplyKind,
+  isSlottedKind,
   isTemplateKind,
   renderTemplate,
   REPLY_KINDS,
@@ -80,7 +83,7 @@ import {
 import type { KillSwitch } from "./kill-switch.js";
 import { imitatedName } from "./lookalike-names.js";
 import { cleanOutboundText, OutboundLimiter, type OutboundLimits, type OutboundPolicy } from "./outbound-safety.js";
-import { screenSensitive, type SensitiveCategory } from "./sensitive-screen.js";
+import { screenSensitive, SENSITIVE_ROUTES, type SensitiveCategory } from "./sensitive-screen.js";
 import { stripInvisible, textHash } from "./text-safety.js";
 
 export type IntakeKind = "bug" | "feature";
@@ -158,9 +161,6 @@ export interface IntakeSettings {
   moderatorIds: ReadonlySet<string>;
   /** Template kinds that send on their own in templates mode. */
   templateKinds: ReadonlySet<TemplateKind>;
-  disclosureText: string;
-  safetyReplyText: string;
-  privateReplyText: string;
   allowedLinkHosts: readonly string[];
   /** Names community members must not imitate, besides the built-ins and the liaison's. */
   staffNames: readonly string[];
@@ -255,19 +255,6 @@ function templateKinds(value: unknown, errors: string[]): Set<TemplateKind> {
   return kinds;
 }
 
-/** A fixed text the bot posts must pass the same outbound safety as everything else. */
-function fixedText(value: unknown, field: string, fallback: string, hosts: readonly string[], errors: string[]): string {
-  const text = trimmedString(value) ?? fallback;
-  const cleaned = cleanOutboundText(text.replaceAll("{name}", "Assistant"), {
-    allowedLinkHosts: hosts,
-    taskPrefixes: [],
-    internalHosts: [],
-    guildId: null,
-  });
-  if (!cleaned.ok) errors.push(`${field} would be refused by the outbound filter: ${cleaned.reason}`);
-  return text;
-}
-
 /**
  * Read the intake settings out of the plugin config.
  *
@@ -337,13 +324,6 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
   if (approverIds.size === 0 && [...forums.values()].some((forum) => forum.publicReplyMode !== "off")) {
     errors.push("Public replies are on but intakeDraftApproverIds is empty, so nobody can approve a draft");
   }
-  const allowedLinkHosts = stringList(
-    config.intakeAllowedLinkHosts,
-    "intakeAllowedLinkHosts",
-    INTAKE_DEFAULTS.allowedLinkHosts,
-    errors,
-  ).map((host) => host.toLowerCase());
-
   return {
     settings: {
       forums,
@@ -359,28 +339,9 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
       approverIds,
       moderatorIds: snowflakeList(config.moderatorUserIds, "moderatorUserIds", errors),
       templateKinds: templateKinds(config.intakeTemplateKinds, errors),
-      disclosureText: fixedText(
-        config.intakeDisclosureText,
-        "intakeDisclosureText",
-        INTAKE_DEFAULTS.disclosureText,
-        allowedLinkHosts,
-        errors,
+      allowedLinkHosts: stringList(config.intakeAllowedLinkHosts, "intakeAllowedLinkHosts", [], errors).map((host) =>
+        host.toLowerCase(),
       ),
-      safetyReplyText: fixedText(
-        config.intakeSafetyReplyText,
-        "intakeSafetyReplyText",
-        INTAKE_DEFAULTS.safetyReplyText,
-        allowedLinkHosts,
-        errors,
-      ),
-      privateReplyText: fixedText(
-        config.intakePrivateReplyText,
-        "intakePrivateReplyText",
-        INTAKE_DEFAULTS.privateReplyText,
-        allowedLinkHosts,
-        errors,
-      ),
-      allowedLinkHosts,
       staffNames: stringList(config.intakeStaffNames, "intakeStaffNames", [], errors),
       wakeCooldownMs: limitValue(config.intakeWakeCooldownMinutes, INTAKE_DEFAULTS.wakeCooldownMinutes) * 60 * 1000,
       maxWakesPerThreadPerDay: limitValue(config.intakeMaxWakesPerThreadPerDay, INTAKE_DEFAULTS.maxWakesPerThreadPerDay),
@@ -428,12 +389,13 @@ export function buildTaskDescription(input: { kind: IntakeKind; link: string; li
   ].join("\n\n");
 }
 
-const CATEGORY_LABELS: Record<SensitiveCategory, string> = {
-  self_harm: "possible self-harm: follow up now",
-  minor: "the poster may be under 13",
-  security: "security report",
-  personal_data: "personal data or account request",
-};
+/** The staff alert for a routed post or message. */
+function routedAlert(category: SensitiveCategory, what: string, link: string): string {
+  const route = SENSITIVE_ROUTES[category];
+  const hide = route.hide ? " Moderators: please hide the post." : "";
+  const reply = route.reply ? "" : " The bot posts nothing in the thread for this kind of report.";
+  return `**Routed privately** (${route.label}): ${what} matched the sensitive-content screen. Nothing from it is stored in Paperclip, and the bot stays out of the thread.${hide}${reply} A person needs to follow up: ${link}`;
+}
 
 function documentLink(identifier: string | null, key: string): string | null {
   if (!identifier) return null;
@@ -1099,11 +1061,13 @@ export class ForumIntake {
       const stub = await this.ctx.issues.create({
         companyId: this.companyId,
         ...(forum.projectId ? { projectId: forum.projectId } : {}),
-        title: `Private report from Discord (${category === "self_harm" ? "safety" : category.replace("_", " ")})`,
+        title: `Private report from Discord (${SENSITIVE_ROUTES[category].title})`,
         description: [
-          `A new post in a Discord forum matched the sensitive-content screen (${CATEGORY_LABELS[category]}). It was routed privately: none of its content is stored in Paperclip, and no agent was told about it.`,
+          `A new post in a Discord forum matched the sensitive-content screen (${SENSITIVE_ROUTES[category].label}). It was routed privately: none of its content is stored in Paperclip, and no agent was told about it.`,
           "- Staff were alerted in the Discord staff channel, with a link to the thread.",
-          "- The poster got the fixed reply that points to the private route (unless public replies are off).",
+          SENSITIVE_ROUTES[category].reply
+            ? "- The poster got the approved fixed reply for this kind of report (unless public replies are off)."
+            : "- The bot posted nothing in the thread: this kind of report gets no public reply.",
           "- The thread is paused: the bot records nothing from it and the liaison cannot reply there. If this was a false alarm, a moderator can run `/community release` in Discord to file it as a normal report.",
           `Discord thread: ${link}`,
         ].join("\n"),
@@ -1119,10 +1083,7 @@ export class ForumIntake {
       });
     }
     await this.saveRecord(record);
-    await this.alertStaff(
-      `**Routed privately** (${CATEGORY_LABELS[category]}): a new ${KIND_LABELS[forum.kind].noun} in a Discord forum matched the sensitive-content screen. Nothing from it is stored in Paperclip, and the bot stays out of the thread. A person needs to follow up: ${link}`,
-      record,
-    );
+    await this.alertStaff(routedAlert(category, `a new ${KIND_LABELS[forum.kind].noun} in a Discord forum`, link), record);
     if (forum.publicReplyMode !== "off") await this.postFixedReply(record, category);
   }
 
@@ -1140,21 +1101,20 @@ export class ForumIntake {
     // Under-13 data is purged everywhere: drop what this person already wrote here.
     if (category === "minor" && authorId) await this.purgeMessages(record, null, authorId);
     const link = threadUrl(record.guildId, record.threadId);
-    await this.alertStaff(
-      `**Routed privately** (${CATEGORY_LABELS[category]}): a message in a Discord intake thread matched the sensitive-content screen. It was not stored, and the bot stays out of the thread from now on. A person needs to follow up: ${link}`,
-      record,
-    );
+    await this.alertStaff(routedAlert(category, "a message in a Discord intake thread", link), record);
     if (record.issueId) {
       await this.note(
         record.issueId,
-        `A message in the Discord thread was routed privately (${CATEGORY_LABELS[category]}). It was not stored. The thread is paused: nothing more is recorded here, and the liaison cannot reply there. Staff were alerted in Discord.`,
+        `A message in the Discord thread was routed privately (${SENSITIVE_ROUTES[category].label}). It was not stored. The thread is paused: nothing more is recorded here, and the liaison cannot reply there. Staff were alerted in Discord.`,
       );
     }
     if (forum && forum.publicReplyMode !== "off") await this.postFixedReply(record, category);
   }
 
+  /** The approved fixed reply for the route; harassment, doxxing and under-13 routes stay silent. */
   private async postFixedReply(record: IntakeThreadRecord, category: SensitiveCategory): Promise<void> {
-    const text = category === "self_harm" ? this.settings.safetyReplyText : this.settings.privateReplyText;
+    const text = SENSITIVE_ROUTES[category].reply;
+    if (!text) return;
     const sent = await this.postInThread(record, null, text, "private_route_reply");
     if (!sent.ok) {
       this.ctx.logger.error("Discord intake: the fixed private-route reply was not sent", {
@@ -1311,8 +1271,14 @@ export class ForumIntake {
     const hasSlots = slots !== undefined && slots !== null;
     if (freeText && hasSlots) return { error: "Give text or slots, not both." };
 
-    if (hasSlots || (forum.publicReplyMode === "templates" && isTemplateKind(kind) && action === "post")) {
-      if (!isTemplateKind(kind)) {
+    if (kind === "safety" && freeText) {
+      return {
+        error:
+          'Safety replies are fixed, approved wording: never write your own. Pass slots {"message": "self_harm"} or {"message": "threat"}. Nothing changed in Discord.',
+      };
+    }
+    if (hasSlots || kind === "safety" || (forum.publicReplyMode === "templates" && isTemplateKind(kind) && action === "post")) {
+      if (!isSlottedKind(kind)) {
         return { error: `"${kind}" has no template: write it as text (a person approves it). Template kinds: ${TEMPLATE_KINDS.join(", ")}.` };
       }
       if (freeText) {
@@ -1463,7 +1429,7 @@ export class ForumIntake {
           const entry = transcript.entries.find((e) => e.no === delivery.targetNo && e.role === "bot");
           if (!entry) return { error: `The bot's post #${delivery.targetNo} is no longer stored.` };
           // Keep the disclosure line the original post carried.
-          const disclosure = entry.text.startsWith(this.disclosure()) ? `${this.disclosure()}\n\n` : "";
+          const disclosure = entry.text.startsWith(`${DISCLOSURE_LINE}\n`) ? `${DISCLOSURE_LINE}\n` : "";
           const edited = await this.outbox.edit({
             channelId: record.threadId,
             messageId: entry.messageId,
@@ -1496,10 +1462,6 @@ export class ForumIntake {
     }
   }
 
-  private disclosure(name?: string): string {
-    return this.settings.disclosureText.replaceAll("{name}", name ?? this.liaisonNameCache ?? "the community assistant");
-  }
-
   private liaisonNameCache: string | null = null;
 
   /**
@@ -1526,7 +1488,7 @@ export class ForumIntake {
     }
     const told = new Set(record.disclosedTo ?? []);
     const newcomers = [...people].filter((id) => !told.has(id));
-    const full = newcomers.length ? `${this.disclosure()}\n\n${text}` : text;
+    const full = newcomers.length ? `${DISCLOSURE_LINE}\n${text}` : text;
     const sent = await this.outbox.send({
       channelId: record.threadId,
       text: full,
@@ -1790,6 +1752,7 @@ export class ForumIntake {
       }
     }
     await this.ctx.state.delete(this.scope(userKey(userId)));
+    await this.ctx.state.delete(this.scope(dmRedirectKey(userId)));
     report.problems = await this.verifyForgotten(userId, threadIds, removedTexts);
     report.verified = report.problems.length === 0;
     return report;
@@ -1798,6 +1761,7 @@ export class ForumIntake {
   private async verifyForgotten(userId: string, threadIds: string[], texts: string[]): Promise<string[]> {
     const problems: string[] = [];
     if (await this.ctx.state.get(this.scope(userKey(userId)))) problems.push("the user's thread index is still stored");
+    if (await this.ctx.state.get(this.scope(dmRedirectKey(userId)))) problems.push("the user's direct-message marker is still stored");
     const marker = `Discord user ID ${userId}`;
     const contains = (body: string) => body.includes(marker) || texts.some((t) => t.length >= 8 && body.includes(t));
     for (const threadId of threadIds) {
@@ -2303,6 +2267,11 @@ function threadKey(threadId: string): string {
 
 function transcriptKey(threadId: string): string {
   return `intake_transcript_${threadId}`;
+}
+
+/** Plugin state marking that a person has had the direct-message redirect (src/worker.ts). Holds a time, no content. */
+export function dmRedirectKey(userId: string): string {
+  return `dm_redirect_${userId}`;
 }
 
 function userKey(userId: string): string {

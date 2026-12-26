@@ -37,7 +37,9 @@ import { DISCORD_PUBLIC_KEY, verifyDiscordInteraction } from "./interaction-sign
 import { runIntelligenceScan, runBackfill } from "./intelligence.js";
 import { connectGateway, type GatewayHandle, type MessageCreateEvent } from "./gateway.js";
 import { isFreshDirectMessage, handleFreshDirectMessage } from "./direct-messages.js";
-import { ForumIntake, parseIntakeSettings, type IntakeSettings } from "./forum-intake.js";
+import { dmRedirectKey, ForumIntake, parseIntakeSettings, type IntakeSettings } from "./forum-intake.js";
+import { CommunityOutbox } from "./community-outbox.js";
+import { dmRedirect } from "./approved-texts.js";
 import { COMMUNITY_COMMAND, handleCommunityCommand, isCommunityCommand } from "./community-command.js";
 import { INTAKE_REPLY_TOOL, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
 import { KillSwitch } from "./kill-switch.js";
@@ -316,6 +318,8 @@ type DiscordRuntime = {
   backfillStarted: boolean;
   /** Forum intake, or null when no intake forum is configured. */
   intake: ForumIntake | null;
+  /** The intake settings `intake` runs with, or null when it is off. */
+  intakeSettings: IntakeSettings | null;
   /** The company's task identifier prefix (e.g. "FOG"), when known. */
   issuePrefix: string | null;
   defaultGuildId: string | null;
@@ -402,6 +406,11 @@ const refusedCompanies = new Set<string>();
 const DEDUP_TTL_MS = 5 * 60 * 1000;
 const seenEvents = new Map<string, number>();
 
+/** Community DM authors whose redirect is being decided, so two quick DMs never send twice. */
+const dmRedirectsInFlight = new Set<string>();
+/** Whether the community bot already warned that it can't answer DMs (no bug or feature forum). */
+let dmRedirectWarned = false;
+
 function setRuntimeHealth(health: DiscordRuntimeHealth): void {
   runtimeHealth = health;
 }
@@ -427,6 +436,8 @@ export function _resetRuntimeForTests(): void {
   ownerConfigJson = null;
   refusedCompanies.clear();
   seenEvents.clear();
+  dmRedirectsInFlight.clear();
+  dmRedirectWarned = false;
   runtimeHealth = {
     status: "degraded",
     message: "Waiting for company-scoped configuration from the host",
@@ -1228,6 +1239,13 @@ async function handleMessageCreate(
   // Intake threads belong to forum intake whatever the inbound setting says;
   // it applies its own bot, rate-limit and starter-message filtering.
   if (rt.intake && (await rt.intake.handleMessage(message))) return;
+  // The community bot reads nothing else: a DM gets the one-time redirect.
+  if (activeProfile === "community") {
+    if (!message.guild_id && !message.author.bot && !message.webhook_id) {
+      await redirectCommunityDirectMessage(ctx, rt, message);
+    }
+    return;
+  }
   if (rt.config.enableInbound === false) return;
   // Ignore bot messages
   if (message.author.bot) return;
@@ -1572,6 +1590,7 @@ async function bootstrapRuntime(
     await communityKillSwitch.load(ctx, companyId);
   }
   rt.intake = buildIntake(ctx, rt, intake.settings);
+  rt.intakeSettings = intake.settings;
 
   if (!reuseGateway) {
     // Voice rides this socket's adapter; it cannot outlive the connection it
@@ -1648,9 +1667,9 @@ async function bootstrapRuntime(
         {
           listenForMessages,
           includeMessageContent: listenForMessages,
-          // The community bot never takes direct messages: without the intent
-          // Discord delivers none.
-          listenForDirectMessages: listenForMessages && activeProfile === "full",
+          // The team bot answers a DM with command help; the community bot
+          // answers one with a one-time pointer to its forums.
+          listenForDirectMessages: listenForMessages,
           enableVoice: voiceEnabled,
           onThreadCreate: async (thread) => {
             await runtime?.intake?.handleThreadCreate(thread);
@@ -2136,6 +2155,88 @@ function buildIntake(
     companyId: rt.companyId,
     pluginId: activeProfile === "community" ? COMMUNITY_PLUGIN_ID : PLUGIN_ID,
   });
+}
+
+/** Plugin state marking that a community member has had the DM redirect. Holds no message content. */
+function dmRedirectStateKey(companyId: string, userId: string) {
+  return { scopeKind: "company" as const, scopeId: companyId, stateKey: dmRedirectKey(userId) };
+}
+
+/**
+ * Answer a person's direct message to the community bot with the approved
+ * pointer to the bug and feature forums, at most once per person, ever.
+ *
+ * The DM's content is never read, stored or logged. The reply goes through the
+ * same door as every other community message (kill switch, outbound safety,
+ * the intake's shared send budget, audit log), with the two forum mentions as
+ * the only mentions outbound safety keeps.
+ *
+ * The person is marked in plugin state BEFORE the send and unmarked if the send
+ * is refused or fails: a crash or a lost reply can at worst leave someone
+ * without the redirect, never send it twice. A refused send (stopped bot,
+ * budget) unmarks, so the person gets it the next time they write.
+ */
+async function redirectCommunityDirectMessage(
+  ctx: PluginContext,
+  rt: DiscordRuntime,
+  message: MessageCreateEvent,
+): Promise<void> {
+  const forums = rt.intakeSettings ? [...rt.intakeSettings.forums.values()] : [];
+  const bug = forums.find((forum) => forum.kind === "bug");
+  const feature = forums.find((forum) => forum.kind === "feature");
+  if (!rt.intakeSettings || !rt.intake || !bug || !feature) {
+    if (!dmRedirectWarned) {
+      dmRedirectWarned = true;
+      ctx.logger.warn(
+        "Discord community bot: direct messages go unanswered until both a bug forum and a feature forum are configured for intake",
+        { bugForum: Boolean(bug), featureForum: Boolean(feature) },
+      );
+    }
+    return;
+  }
+
+  const userId = message.author.id;
+  if (dmRedirectsInFlight.has(userId)) return;
+  dmRedirectsInFlight.add(userId);
+  const key = dmRedirectStateKey(rt.companyId, userId);
+  try {
+    if (await ctx.state.get(key)) return;
+    const outbox = new CommunityOutbox({
+      ctx,
+      companyId: rt.companyId,
+      token: rt.token,
+      killSwitch: communityKillSwitch,
+      policy: {
+        allowedLinkHosts: rt.intakeSettings.allowedLinkHosts,
+        taskPrefixes: rt.issuePrefix ? [rt.issuePrefix] : [],
+        internalHosts: hostOf(rt.baseUrl),
+        guildId: rt.defaultGuildId ?? null,
+        channelMentions: [bug.channelId, feature.channelId],
+      },
+      // One budget with every other community send.
+      limiter: rt.intake.outbox.limiter,
+    });
+    // Stopped or unsure: nothing to send, so nothing to mark.
+    if (outbox.blocked()) return;
+    await ctx.state.set(key, { at: new Date().toISOString() });
+    const sent = await outbox.send({
+      channelId: message.channel_id,
+      text: dmRedirect(`<#${bug.channelId}>`, `<#${feature.channelId}>`),
+      kind: "dm_redirect",
+      exact: true,
+    });
+    if (!sent.ok) {
+      await ctx.state.delete(key);
+      ctx.logger.warn("Discord community bot: the direct message redirect was not sent", {
+        userId,
+        reason: sent.reason,
+      });
+    }
+  } catch (err) {
+    ctx.logger.warn("Discord community bot: could not handle a direct message", { userId, error: summarizeError(err) });
+  } finally {
+    dmRedirectsInFlight.delete(userId);
+  }
 }
 
 /** The Paperclip host: always internal to forum intake's link filter. */

@@ -22,7 +22,10 @@ export const INTAKE_REPLY_TOOL = {
         description: "What the reply is. Required for post and correct.",
       },
       text: { type: "string", description: "Free text, for kinds without a template or outside templates mode" },
-      slots: { type: "object", description: "Fixed template slots for welcome, logged, missing_details, status and duplicate" },
+      slots: {
+        type: "object",
+        description: "Fixed slots for missing_details, status, duplicate and safety (welcome and logged take none)",
+      },
       tag: {
         type: "string",
         description: "Forum tag to set on the thread, one of the configured intake tags. Replaces the thread's previous intake tag.",
