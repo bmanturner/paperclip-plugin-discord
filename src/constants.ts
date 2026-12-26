@@ -74,6 +74,51 @@ export const INTAKE_DEFAULTS = {
   maxBotRepliesInARow: 3,
 } as const;
 
+/**
+ * What the community install (src/profile.ts) works out for itself when its
+ * settings are left empty (src/community-setup.ts). Public replies stay off by
+ * default: `INTAKE_DEFAULTS.publicReplyMode`.
+ */
+export const COMMUNITY_DEFAULTS = {
+  /** The only agent that may reply in intake threads when `intakeLiaisonAgent` is empty. */
+  liaisonAgent: "Apron Card",
+  /** Names members must not imitate when `intakeStaffNames` is empty. The server owner's names are always added. */
+  staffNames: ["Brendan", "PhelpsGG", "Flippd"] as readonly string[],
+  /** Forum channels (type 15) found by name, case-insensitively, or created, when `intakeForums` is empty. */
+  forumNames: { bug: "bug-reports", feature: "feature-requests" },
+  /** Private text channel found by name or created when `intakeStaffChannelId` is empty. */
+  staffChannelName: "liaison-drafts",
+} as const;
+
+/** Discord permission bits the community bot uses (https://discord.com/developers/docs/topics/permissions). */
+export const DISCORD_PERMISSION = {
+  ADMINISTRATOR: 1n << 3n,
+  MANAGE_CHANNELS: 1n << 4n,
+  VIEW_CHANNEL: 1n << 10n,
+  SEND_MESSAGES: 1n << 11n,
+  READ_MESSAGE_HISTORY: 1n << 16n,
+  MANAGE_THREADS: 1n << 34n,
+  SEND_MESSAGES_IN_THREADS: 1n << 38n,
+} as const;
+
+/**
+ * Permissions the community bot asks for in its invite link: 292057844752.
+ *
+ * View Channel, Send Messages, Send Messages in Threads and Read Message
+ * History to read forum posts and answer in their threads and the staff
+ * channel; Manage Threads to set forum tags and reopen threads; Manage
+ * Channels to create the intake forums, their tags and the private staff
+ * channel. Nothing it sends carries an embed, so no Embed Links.
+ */
+export const COMMUNITY_BOT_PERMISSIONS = (
+  DISCORD_PERMISSION.VIEW_CHANNEL |
+  DISCORD_PERMISSION.SEND_MESSAGES |
+  DISCORD_PERMISSION.SEND_MESSAGES_IN_THREADS |
+  DISCORD_PERMISSION.READ_MESSAGE_HISTORY |
+  DISCORD_PERMISSION.MANAGE_THREADS |
+  DISCORD_PERMISSION.MANAGE_CHANNELS
+).toString();
+
 export const DISCORD_API_BASE = "https://discord.com/api/v10";
 
 export const COLORS = {

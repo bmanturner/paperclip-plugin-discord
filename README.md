@@ -122,7 +122,7 @@ This is that plugin.
 - Task comments and task status never reach Discord. Only the liaison can answer in the thread or set its forum tag, with the `discord_intake_reply` tool. Public replies are **off by default**; a person approves anything the bot can't send on its own (see [the public-reply rule](#the-public-reply-rule))
 - Everything the bot sends passes the same outbound safety, staff channels included, and a moderator can stop it instantly with `/community stop`
 - Community members never get Paperclip access. Bot and webhook messages are ignored, posts and replies are rate-limited per user, and only the reporter and moderators can wake the liaison
-- Off unless `intakeForums` lists at least one forum. Setup: [Forum intake setup](#forum-intake-setup)
+- Off unless `intakeForums` lists at least one forum. The [community bot](#community-install-public-servers) finds or creates its forums itself. Setup: [Forum intake setup](#forum-intake-setup)
 
 ### Daily digest
 - Configurable digest summaries posted to your Discord channels
@@ -200,10 +200,34 @@ The repository also builds a second, stripped-down plugin for a bot that sits on
 - It runs [forum intake](#forum-intake-community-bug-reports-and-feature-requests), the `discord_intake_reply` and `discord_intake_triage` tools, the draft buttons and the moderators' `/community` command, nothing else.
 - `/community` is its only slash command (it replaces any others registered in its server). It has no other buttons, notifications, digests, escalations, reply routing, ACP, workflows, handoffs, discussions, watches, custom commands, intelligence scans, media pipeline or voice, and no interactions webhook. Its settings can't turn any of these on.
 - It has a [kill switch](#the-kill-switch) under every request it makes to Discord.
-- It doesn't ask for the direct-messages intent, so Discord doesn't deliver DMs to it, and it never answers one.
+- It answers a person's first direct message, once ever, with a pointer to the bug and feature forums, and never reads or stores the DM.
 - It doesn't use a Paperclip board API key.
 
-To install it, build this repository (`npm install && npm run build`), then install the **`community/`** directory as a plugin from a local path, for example in Paperclip's plugin settings or with `{"localPath": "/path/to/paperclip-plugin-discord/community"}`. Its settings are the bot token, the server ID (`defaultGuildId`), `moderatorUserIds` and the `intake*` settings.
+To set it up:
+
+1. Create a Discord application and bot for it, copy the bot token, and turn on the **MESSAGE CONTENT** privileged intent.
+2. Invite the bot to your server with the `bot` and `applications.commands` scopes and the permissions integer **`292057844752`** (View Channel, Send Messages, Send Messages in Threads, Read Message History, Manage Threads, Manage Channels).
+3. In Paperclip, store the token as a company secret.
+4. Build this repository (`npm install && npm run build`), then install the **`community/`** directory as a plugin from a local path, for example in Paperclip's plugin settings or with `{"localPath": "/path/to/paperclip-plugin-discord/community"}`.
+5. Pick the token secret in **Discord Bot Token** (`discordBotTokenRef`). That is the only required setting.
+
+Everything else works itself out when the bot starts, reconnects or is resumed with `/community resume`. A setting you fill in always wins. Left empty:
+
+| Setting | When left empty |
+|---------|-----------------|
+| `defaultGuildId` | The one server the bot is in. If it's in none, plugin health shows an invite link with the right scopes and permissions, and the bot sets itself up as soon as it joins a server. If it's in several, plugin health lists them and asks you to pick one here. |
+| `moderatorUserIds` | The server owner is the only moderator. |
+| `intakeDraftApproverIds` | The moderators approve drafts. |
+| `intakeForums` | The forum channels named `bug-reports` (bug reports) and `feature-requests` (feature requests), any letter case. A missing one is created. Forums need a Community server (Server Settings → Enable Community); if the bot can't create one, plugin health says why and intake stays off for that kind. |
+| `intakeStaffChannelId` | The text channel `liaison-drafts`. If it's missing, the bot creates it private: only the bot, the moderators and the approvers can see it. If one exists that `@everyone` can see, the bot won't use it, says so in plugin health, and public replies stay off. Drafts and sensitive-content alerts go here. |
+| `intakeLiaisonAgent` | Apron Card is the only agent that may reply in forum threads. |
+| `intakeOwnerAgent` | Skillshot triages new posts. |
+| `intakePublicReplyMode` | `off`: nothing the liaison writes reaches Discord. |
+| `intakeStaffNames` | Brendan, PhelpsGG and Flippd. The server owner's username and display name are always added. |
+| `intakePrivateAlertChannelId` | Sensitive-content alerts go to the staff channel only. |
+| `intakeProjectId` | Tasks are filed without a project. |
+| `intakeAllowedLinkHosts` | The liaison's replies can't link anywhere but threads on your server. |
+| Limits (`intakeMax*`, `intakeWake*`) | The default shown in the settings form. |
 
 ## Troubleshooting: confirm your Paperclip host
 

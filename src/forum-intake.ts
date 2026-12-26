@@ -255,6 +255,16 @@ function templateKinds(value: unknown, errors: string[]): Set<TemplateKind> {
   return kinds;
 }
 
+export interface IntakeParseOptions {
+  /**
+   * The community install fills an empty staff channel and approver list in at
+   * runtime (src/community-setup.ts), so validation passes this and leaving
+   * them empty is no error. The runtime parses the filled-in config without
+   * it: whatever setup could not fill still turns public replies off.
+   */
+  discoverable?: boolean;
+}
+
 /**
  * Read the intake settings out of the plugin config.
  *
@@ -262,7 +272,10 @@ function templateKinds(value: unknown, errors: string[]): Set<TemplateKind> {
  * entries are reported in `errors` and left out, so a typo in one entry never
  * takes the others down.
  */
-export function parseIntakeSettings(config: Record<string, unknown>): {
+export function parseIntakeSettings(
+  config: Record<string, unknown>,
+  options: IntakeParseOptions = {},
+): {
   settings: IntakeSettings | null;
   errors: string[];
 } {
@@ -303,7 +316,7 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
       );
       publicReplyMode = "off";
     }
-    if (publicReplyMode !== "off" && !staffChannelId) {
+    if (publicReplyMode !== "off" && !staffChannelId && !options.discoverable) {
       errors.push(
         `intakeForums[${index}] sets public replies to ${publicReplyMode} but no staff channel is set for drafts; set intakeStaffChannelId`,
       );
@@ -321,7 +334,11 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
   if (forums.size === 0) return { settings: null, errors };
 
   const approverIds = snowflakeList(config.intakeDraftApproverIds, "intakeDraftApproverIds", errors);
-  if (approverIds.size === 0 && [...forums.values()].some((forum) => forum.publicReplyMode !== "off")) {
+  if (
+    approverIds.size === 0 &&
+    !options.discoverable &&
+    [...forums.values()].some((forum) => forum.publicReplyMode !== "off")
+  ) {
     errors.push("Public replies are on but intakeDraftApproverIds is empty, so nobody can approve a draft");
   }
   return {

@@ -39,6 +39,7 @@ import { connectGateway, type GatewayHandle, type MessageCreateEvent } from "./g
 import { isFreshDirectMessage, handleFreshDirectMessage } from "./direct-messages.js";
 import { dmRedirectKey, ForumIntake, parseIntakeSettings, type IntakeSettings } from "./forum-intake.js";
 import { CommunityOutbox } from "./community-outbox.js";
+import { resolveCommunitySetup, withCommunityDefaults } from "./community-setup.js";
 import { dmRedirect } from "./approved-texts.js";
 import { COMMUNITY_COMMAND, handleCommunityCommand, isCommunityCommand } from "./community-command.js";
 import { INTAKE_REPLY_TOOL, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
@@ -320,6 +321,19 @@ type DiscordRuntime = {
   intake: ForumIntake | null;
   /** The intake settings `intake` runs with, or null when it is off. */
   intakeSettings: IntakeSettings | null;
+  /**
+   * The stored config before the community install filled in its empty
+   * settings (src/community-setup.ts); `config` is the filled-in one. A later
+   * setup starts from this, so nothing it found counts as set by the operator.
+   * Equal to `config` on the team install.
+   */
+  storedConfig: DiscordConfig;
+  /** Community install: the connection's first READY follows the setup that just ran, so it skips its own. */
+  communitySetupFresh: boolean;
+  /** Community install: the bot was in no server at the last setup, so joining one runs setup again. */
+  communityAwaitingGuild: boolean;
+  /** Community install: what the last setup could not work out, reported through plugin health. */
+  communitySetupErrors: string[];
   /** The company's task identifier prefix (e.g. "FOG"), when known. */
   issuePrefix: string | null;
   defaultGuildId: string | null;
@@ -1529,11 +1543,18 @@ async function bootstrapRuntime(
   }
 
   const baseUrl = config.paperclipBaseUrl || "http://localhost:3100";
-  const defaultGuildId = normalizeDiscordId(config.defaultGuildId);
-  const intake = parseIntakeSettings(config as unknown as Record<string, unknown>);
-  for (const error of intake.errors) {
-    ctx.logger.warn(`Discord forum intake: ${error}`, { companyId });
+  // Read the kill switch before anything can send; until then it stays closed.
+  // Community setup below may create channels, so it reads the state first.
+  if (communityKillSwitch && communityKillSwitch.current === "unknown") {
+    await communityKillSwitch.load(ctx, companyId);
   }
+  // The community install works out its empty settings (src/community-setup.ts)
+  // before anything uses them: intake, moderators and the server all come from
+  // the result, so on a first start nothing acts until it returns.
+  const setup = activeProfile === "community" ? await resolveCommunitySetup(ctx, token, config) : null;
+  const resolvedConfig = setup?.config ?? config;
+  const defaultGuildId = normalizeDiscordId(resolvedConfig.defaultGuildId);
+  const intake = parseIntake(ctx, companyId, resolvedConfig);
   const listenForMessages = gatewayNeedsMessages(config, intake.settings);
   const voiceEnv = activeProfile === "full" ? readVoiceEnv() : null;
   const voiceEnabled = voiceEnv !== null;
@@ -1554,7 +1575,11 @@ async function bootstrapRuntime(
   // callbacks observe the new configuration immediately.
   const rt: DiscordRuntime = existing ?? ({} as DiscordRuntime);
   rt.companyId = companyId;
-  rt.config = config;
+  rt.config = resolvedConfig;
+  rt.storedConfig = config;
+  rt.communitySetupFresh = Boolean(setup) && !reuseGateway;
+  rt.communityAwaitingGuild = setup?.awaitingGuild ?? false;
+  rt.communitySetupErrors = setup?.errors ?? [];
   rt.token = token;
   rt.tokenSecretId = normalizeSecretRefId(config.discordBotTokenRef) ?? "";
   rt.paperclipBoardApiKey = paperclipBoardApiKey;
@@ -1568,7 +1593,7 @@ async function bootstrapRuntime(
     paperclipBoardApiKey,
     defaultChannelId,
     pluginCtx: ctx,
-    moderatorUserIds: new Set(normalizeDiscordIdList(config.moderatorUserIds)),
+    moderatorUserIds: new Set(normalizeDiscordIdList(resolvedConfig.moderatorUserIds)),
   };
   rt.adapter = new DiscordAdapter(ctx, token);
   rt.defaultGuildId = defaultGuildId;
@@ -1585,10 +1610,6 @@ async function bootstrapRuntime(
   rt.listenForMessages = listenForMessages;
   rt.voiceEnabled = voiceEnabled;
   rt.voice = rt.voice ?? null;
-  // Read the kill switch before anything can send; until then it stays closed.
-  if (communityKillSwitch && communityKillSwitch.current === "unknown") {
-    await communityKillSwitch.load(ctx, companyId);
-  }
   rt.intake = buildIntake(ctx, rt, intake.settings);
   rt.intakeSettings = intake.settings;
 
@@ -1611,33 +1632,7 @@ async function bootstrapRuntime(
   // Publish before the network work: gateway callbacks read the module runtime.
   runtime = rt;
 
-  if (defaultGuildId) {
-    // Registration overwrites the guild's whole command list, so with commands
-    // off this clears any registered earlier: Discord stops offering them.
-    const commandsOn = config.enableCommands !== false;
-    try {
-      const appId = await getApplicationId(ctx, token);
-      if (appId) {
-        const registered = await registerSlashCommands(
-          ctx,
-          token,
-          appId,
-          defaultGuildId,
-          // The community bot has exactly one command: the moderators' /community.
-          activeProfile === "community" ? [COMMUNITY_COMMAND] : commandsOn ? SLASH_COMMANDS : [],
-        );
-        if (registered) {
-          ctx.logger.info(
-            activeProfile === "community" || commandsOn
-              ? "Slash commands registered with Discord"
-              : "Slash commands cleared from Discord",
-          );
-        }
-      }
-    } catch (err) {
-      ctx.logger.warn("Discord slash command registration failed", { error: summarizeError(err, [token]) });
-    }
-  }
+  await registerGuildCommands(ctx, rt);
 
   if (!reuseGateway) {
     try {
@@ -1690,6 +1685,29 @@ async function bootstrapRuntime(
                 await runtime?.intake?.handleMessageDelete(event);
               }
             : undefined,
+          // The community install works its settings out again whenever the
+          // gateway identifies anew, and when it joins a server while in none.
+          onReady:
+            activeProfile === "community"
+              ? async () => {
+                  const current = runtime;
+                  if (!current) return;
+                  if (current.communitySetupFresh) {
+                    current.communitySetupFresh = false;
+                    return;
+                  }
+                  await refreshCommunitySetup(ctx, current);
+                }
+              : undefined,
+          onGuildCreate:
+            activeProfile === "community"
+              ? async () => {
+                  const current = runtime;
+                  if (!current?.communityAwaitingGuild) return;
+                  current.communityAwaitingGuild = false;
+                  await refreshCommunitySetup(ctx, current);
+                }
+              : undefined,
           // Fatal close codes and identify-budget exhaustion stop the gateway
           // permanently; report it through plugin health instead of running
           // silently without realtime Discord connectivity.
@@ -1719,6 +1737,7 @@ async function bootstrapRuntime(
   if (runtimeHealth.status !== "ok") {
     setRuntimeHealth({ status: "ok" });
   }
+  refreshCommunitySetupHealth(rt);
 
   await startVoiceIfConfigured(ctx, rt, voiceEnv);
   // The reset above cleared health wholesale. Voice's own notes are not the
@@ -2108,6 +2127,12 @@ async function routeInteraction(
         killSwitch: communityKillSwitch,
         intake: rt.intake,
         moderatorIds: rt.cmdCtx.moderatorUserIds,
+        // Channels the stopped bot could not create get created now, without a settings save.
+        onResumed: () => {
+          refreshCommunitySetup(ctx, rt).catch((err) => {
+            ctx.logger.warn("Discord community bot: setup after /community resume failed", { error: summarizeError(err) });
+          });
+        },
       },
       interaction,
     );
@@ -2154,6 +2179,96 @@ function buildIntake(
     ...shared,
     companyId: rt.companyId,
     pluginId: activeProfile === "community" ? COMMUNITY_PLUGIN_ID : PLUGIN_ID,
+  });
+}
+
+/** Read the intake settings, logging what is wrong with them. */
+function parseIntake(ctx: PluginContext, companyId: string, config: DiscordConfig) {
+  const intake = parseIntakeSettings(config as unknown as Record<string, unknown>);
+  for (const error of intake.errors) {
+    ctx.logger.warn(`Discord forum intake: ${error}`, { companyId });
+  }
+  return intake;
+}
+
+/**
+ * Register the bot's slash commands in its server. Registration overwrites the
+ * guild's whole command list, so with commands off this clears any registered
+ * earlier: Discord stops offering them.
+ */
+async function registerGuildCommands(ctx: PluginContext, rt: DiscordRuntime): Promise<void> {
+  if (!rt.defaultGuildId) return;
+  const commandsOn = rt.config.enableCommands !== false;
+  try {
+    const appId = await getApplicationId(ctx, rt.token);
+    if (!appId) return;
+    const registered = await registerSlashCommands(
+      ctx,
+      rt.token,
+      appId,
+      rt.defaultGuildId,
+      // The community bot has exactly one command: the moderators' /community.
+      activeProfile === "community" ? [COMMUNITY_COMMAND] : commandsOn ? SLASH_COMMANDS : [],
+    );
+    if (registered) {
+      ctx.logger.info(
+        activeProfile === "community" || commandsOn
+          ? "Slash commands registered with Discord"
+          : "Slash commands cleared from Discord",
+      );
+    }
+  } catch (err) {
+    ctx.logger.warn("Discord slash command registration failed", { error: summarizeError(err, [rt.token]) });
+  }
+}
+
+/** Health issue code for community settings that setup could not work out. */
+const COMMUNITY_SETUP_ISSUE = "discord-community-setup";
+
+/**
+ * Report what the community install's setup could not work out (an invite
+ * link, servers to choose from, a refused staff channel), and clear the report
+ * once setup succeeds. Any other degradation outranks it and is left alone.
+ */
+function refreshCommunitySetupHealth(rt: DiscordRuntime): void {
+  const issue = (runtimeHealth.details as { issue?: unknown } | undefined)?.issue;
+  const current = issue === COMMUNITY_SETUP_ISSUE;
+  if (runtimeHealth.status !== "ok" && !current) return;
+  if (rt.communitySetupErrors.length > 0) {
+    degradeHealth(
+      `[${COMMUNITY_PLUGIN_ID}] setup is incomplete: ${rt.communitySetupErrors.join(" ")}`,
+      COMMUNITY_SETUP_ISSUE,
+      { companyId: rt.companyId, errors: rt.communitySetupErrors },
+    );
+  } else if (current) {
+    setRuntimeHealth({ status: "ok" });
+  }
+}
+
+/**
+ * Work the community install's empty settings out again (READY, a server
+ * joined while the bot was in none, or /community resume, since a stopped bot
+ * creates no channels). Queued with configuration deliveries so
+ * the two never interleave; the running intake keeps its settings, and its
+ * rate-limit budget, until the new ones are ready.
+ */
+async function refreshCommunitySetup(ctx: PluginContext, rt: DiscordRuntime): Promise<void> {
+  await queueBootstrap(async () => {
+    if (runtime !== rt) return;
+    const setup = await resolveCommunitySetup(ctx, rt.token, rt.storedConfig);
+    if (runtime !== rt) return;
+    rt.config = setup.config;
+    rt.communityAwaitingGuild = setup.awaitingGuild;
+    rt.communitySetupErrors = setup.errors;
+    const previousGuildId = rt.defaultGuildId;
+    rt.defaultGuildId = normalizeDiscordId(setup.config.defaultGuildId);
+    rt.cmdCtx = { ...rt.cmdCtx, moderatorUserIds: new Set(normalizeDiscordIdList(setup.config.moderatorUserIds)) };
+    const intake = parseIntake(ctx, rt.companyId, setup.config);
+    rt.intake = buildIntake(ctx, rt, intake.settings);
+    rt.intakeSettings = intake.settings;
+    // /community is already registered in a server it has not left.
+    if (rt.defaultGuildId !== previousGuildId) await registerGuildCommands(ctx, rt);
+    refreshCommunitySetupHealth(rt);
   });
 }
 
@@ -2251,6 +2366,9 @@ function hostOf(baseUrl: string): string[] {
 /** Whether this configuration needs the message-carrying gateway intents. */
 function gatewayNeedsMessages(config: DiscordConfig, intake: IntakeSettings | null): boolean {
   return (
+    // Intents are fixed at identify, and community setup on a later READY can
+    // turn intake on, so the community bot always listens.
+    activeProfile === "community" ||
     intake !== null ||
     config.enableInbound !== false ||
     config.enableMediaPipeline === true ||
@@ -3434,10 +3552,12 @@ const plugin = definePlugin({
     if (!isUsableSecretRef(config.discordBotTokenRef)) {
       return { ok: false, errors: [`[${PLUGIN_ID}] discordBotTokenRef is required`] };
     }
+    // The community install posts nowhere but intake threads, so it has no default channel.
     if (
-      !config.defaultChannelId ||
-      typeof config.defaultChannelId !== "string" ||
-      !config.defaultChannelId.trim()
+      activeProfile === "full" &&
+      (!config.defaultChannelId ||
+        typeof config.defaultChannelId !== "string" ||
+        !config.defaultChannelId.trim())
     ) {
       return { ok: false, errors: [`[${PLUGIN_ID}] defaultChannelId is required`] };
     }
@@ -3467,7 +3587,13 @@ const plugin = definePlugin({
     if (allowlistErrors.length) {
       return { ok: false, errors: allowlistErrors.map((error) => `[${PLUGIN_ID}] ${error}`) };
     }
-    const intakeErrors = parseIntakeSettings(config).errors;
+    // The community install fills its empty settings in at runtime, so their
+    // absence is no error here; what it can't fill still fails closed there.
+    const intakeErrors = (
+      activeProfile === "community"
+        ? parseIntakeSettings(withCommunityDefaults(config), { discoverable: true })
+        : parseIntakeSettings(config)
+    ).errors;
     if (intakeErrors.length) {
       return { ok: false, errors: intakeErrors.map((error) => `[${PLUGIN_ID}] ${error}`) };
     }
