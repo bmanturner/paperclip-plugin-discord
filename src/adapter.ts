@@ -1,6 +1,5 @@
 import type { PluginContext } from "@paperclipai/plugin-sdk";
-import type { DiscordEmbed, DiscordComponent, DiscordMessage } from "./discord-api.js";
-import { DISCORD_API_BASE } from "./constants.js";
+import { discordFetch, type DiscordEmbed, type DiscordComponent, type DiscordMessage } from "./discord-api.js";
 import { withRetry } from "./retry.js";
 
 export interface PlatformAdapter {
@@ -29,17 +28,11 @@ export class DiscordAdapter implements PlatformAdapter {
   async sendText(channelId: string, text: string): Promise<string | null> {
     try {
       const response = await withRetry(() =>
-        this.ctx.http.fetch(
-          `${DISCORD_API_BASE}/channels/${channelId}/messages`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bot ${this.token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ content: text }),
-          },
-        ),
+        // Through discordFetch, so the community kill switch's gate covers it.
+        discordFetch(this.ctx, this.token, `/channels/${channelId}/messages`, {
+          method: "POST",
+          body: { content: text },
+        }),
       );
 
       if (!response.ok) {
@@ -69,17 +62,10 @@ export class DiscordAdapter implements PlatformAdapter {
   ): Promise<string | null> {
     try {
       const response = await withRetry(() =>
-        this.ctx.http.fetch(
-          `${DISCORD_API_BASE}/channels/${channelId}/messages`,
-          {
-            method: "POST",
-            headers: {
-              Authorization: `Bot ${this.token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({ embeds, components }),
-          },
-        ),
+        discordFetch(this.ctx, this.token, `/channels/${channelId}/messages`, {
+          method: "POST",
+          body: { embeds, components },
+        }),
       );
 
       if (!response.ok) {
@@ -109,21 +95,14 @@ export class DiscordAdapter implements PlatformAdapter {
   ): Promise<boolean> {
     try {
       const response = await withRetry(() =>
-        this.ctx.http.fetch(
-          `${DISCORD_API_BASE}/channels/${channelId}/messages/${messageId}`,
-          {
-            method: "PATCH",
-            headers: {
-              Authorization: `Bot ${this.token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              content: message.content,
-              embeds: message.embeds,
-              components: message.components,
-            }),
+        discordFetch(this.ctx, this.token, `/channels/${channelId}/messages/${messageId}`, {
+          method: "PATCH",
+          body: {
+            content: message.content,
+            embeds: message.embeds,
+            components: message.components,
           },
-        ),
+        }),
       );
 
       if (!response.ok) {

@@ -14,6 +14,7 @@ import {
   getApplicationId,
   registerSlashCommands,
   respondToInteraction,
+  setDiscordSendGate,
   type DiscordEmbed,
   type DiscordComponent,
 } from "./discord-api.js";
@@ -37,6 +38,9 @@ import { runIntelligenceScan, runBackfill } from "./intelligence.js";
 import { connectGateway, type GatewayHandle, type MessageCreateEvent } from "./gateway.js";
 import { isFreshDirectMessage, handleFreshDirectMessage } from "./direct-messages.js";
 import { ForumIntake, parseIntakeSettings, type IntakeSettings } from "./forum-intake.js";
+import { COMMUNITY_COMMAND, handleCommunityCommand, isCommunityCommand } from "./community-command.js";
+import { INTAKE_REPLY_TOOL, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
+import { KillSwitch } from "./kill-switch.js";
 import {
   handleAcpOutput,
   routeMessageToAgent,
@@ -155,7 +159,7 @@ type DiscordConfig = {
   intakeProjectId?: string;
   intakeOwnerAgent?: string;
   intakeLiaisonAgent?: string;
-  intakePublicReplyMode?: "off" | "draft" | "live";
+  intakePublicReplyMode?: "off" | "draft" | "templates" | "live";
   intakeTags?: string[];
   intakeCreateMissingTags?: boolean;
   intakeMaxPostsPerUserPerHour?: number;
@@ -312,6 +316,8 @@ type DiscordRuntime = {
   backfillStarted: boolean;
   /** Forum intake, or null when no intake forum is configured. */
   intake: ForumIntake | null;
+  /** The company's task identifier prefix (e.g. "FOG"), when known. */
+  issuePrefix: string | null;
   defaultGuildId: string | null;
   defaultChannelId: string;
   approvalsChannelId: string | null;
@@ -340,9 +346,18 @@ const rootAsyncScope = new AsyncResource("discord-gateway-root");
 /** Which build this worker runs as; the community entrypoint switches it before setup(). */
 let activeProfile: PluginProfile = "full";
 
+/**
+ * The community install's kill switch. Its gate sits under every Discord
+ * request from the moment the profile is chosen, and starts closed: nothing
+ * is sent until the saved state says the bot is running.
+ */
+let communityKillSwitch: KillSwitch | null = null;
+
 /** Run this worker as the given profile. Call before the host starts the worker. */
 export function usePluginProfile(profile: PluginProfile): void {
   activeProfile = profile;
+  communityKillSwitch = profile === "community" ? new KillSwitch() : null;
+  setDiscordSendGate(communityKillSwitch?.gate ?? null);
 }
 
 let runtime: DiscordRuntime | null = null;
@@ -403,6 +418,8 @@ function degradeHealth(message: string, issue: string, details?: Record<string, 
 export function _resetRuntimeForTests(): void {
   runtime = null;
   activeProfile = "full";
+  communityKillSwitch = null;
+  setDiscordSendGate(null);
   _pluginCtx = null;
   bootstrapQueue = Promise.resolve();
   lastScopedConfigError = null;
@@ -1524,10 +1541,8 @@ async function bootstrapRuntime(
   rt.tokenSecretId = normalizeSecretRefId(config.discordBotTokenRef) ?? "";
   rt.paperclipBoardApiKey = paperclipBoardApiKey;
   rt.baseUrl = baseUrl;
-  rt.linkBaseUrl = buildLinkBaseUrl(
-    baseUrl,
-    await resolveCompanyIssuePrefix(ctx, companyId, baseUrl, paperclipBoardApiKey),
-  );
+  rt.issuePrefix = await resolveCompanyIssuePrefix(ctx, companyId, baseUrl, paperclipBoardApiKey);
+  rt.linkBaseUrl = buildLinkBaseUrl(baseUrl, rt.issuePrefix);
   rt.cmdCtx = {
     baseUrl,
     companyId,
@@ -1552,6 +1567,10 @@ async function bootstrapRuntime(
   rt.listenForMessages = listenForMessages;
   rt.voiceEnabled = voiceEnabled;
   rt.voice = rt.voice ?? null;
+  // Read the kill switch before anything can send; until then it stays closed.
+  if (communityKillSwitch && communityKillSwitch.current === "unknown") {
+    await communityKillSwitch.load(ctx, companyId);
+  }
   rt.intake = buildIntake(ctx, rt, intake.settings);
 
   if (!reuseGateway) {
@@ -1585,10 +1604,15 @@ async function bootstrapRuntime(
           token,
           appId,
           defaultGuildId,
-          commandsOn ? SLASH_COMMANDS : [],
+          // The community bot has exactly one command: the moderators' /community.
+          activeProfile === "community" ? [COMMUNITY_COMMAND] : commandsOn ? SLASH_COMMANDS : [],
         );
         if (registered) {
-          ctx.logger.info(commandsOn ? "Slash commands registered with Discord" : "Slash commands cleared from Discord");
+          ctx.logger.info(
+            activeProfile === "community" || commandsOn
+              ? "Slash commands registered with Discord"
+              : "Slash commands cleared from Discord",
+          );
         }
       }
     } catch (err) {
@@ -1631,6 +1655,22 @@ async function bootstrapRuntime(
           onThreadCreate: async (thread) => {
             await runtime?.intake?.handleThreadCreate(thread);
           },
+          onThreadUpdate: async (thread) => {
+            await runtime?.intake?.handleThreadUpdate(thread);
+          },
+          onThreadDelete: async (thread) => {
+            await runtime?.intake?.handleThreadDelete(thread);
+          },
+          onMessageUpdate: listenForMessages
+            ? async (message) => {
+                await runtime?.intake?.handleMessageUpdate(message);
+              }
+            : undefined,
+          onMessageDelete: listenForMessages
+            ? async (event) => {
+                await runtime?.intake?.handleMessageDelete(event);
+              }
+            : undefined,
           // Fatal close codes and identify-budget exhaustion stop the gateway
           // permanently; report it through plugin health instead of running
           // silently without realtime Discord connectivity.
@@ -2031,19 +2071,38 @@ type InteractionPayload = Parameters<typeof handleInteraction>[1];
  * With slash commands off (always on the community install) a command or
  * autocomplete that reaches the bot anyway, for example from a client that
  * still lists a command Discord has not dropped yet, is refused here instead
- * of running. The community install has no buttons yet, so it refuses those too.
+ * of running. The one exception is the community install's `/community`
+ * moderator command. Forum intake's draft buttons and their Edit modal go to
+ * forum intake on either install; the community install has no other buttons.
  */
 async function routeInteraction(
   ctx: PluginContext,
   rt: DiscordRuntime,
   interaction: InteractionPayload,
 ): Promise<unknown> {
+  if (activeProfile === "community" && communityKillSwitch && isCommunityCommand(interaction)) {
+    return handleCommunityCommand(
+      {
+        ctx,
+        companyId: rt.companyId,
+        token: rt.token,
+        killSwitch: communityKillSwitch,
+        intake: rt.intake,
+        moderatorIds: rt.cmdCtx.moderatorUserIds,
+      },
+      interaction,
+    );
+  }
   const isCommand = interaction.type === 2 || interaction.type === 4;
   if (isCommand && rt.config.enableCommands === false) {
     if (interaction.type === 4) return { type: 8, data: { choices: [] } };
     return respondToInteraction({ type: 4, content: "Slash commands are turned off for this bot.", ephemeral: true });
   }
-  if (interaction.type === 3 && activeProfile === "community") {
+  const isComponent = interaction.type === 3 || interaction.type === 5;
+  if (isComponent && rt.intake && String(interaction.data?.custom_id ?? "").startsWith("intake:")) {
+    return rt.intake.handleDraftInteraction(interaction);
+  }
+  if (isComponent && activeProfile === "community") {
     return respondToInteraction({ type: 4, content: "This button isn't available.", ephemeral: true });
   }
   return handleInteraction(ctx, interaction, rt.cmdCtx);
@@ -2059,17 +2118,33 @@ function buildIntake(
   settings: IntakeSettings | null,
 ): ForumIntake | null {
   if (!settings) return null;
+  const shared = {
+    ctx,
+    token: rt.token,
+    settings,
+    killSwitch: communityKillSwitch,
+    issuePrefix: rt.issuePrefix,
+    internalHosts: hostOf(rt.baseUrl),
+    guildId: rt.defaultGuildId ?? null,
+  };
   if (rt.intake) {
-    rt.intake.reconfigure({ ctx, token: rt.token, settings });
+    rt.intake.reconfigure(shared);
     return rt.intake;
   }
   return new ForumIntake({
-    ctx,
+    ...shared,
     companyId: rt.companyId,
     pluginId: activeProfile === "community" ? COMMUNITY_PLUGIN_ID : PLUGIN_ID,
-    token: rt.token,
-    settings,
   });
+}
+
+/** The Paperclip host: always internal to forum intake's link filter. */
+function hostOf(baseUrl: string): string[] {
+  try {
+    return [new URL(baseUrl).hostname];
+  } catch {
+    return [];
+  }
 }
 
 /** Whether this configuration needs the message-carrying gateway intents. */
@@ -2880,39 +2955,42 @@ const plugin = definePlugin({
     // Forum intake: the liaison's public reply path (see src/forum-intake.ts)
     // ===================================================================
 
-    ctx.tools.register(
-      "discord_intake_reply",
-      {
-        displayName: "Reply in Discord Intake Thread",
-        description:
-          "Reply publicly in the Discord forum thread of a community intake task and/or set the thread's forum tag (give text, tag, or both). Only the forum's community liaison agent can use it. The forum's public-reply mode decides whether the reply and tag reach the thread (live), are saved on the task as a draft (draft), or are refused (off). Task status never changes the tag: set it here once the outcome is real for the community. Everyone in the server can read a posted reply; mentions never ping.",
-        parametersSchema: {
-          type: "object",
-          properties: {
-            task: { type: "string", description: "The intake task's identifier (e.g. FOG-123) or ID" },
-            text: { type: "string", description: "The reply, written for the community member who posted" },
-            tag: {
-              type: "string",
-              description:
-                "Forum tag to set on the thread, one of the configured intake tags (by default Triaged, Planned, In progress, Fixed, Won't do, Duplicate). Replaces the thread's previous intake tag.",
-            },
-          },
-          required: ["task"],
-        },
-      },
-      async (params, runCtx) => {
-        const rt = await ensureRuntime(ctx, runCtx.companyId);
-        if (!rt) return { error: RUNTIME_NOT_READY_MESSAGE };
-        if (!rt.intake) return { error: "Forum intake is off in this plugin configuration." };
-        const p = params as Record<string, unknown>;
-        return rt.intake.publicReply({
-          agentId: runCtx.agentId,
-          task: typeof p.task === "string" ? p.task : "",
-          text: typeof p.text === "string" ? p.text : undefined,
-          tag: typeof p.tag === "string" ? p.tag : undefined,
-        });
-      },
-    );
+    // The caller's identity comes from the authenticated run (runCtx), never
+    // from the arguments.
+    const { name: replyToolName, ...replyTool } = INTAKE_REPLY_TOOL;
+    ctx.tools.register(replyToolName, replyTool, async (params, runCtx) => {
+      const rt = await ensureRuntime(ctx, runCtx.companyId);
+      if (!rt) return { error: RUNTIME_NOT_READY_MESSAGE };
+      if (!rt.intake) return { error: "Forum intake is off in this plugin configuration." };
+      const p = params as Record<string, unknown>;
+      return rt.intake.communityReply({
+        agentId: runCtx.agentId,
+        task: typeof p.task === "string" ? p.task : "",
+        kind: p.kind,
+        text: p.text,
+        slots: p.slots,
+        tag: p.tag,
+        action: p.action,
+        message: p.message,
+      });
+    });
+
+    const { name: triageToolName, ...triageTool } = INTAKE_TRIAGE_TOOL;
+    ctx.tools.register(triageToolName, triageTool, async (params, runCtx) => {
+      const rt = await ensureRuntime(ctx, runCtx.companyId);
+      if (!rt) return { error: RUNTIME_NOT_READY_MESSAGE };
+      if (!rt.intake) return { error: "Forum intake is off in this plugin configuration." };
+      const p = params as Record<string, unknown>;
+      return rt.intake.fileTriage({
+        agentId: runCtx.agentId,
+        task: typeof p.task === "string" ? p.task : "",
+        summary: p.summary,
+        surface: p.surface,
+        severity: p.severity,
+        details: p.details,
+        quote: p.quote,
+      });
+    });
 
     ctx.jobs.register("check-watches", async () => {
       const rt = await ensureRuntime(ctx);

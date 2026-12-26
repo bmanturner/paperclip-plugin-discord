@@ -9,16 +9,21 @@ import { COMMUNITY_REGISTRATIONS } from "./profile.js";
  * It is a separate plugin (its own id, so it installs next to the team bot)
  * built from the same code with the `community` profile. It asks for only the
  * host capabilities forum intake needs, offers only the intake settings, and
- * declares no jobs, no webhook and only the liaison reply tool.
+ * declares no jobs, no webhook and only the liaison's reply and triage tools.
  */
 
 const CAPABILITIES: PaperclipPluginManifestV1["capabilities"] = [
   "companies.read",
   "issues.read",
   "issues.create",
+  "issues.update",
   "issue.comments.create",
+  "issue.documents.read",
+  "issue.documents.write",
   "issues.wakeup",
   "agents.read",
+  "agents.pause",
+  "activity.log.write",
   "events.subscribe",
   "plugin.state.read",
   "plugin.state.write",
@@ -42,7 +47,7 @@ const properties = Object.fromEntries(
 properties.defaultGuildId = {
   ...properties.defaultGuildId,
   description:
-    "The community server's ID. The bot clears any slash commands registered there, since the community bot has none.",
+    "The community server's ID. The bot registers its one slash command there, the moderators' /community (stop, resume, status, forget, release), and replaces any other commands registered earlier.",
 };
 
 const manifest: PaperclipPluginManifestV1 = {
@@ -50,7 +55,7 @@ const manifest: PaperclipPluginManifestV1 = {
   id: COMMUNITY_PLUGIN_ID,
   displayName: "Discord Community Bot",
   description:
-    "Community-facing Discord bot for a public server: forum posts become triage tasks, and only the configured liaison agent can answer in their threads. No slash commands, notifications or direct messages.",
+    "Community-facing Discord bot for a public server: forum posts become triage tasks, and only the configured liaison agent can answer in their threads, with drafts approved by people and a moderator kill switch (/community). No other slash commands, notifications or direct messages.",
   categories: ["connector"],
   capabilities: CAPABILITIES,
   entrypoints: { worker: "./worker.js" },

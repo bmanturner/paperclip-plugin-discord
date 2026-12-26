@@ -41,15 +41,41 @@ export interface DiscordChannelMessage {
   member?: { roles: string[] };
 }
 
+/**
+ * Decides whether a Discord request may go out: null lets it through, a
+ * string is the reason it is refused. Installed by the community worker for
+ * its kill switch (src/kill-switch.ts).
+ */
+export type DiscordSendGate = (method: string, path: string) => string | null;
+
+let sendGate: DiscordSendGate | null = null;
+
+/** Install (or with null, remove) the gate every `discordFetch` request passes. */
+export function setDiscordSendGate(gate: DiscordSendGate | null): void {
+  sendGate = gate;
+}
+
+/** HTTP status of a request the send gate refused. Not retryable. */
+export const SEND_BLOCKED_STATUS = 423;
+
 export async function discordFetch(
   ctx: PluginContext,
   token: string,
   path: string,
   options: { method?: string; body?: unknown } = {},
 ): Promise<Response> {
+  const method = options.method ?? "GET";
+  const blocked = sendGate?.(method, path) ?? null;
+  if (blocked) {
+    // The request never leaves the process. Callers see an ordinary refusal.
+    return new Response(JSON.stringify({ message: blocked }), {
+      status: SEND_BLOCKED_STATUS,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
   const url = `${DISCORD_API_BASE}${path}`;
   const init: RequestInit = {
-    method: options.method ?? "GET",
+    method,
     headers: {
       Authorization: `Bot ${token}`,
       "Content-Type": "application/json",
@@ -174,6 +200,8 @@ export async function registerSlashCommands(
     name: string;
     description: string;
     options?: unknown[];
+    default_member_permissions?: string;
+    dm_permission?: boolean;
   }>,
 ): Promise<boolean> {
   const safeGuildId = normalizeDiscordPathId(guildId);

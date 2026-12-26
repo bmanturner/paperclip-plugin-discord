@@ -8,6 +8,8 @@ import {
   SLOT_IDS,
   WEBHOOK_KEYS,
 } from "./constants.js";
+import { TEMPLATE_KINDS } from "./community-templates.js";
+import { INTAKE_REPLY_TOOL, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
@@ -41,6 +43,8 @@ const manifest: PaperclipPluginManifestV1 = {
     "activity.log.write",
     "metrics.write",
     "agent.tools.register",
+    "issue.documents.read",
+    "issue.documents.write",
     "jobs.schedule",
     "events.emit",
   ],
@@ -344,7 +348,7 @@ const manifest: PaperclipPluginManifestV1 = {
             },
             publicReplyMode: {
               type: "string",
-              enum: ["off", "draft", "live"],
+              enum: ["off", "draft", "templates", "live"],
               title: "Public replies",
               description: "Overrides the intake public-reply mode below for this forum.",
             },
@@ -374,11 +378,108 @@ const manifest: PaperclipPluginManifestV1 = {
       },
       intakePublicReplyMode: {
         type: "string",
-        enum: ["off", "draft", "live"],
+        enum: ["off", "draft", "templates", "live"],
         title: "Forum intake: public replies",
         description:
-          "off: nothing reaches Discord. draft: the liaison's replies and tag changes are saved on the task, not applied. live: the liaison's replies and tag changes, and the rate-limit note, reach the thread.",
+          "off: nothing reaches Discord. draft: every liaison reply and tag change waits for an approver in the staff channel. templates: the template kinds listed below send on their own from fixed slots; everything else is a draft. live: routine replies send on their own. Won't-do, apology, safety and other replies always need an approver. Anything but off needs a staff channel and approvers.",
         default: INTAKE_DEFAULTS.publicReplyMode,
+      },
+      intakeStaffChannelId: {
+        type: "string",
+        title: "Forum intake: staff channel ID",
+        description:
+          "Private Discord channel where drafts wait for approval (Send, Edit, Reject) and sensitive-content alerts go. Required unless public replies are off.",
+        default: "",
+      },
+      intakePrivateAlertChannelId: {
+        type: "string",
+        title: "Forum intake: private alert channel ID",
+        description: "Optional second private channel that also gets sensitive-content alerts (for example the people on safety duty).",
+        default: "",
+      },
+      intakeDraftApproverIds: {
+        type: "array",
+        title: "Forum intake: draft approver Discord user IDs",
+        description: "The only Discord user IDs whose Send, Edit and Reject clicks count on drafts. Empty = nobody can approve.",
+        items: { type: "string" },
+        default: [],
+      },
+      intakeTemplateKinds: {
+        type: "array",
+        title: "Forum intake: template kinds that send on their own",
+        description: `In templates mode, these kinds send without approval. Choose from: ${TEMPLATE_KINDS.join(", ")}.`,
+        items: { type: "string", enum: [...TEMPLATE_KINDS] },
+        default: [...INTAKE_DEFAULTS.templateKinds],
+      },
+      intakeDisclosureText: {
+        type: "string",
+        title: "Forum intake: AI disclosure line",
+        description: "Added in front of the bot's first reply to each person in a thread. {name} becomes the liaison agent's name.",
+        default: INTAKE_DEFAULTS.disclosureText,
+      },
+      intakeSafetyReplyText: {
+        type: "string",
+        title: "Forum intake: fixed safety reply",
+        description: "Posted (unless public replies are off) when a post is routed privately as possible self-harm. Use the approved wording.",
+        default: INTAKE_DEFAULTS.safetyReplyText,
+      },
+      intakePrivateReplyText: {
+        type: "string",
+        title: "Forum intake: fixed private-route reply",
+        description:
+          "Posted (unless public replies are off) when a post is routed privately as a security, personal-data or under-13 report. Use the approved wording.",
+        default: INTAKE_DEFAULTS.privateReplyText,
+      },
+      intakeAllowedLinkHosts: {
+        type: "array",
+        title: "Forum intake: link hosts the bot may mention",
+        description:
+          "Every other link in anything the bot sends is refused, as are task IDs and internal links. Links to threads on this server are always allowed. Add the hosts your fixed replies use (and email domains).",
+        items: { type: "string" },
+        default: [...INTAKE_DEFAULTS.allowedLinkHosts],
+      },
+      intakeStaffNames: {
+        type: "array",
+        title: "Forum intake: staff names",
+        description:
+          "Names a community member must not imitate (for example your own and your moderators'). Look-alikes are flagged on the task. The liaison's name and words like admin, moderator and staff are always covered.",
+        items: { type: "string" },
+        default: [],
+      },
+      intakeWakeCooldownMinutes: {
+        type: "number",
+        title: "Forum intake: minutes between wakes per thread",
+        description: "Only the reporter and moderators wake the task's owner, at most once per thread in this many minutes.",
+        default: INTAKE_DEFAULTS.wakeCooldownMinutes,
+        minimum: 0,
+      },
+      intakeMaxWakesPerThreadPerDay: {
+        type: "number",
+        title: "Forum intake: wakes per thread per day",
+        description: "0 means no limit.",
+        default: INTAKE_DEFAULTS.maxWakesPerThreadPerDay,
+        minimum: 0,
+      },
+      intakeMaxBotMessagesPerChannelPerHour: {
+        type: "number",
+        title: "Forum intake: bot messages per channel per hour",
+        description: "Applies to threads and the staff channel alike (safety alerts are exempt). 0 means no limit.",
+        default: INTAKE_DEFAULTS.maxBotMessagesPerChannelPerHour,
+        minimum: 0,
+      },
+      intakeMaxBotMessagesPerHour: {
+        type: "number",
+        title: "Forum intake: bot messages per hour",
+        description: "Across every channel. 0 means no limit.",
+        default: INTAKE_DEFAULTS.maxBotMessagesPerHour,
+        minimum: 0,
+      },
+      intakeMaxBotRepliesInARow: {
+        type: "number",
+        title: "Forum intake: bot replies in a row",
+        description: "Bot posts in one thread with no human message in between, before it stops. 0 means no limit.",
+        default: INTAKE_DEFAULTS.maxBotRepliesInARow,
+        minimum: 0,
       },
       intakeTags: {
         type: "array",
@@ -562,25 +663,8 @@ const manifest: PaperclipPluginManifestV1 = {
         required: ["watchName", "patterns", "channelIds", "responseTemplate"],
       },
     },
-    {
-      name: "discord_intake_reply",
-      displayName: "Reply in Discord Intake Thread",
-      description:
-        "Reply publicly in the Discord forum thread of a community intake task and/or set the thread's forum tag. Only the forum's community liaison agent can use it, and only when public replies are on.",
-      parametersSchema: {
-        type: "object",
-        properties: {
-          task: { type: "string", description: "The intake task's identifier (e.g. FOG-123) or ID" },
-          text: { type: "string", description: "The reply, written for the community member who posted" },
-          tag: {
-            type: "string",
-            description:
-              "Forum tag to set on the thread, one of the configured intake tags (by default Triaged, Planned, In progress, Fixed, Won't do, Duplicate). Replaces the thread's previous intake tag.",
-          },
-        },
-        required: ["task"],
-      },
-    },
+    INTAKE_REPLY_TOOL,
+    INTAKE_TRIAGE_TOOL,
   ],
   webhooks: [
     {

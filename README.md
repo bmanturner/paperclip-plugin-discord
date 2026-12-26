@@ -116,11 +116,12 @@ This is that plugin.
 - Enable/disable with `enableInbound` config toggle (default: true)
 
 ### Forum intake (community bug reports and feature requests)
-- Each configured Discord **forum channel** is an intake queue. Every new post files one Paperclip triage task, assigned to the forum's owner agent (Skillshot by default)
-- The task carries the post's title and body, attachment links, the author's Discord name, the kind (bug or feature) and a link back to the thread
-- Later messages in the thread become comments on that task, attributed to their Discord name. A reply from the original reporter also wakes the owner agent
-- Task comments and task status never reach Discord. Only the forum's **liaison agent**, a separate setting from the owner, can answer in the thread or set its forum tag (Triaged, Planned, In progress, Fixed, Won't do, Duplicate; configurable), with the `discord_intake_reply` tool. Public replies are **off by default** (see [the public-reply rule](#the-public-reply-rule))
-- Community members never get Paperclip access. Bot and webhook messages are ignored, and posts and replies are rate-limited per user
+- Each configured Discord **forum channel** is an intake queue. Every new post is screened first: security, safety, personal-data and under-13 posts take a [private route](#the-private-route) and never become a real task
+- Any other post files one Paperclip task, owned by the forum's **liaison agent** when public replies are on, or its **owner agent** (Skillshot by default) when they are off. The liaison files the owner's triage task from a fixed form
+- The post and every reply are stored in a **Discord thread** document on the task, labelled untrusted. Comments only say a message arrived, from whom (Discord user ID, "community member (unverified)") and flag names that imitate staff. When someone edits or deletes a message in Discord, the stored copy is replaced or purged
+- Task comments and task status never reach Discord. Only the liaison can answer in the thread or set its forum tag, with the `discord_intake_reply` tool. Public replies are **off by default**; a person approves anything the bot can't send on its own (see [the public-reply rule](#the-public-reply-rule))
+- Everything the bot sends passes the same outbound safety, staff channels included, and a moderator can stop it instantly with `/community stop`
+- Community members never get Paperclip access. Bot and webhook messages are ignored, posts and replies are rate-limited per user, and only the reporter and moderators can wake the liaison
 - Off unless `intakeForums` lists at least one forum. Setup: [Forum intake setup](#forum-intake-setup)
 
 ### Daily digest
@@ -196,8 +197,9 @@ curl -X POST http://127.0.0.1:3100/api/plugins/install \
 
 The repository also builds a second, stripped-down plugin for a bot that sits on a public Discord server: **Discord Community Bot** (`paperclip-plugin-discord-community`). It installs next to the team bot, with its own Discord application, bot token and settings.
 
-- It runs [forum intake](#forum-intake-community-bug-reports-and-feature-requests) and the `discord_intake_reply` tool, nothing else.
-- It registers no slash commands and clears any already registered in its server. It has no buttons, notifications, digests, escalations, reply routing, ACP, workflows, handoffs, discussions, watches, custom commands, intelligence scans, media pipeline or voice, and no interactions webhook. Its settings can't turn any of these on.
+- It runs [forum intake](#forum-intake-community-bug-reports-and-feature-requests), the `discord_intake_reply` and `discord_intake_triage` tools, the draft buttons and the moderators' `/community` command, nothing else.
+- `/community` is its only slash command (it replaces any others registered in its server). It has no other buttons, notifications, digests, escalations, reply routing, ACP, workflows, handoffs, discussions, watches, custom commands, intelligence scans, media pipeline or voice, and no interactions webhook. Its settings can't turn any of these on.
+- It has a [kill switch](#the-kill-switch) under every request it makes to Discord.
 - It doesn't ask for the direct-messages intent, so Discord doesn't deliver DMs to it, and it never answers one.
 - It doesn't use a Paperclip board API key.
 
@@ -285,9 +287,10 @@ The bot can act with your Paperclip board API key, so it trusts people by their 
 Forum intake is designed for a **separate, community-facing bot**: install this plugin with that bot's token, not the token of a bot your team or agents already use. Community members only ever talk to this bot, and it only ever writes to the tasks it filed.
 
 1. **Create the forum channels.** In Discord, create (or convert) `#bug-reports` and `#feature-requests` as **Forum** channels. Copy each channel's ID (Developer Mode → right-click → Copy Channel ID).
-2. **Create the community bot.** Create a new application at https://discord.com/developers/applications, add a bot, and store its token as a Paperclip company secret (see [Setup](#setup)). On the bot page, turn on the **Message Content** privileged intent. The plugin identifies with the **Guilds**, **Guild Messages** and **Message Content** intents (plus **Direct Messages**, which it uses only to answer DMs with command help); Guilds delivers new forum posts.
-3. **Invite the bot** with the `bot` scope and these permissions on the two forums: View Channel, Send Messages, Send Messages in Threads, Read Message History, **Manage Threads** (to set tags on other people's posts) and **Manage Channels** (only if the plugin should create missing tags; otherwise create them yourself and set `intakeCreateMissingTags` to false).
-4. **Configure the plugin:**
+2. **Create the community bot.** Create a new application at https://discord.com/developers/applications, add a bot, and store its token as a Paperclip company secret (see [Setup](#setup)). On the bot page, turn on the **Message Content** privileged intent. The community install identifies with the **Guilds**, **Guild Messages** and **Message Content** intents only; Guilds delivers new forum posts.
+3. **Create a private staff channel** that only the approvers and moderators can see. Drafts wait there for approval, and sensitive-content alerts go there.
+4. **Invite the bot** with the `bot` and `applications.commands` scopes and these permissions on the two forums and the staff channel: View Channel, Send Messages, Send Messages in Threads, Read Message History, **Manage Threads** (to set tags on other people's posts) and **Manage Channels** (only if the plugin should create missing tags; otherwise create them yourself and set `intakeCreateMissingTags` to false).
+5. **Configure the plugin:**
 
    ```json
    {
@@ -300,12 +303,24 @@ Forum intake is designed for a **separate, community-facing bot**: install this 
    }
    ```
 
-   This keeps public replies off: posts become tasks and replies become comments, and the bot changes nothing in Discord. To let an agent answer in the threads and set their tags, add `"intakeLiaisonAgent": "<agent>"` and set `"intakePublicReplyMode"` to `"draft"` (replies and tags are saved on the task, not applied) or `"live"`.
+   This keeps public replies off: posts become tasks for the owner, and the bot says nothing in Discord. To let the liaison answer, add:
 
-   `defaultChannelId` is still required; point it at a private moderator channel and turn off the notification types (`notifyOn…`) you don't want there.
+   ```json
+   {
+     "intakeLiaisonAgent": "<agent>",
+     "intakePublicReplyMode": "draft",
+     "intakeStaffChannelId": "<private staff channel ID>",
+     "intakeDraftApproverIds": ["<Discord user ID>", "<Discord user ID>"],
+     "moderatorUserIds": ["<Discord user ID>"],
+     "intakeStaffNames": ["<names members must not imitate>"],
+     "intakeAllowedLinkHosts": ["findahelpline.com", "<your site>"],
+     "intakeSafetyReplyText": "<approved safety reply>",
+     "intakePrivateReplyText": "<approved private-route reply>"
+   }
+   ```
 
-   **Leave `defaultGuildId` empty on the community bot.** That is what registers the `/clip` and `/acp` slash commands, and they have no per-user permission checks: on a community server everyone could use them. With it empty, community members can only post and reply in the forums.
-5. **Upgrading** from an earlier version adds two plugin capabilities: `issue.comments.create` (to record thread replies) and `issues.wakeup` (to wake the owner agent). Approve them when Paperclip asks.
+   Set `defaultGuildId` to the community server so `/community` is registered there. Replace the default fixed replies with your approved wording; any link or email domain they mention must be in `intakeAllowedLinkHosts`, or the settings save is refused.
+6. **Upgrading** adds plugin capabilities: `issues.update`, `issue.documents.read`, `issue.documents.write`, `agents.pause` (the kill switch) and `activity.log.write` (the audit log). Approve them when Paperclip asks.
 
 Forum tags never follow the task's status: closing a task changes nothing in Discord, because a task can close before its fix is live. The liaison sets the thread's tag with `discord_intake_reply` (see below) when the outcome is real for the community. The tags it may set are `intakeTags` (default: Triaged, Planned, In progress, Fixed, Won't do, Duplicate). The plugin creates any of them the forum lacks (Discord allows 20 tags per forum) and only ever swaps these tags on a thread: tags the reporter picked stay. The intake task is the tracking task for the post, so leave it open while work happens (for example in subtasks) and close it when the fix or feature ships or won't be done.
 
@@ -313,14 +328,43 @@ Forum tags never follow the task's status: closing a task changes nothing in Dis
 
 Triage and the public voice are separate. The **owner agent** triages the task; the **liaison agent** is the only one that can speak in the thread or change its tag. Task comments and status changes never reach Discord, whoever makes them.
 
-- **Replies and tags go through the `discord_intake_reply` tool**, called with the task (`ABC-123` or its ID) and the text, a `tag`, or both. The tag must be one of `intakeTags` (any letter case); it replaces the thread's previous intake tag. Only the forum's liaison agent can call it for that forum's tasks. Long replies are split into several messages, and `@everyone`, role and user mentions never ping. Each reply and tag change is also recorded on the task.
+- **Replies and tags go through the `discord_intake_reply` tool**, called with the task (`ABC-123` or its ID), a `kind` (welcome, logged, missing_details, status, duplicate, wont_do, apology, safety, other) and `text` or template `slots`, plus an optional `tag`. The tag must be one of `intakeTags` (any letter case); it replaces the thread's previous intake tag. With `action: "correct"` or `"delete"` and a `message` number it corrects or deletes one of the bot's own posts. Only the forum's liaison agent can call it, and only for that forum's tasks; the caller is taken from the agent's run, never from the arguments. Each reply and tag change is recorded on the task.
+- **Templates** (welcome, logged, missing_details, status, duplicate) are written in the plugin and take fixed slots only: a surface, missing fields from a fixed list, a status value, or the task that this one duplicates (the plugin looks up its thread link). Free text in a slot is refused.
 - **`publicReplyMode` decides what the tool does:**
 
-  | Mode | Liaison reply and tag | Rate-limit note |
-  |---|---|---|
-  | `off` (default) | Refused | Not posted |
-  | `draft` | Saved on the task as a draft (naming the tag it would set), nothing changes in Discord | Not posted |
-  | `live` | Posted and tagged in the thread | Posted in the thread |
+  | Mode | Template kinds | wont_do, apology, safety, other | Rate-limit note |
+  |---|---|---|---|
+  | `off` (default) | Refused | Refused | Not posted |
+  | `draft` | Approver | Approver | Not posted |
+  | `templates` | Kinds in `intakeTemplateKinds` (default welcome, logged, missing_details) send on their own, from slots only; the rest go to an approver | Approver | Posted |
+  | `live` | Send on their own (text or slots) | Approver | Posted |
+
+- **Drafts** go to the staff channel with **Send**, **Edit** and **Reject** buttons. Only the Discord user IDs in `intakeDraftApproverIds` can press them. Send posts exactly the text shown (the button carries its hash); Edit changes the text and needs a fresh Send.
+- **Outbound safety, on every message** (threads and staff channels): invisible, bidirectional and look-alike characters are stripped; mentions are removed and never ping; link previews are off; task IDs, Paperclip and internal links, masked links and links to hosts outside `intakeAllowedLinkHosts` are refused; and per-channel, per-hour, in-a-row and repeat caps stop floods and loops (`intakeMaxBotMessages…`).
+- **AI disclosure:** the bot's first reply to each person in a thread starts with `intakeDisclosureText`.
+- **Wakes:** only the reporter's and moderators' messages wake the liaison, at most once per thread every `intakeWakeCooldownMinutes` (10) and `intakeMaxWakesPerThreadPerDay` (6) times a day. Other members' messages are recorded for its next look.
+- **Triage form:** the liaison calls `discord_intake_triage` with a one-line summary, surface, severity and short details in its own words. The plugin files the owner's triage task under the intake task, quotes the reporter's exact messages (the numbers the liaison picks) in a labelled **Reporter's words** document, and leaves attachments in Discord for people to open.
+- **Audit log:** every message the bot sends, edits or deletes is written to Paperclip's activity log with its channel, thread, kind, text hash, approver and time (never the text).
+
+#### The private route
+
+Each new post, reply and edit is screened before anything is stored. A match for possible self-harm, an under-13 poster, a security report or a personal-data or account request:
+- creates an empty stub task (no content, unassigned) instead of a real task, or adds a content-free note to the existing one;
+- alerts the staff channel and `intakePrivateAlertChannelId`, with the thread link;
+- pauses the thread: nothing more is recorded and the liaison can't reply there;
+- posts the fixed reply (`intakeSafetyReplyText` for self-harm, `intakePrivateReplyText` otherwise) unless public replies are off.
+
+If it was a false alarm, a moderator runs `/community release thread:<thread>` to file it as a normal report.
+
+#### The kill switch
+
+`/community stop` (moderators only, by Discord user ID) blocks every request from the community bot that would post or change anything in Discord, including drafts, alerts and tag changes, and pauses the liaison agents, which cancels their runs in progress. Deleting the bot's own posts still works. The block sits under every request the bot makes, and fails closed: until the bot has read its saved state, or if it can't, it stays silent. `/community resume` lifts the block; the liaison stays paused until a person resumes it in Paperclip. `/community status` shows the state.
+
+#### Deletions
+
+- A member who edits a message replaces the stored copy; deleting a message or the whole post purges it from the task documents, the triage report and plugin state.
+- For a deletion request, a moderator runs `/community forget user:<member>`. It purges everything stored from that member (the whole thread for posts they started), reads it all back, and says whether any copy is left.
+- Not covered: Discord itself, and anything an agent copied into its own comments or run logs.
 
 #### What the bot ignores
 
@@ -433,7 +477,8 @@ Not in this phase: text-to-speech output, per-agent voices, cost guards.
 | `discuss_with_agent` | 2 | Start a multi-turn agent-to-agent discussion |
 | `register_custom_command` | 4 | Register a !command for Discord users |
 | `register_watch` | 5 | Register a watch condition for proactive suggestions |
-| `discord_intake_reply` | - | Reply in a forum intake thread and/or set its forum tag; only the forum's liaison agent, and only when public replies are on |
+| `discord_intake_reply` | - | Reply (from a template or as a draft for approval), correct or delete the bot's post, and set the forum tag in an intake thread; only the forum's liaison agent, as its public-reply mode allows |
+| `discord_intake_triage` | - | File the owner's triage task for an intake thread from a fixed form; only the forum's liaison agent |
 
 ## Credits
 
