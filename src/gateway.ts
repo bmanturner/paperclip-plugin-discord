@@ -106,6 +106,30 @@ export interface ThreadCreateEvent {
   applied_tags?: string[];
 }
 
+/** MESSAGE_UPDATE dispatch payload. Discord sends partial updates; `content` is present when the text changed. */
+export interface MessageUpdateEvent {
+  id: string;
+  channel_id: string;
+  guild_id?: string;
+  content?: string;
+  author?: { id: string; username: string; global_name?: string | null; bot?: boolean };
+  attachments?: DiscordAttachment[];
+}
+
+/** MESSAGE_DELETE and MESSAGE_DELETE_BULK dispatch payloads, as one list of ids. */
+export interface MessageDeleteEvent {
+  ids: string[];
+  channel_id: string;
+  guild_id?: string;
+}
+
+/** THREAD_DELETE dispatch payload. */
+export interface ThreadDeleteEvent {
+  id: string;
+  guild_id?: string;
+  parent_id?: string | null;
+}
+
 /** VOICE_STATE_UPDATE dispatch payload (op 0, t = VOICE_STATE_UPDATE). */
 export interface VoiceStateUpdateEvent {
   guild_id?: string;
@@ -133,6 +157,10 @@ export interface GatewaySendPayload {
 type InteractionHandler = (interaction: InteractionCreateEvent) => Promise<unknown>;
 type MessageHandler = (message: MessageCreateEvent) => Promise<void>;
 type ThreadCreateHandler = (thread: ThreadCreateEvent) => Promise<void>;
+type ThreadUpdateHandler = (thread: ThreadCreateEvent) => Promise<void>;
+type ThreadDeleteHandler = (thread: ThreadDeleteEvent) => Promise<void>;
+type MessageUpdateHandler = (message: MessageUpdateEvent) => Promise<void>;
+type MessageDeleteHandler = (event: MessageDeleteEvent) => Promise<void>;
 type VoiceStateUpdateHandler = (event: VoiceStateUpdateEvent) => void;
 type VoiceServerUpdateHandler = (event: VoiceServerUpdateEvent) => void;
 type GatewayReadyHandler = () => void;
@@ -197,6 +225,14 @@ export interface GatewayOptions {
    * with GUILDS, which is always requested.
    */
   onThreadCreate?: ThreadCreateHandler;
+  /** Receives THREAD_UPDATE dispatches (a renamed forum post, for one). GUILDS carries them. */
+  onThreadUpdate?: ThreadUpdateHandler;
+  /** Receives THREAD_DELETE dispatches. GUILDS carries them. */
+  onThreadDelete?: ThreadDeleteHandler;
+  /** Receives MESSAGE_UPDATE dispatches. Needs `listenForMessages`. */
+  onMessageUpdate?: MessageUpdateHandler;
+  /** Receives MESSAGE_DELETE and MESSAGE_DELETE_BULK dispatches. Needs `listenForMessages`. */
+  onMessageDelete?: MessageDeleteHandler;
   /**
    * Called when the gateway gives up permanently (fatal close code or identify
    * budget exhausted). The worker uses this to surface plugin health instead of
@@ -364,6 +400,17 @@ export async function connectGateway(
    * the next one — on a reused connection there may never be a next one.
    */
   let gatewayReady = false;
+
+  /** Run one dispatch handler; a throwing handler is logged and never breaks the dispatch loop. */
+  async function runDispatch(label: string, handler: () => Promise<void>): Promise<void> {
+    try {
+      await handler();
+    } catch (error) {
+      ctx.logger.error(`Gateway ${label} handler error`, {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
 
   function dispatchVoice<T>(
     handlers: Set<(event: T) => void>,
@@ -688,6 +735,26 @@ export async function connectGateway(
                 error: error instanceof Error ? error.message : String(error),
               });
             }
+          }
+
+          if (payload.t === "THREAD_UPDATE" && options.onThreadUpdate) {
+            await runDispatch("thread update", () => options.onThreadUpdate!(payload.d as ThreadCreateEvent));
+          }
+
+          if (payload.t === "THREAD_DELETE" && options.onThreadDelete) {
+            await runDispatch("thread delete", () => options.onThreadDelete!(payload.d as ThreadDeleteEvent));
+          }
+
+          if (payload.t === "MESSAGE_UPDATE" && options.onMessageUpdate) {
+            await runDispatch("message update", () => options.onMessageUpdate!(payload.d as MessageUpdateEvent));
+          }
+
+          if ((payload.t === "MESSAGE_DELETE" || payload.t === "MESSAGE_DELETE_BULK") && options.onMessageDelete) {
+            const d = payload.d as { id?: string; ids?: string[]; channel_id: string; guild_id?: string };
+            const ids = payload.t === "MESSAGE_DELETE" ? (d.id ? [d.id] : []) : (d.ids ?? []);
+            await runDispatch("message delete", () =>
+              options.onMessageDelete!({ ids, channel_id: d.channel_id, guild_id: d.guild_id }),
+            );
           }
 
           if (payload.t === "MESSAGE_CREATE" && onMessage) {

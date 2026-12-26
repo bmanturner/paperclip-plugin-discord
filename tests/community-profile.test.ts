@@ -29,6 +29,7 @@ import { _resetCompanyIdCache } from "../src/company-resolver.js";
 import communityManifest from "../src/community-manifest.js";
 import fullManifest from "../src/manifest.js";
 import { SLASH_COMMANDS } from "../src/commands.js";
+import { COMMUNITY_COMMAND } from "../src/community-command.js";
 
 const COMPANY = "11111111-1111-1111-1111-111111111111";
 const SECRET_ID = "33333333-3333-3333-3333-333333333333";
@@ -140,21 +141,46 @@ afterEach(() => {
 });
 
 describe("community install", () => {
-  it("registers only the liaison reply tool, and no jobs, actions, data handlers or Paperclip events", async () => {
+  it("registers only the liaison's reply and triage tools, and no jobs, actions, data handlers or Paperclip events", async () => {
     const { ctx } = await start("community", everythingOn());
-    expect(ctx.tools.register.mock.calls.map((call: any[]) => call[0])).toEqual(["discord_intake_reply"]);
+    expect(ctx.tools.register.mock.calls.map((call: any[]) => call[0])).toEqual([
+      "discord_intake_reply",
+      "discord_intake_triage",
+    ]);
     expect(ctx.jobs.register).not.toHaveBeenCalled();
     expect(ctx.actions.register).not.toHaveBeenCalled();
     expect(ctx.data.register).not.toHaveBeenCalled();
     expect(ctx.events.on.mock.calls.map((call: any[]) => call[0])).toEqual(["plugin.stopping"]);
   });
 
-  it("connects without the direct-message intent or voice, and clears slash commands", async () => {
+  it("connects without the direct-message intent or voice, and registers exactly the moderators' /community command", async () => {
     const { ctx, gateway } = await start("community", everythingOn());
     expect(gateway.options.listenForMessages).toBe(true);
     expect(gateway.options.listenForDirectMessages).toBe(false);
     expect(gateway.options.enableVoice).toBe(false);
-    expect(commandRegistrations(ctx)).toEqual([[]]);
+    expect(commandRegistrations(ctx)).toEqual([[COMMUNITY_COMMAND]]);
+    const [[registered]] = commandRegistrations(ctx) as Array<Array<typeof COMMUNITY_COMMAND>>;
+    // Hidden from members without Manage Messages; the worker still checks moderator IDs.
+    expect(registered.name).toBe("community");
+    expect(registered.default_member_permissions).toBe("8192");
+    expect(registered.dm_permission).toBe(false);
+  });
+
+  it("answers /community from a moderator ID only, though every other command is off", async () => {
+    const { gateway } = await start("community", everythingOn());
+    const status = (userId: string) => ({
+      type: 2,
+      data: { name: "community", options: [{ type: 1, name: "status" }] },
+      member: { user: { id: userId, username: "brendan" } },
+    });
+    expect(await gateway.onInteraction(status(MODERATOR))).toMatchObject({
+      type: 4,
+      data: { flags: 64, content: expect.stringContaining("is running") },
+    });
+    expect(await gateway.onInteraction(status("300000000000000002"))).toMatchObject({
+      type: 4,
+      data: { flags: 64, content: expect.stringContaining("Only the community bot's moderators") },
+    });
   });
 
   it("refuses /acp spawn and every other command, even from a moderator", async () => {
@@ -237,7 +263,29 @@ describe("community install", () => {
     expect(communityManifest.id).not.toBe(fullManifest.id);
     expect(communityManifest.webhooks).toEqual([]);
     expect(communityManifest.jobs).toEqual([]);
-    expect(communityManifest.tools?.map((tool) => tool.name)).toEqual(["discord_intake_reply"]);
+    expect(communityManifest.tools?.map((tool) => tool.name)).toEqual(["discord_intake_reply", "discord_intake_triage"]);
+    // What intake, the outbox audit, purges and the kill switch need, and nothing that runs agents.
+    expect(communityManifest.capabilities).toEqual(
+      expect.arrayContaining([
+        "issues.update",
+        "issue.documents.read",
+        "issue.documents.write",
+        "agents.pause",
+        "activity.log.write",
+      ]),
+    );
+    for (const capability of [
+      "agents.invoke",
+      "agents.resume",
+      "agent.sessions.create",
+      "agent.sessions.send",
+      "webhooks.receive",
+      "jobs.schedule",
+      "events.emit",
+      "issue.comments.read",
+    ]) {
+      expect(communityManifest.capabilities).not.toContain(capability);
+    }
     const settings = Object.keys((communityManifest.instanceConfigSchema as any).properties);
     expect(settings).not.toContain("enableCommands");
     expect(settings).not.toContain("paperclipBoardApiKeyRef");

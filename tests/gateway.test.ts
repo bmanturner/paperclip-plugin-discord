@@ -12,7 +12,7 @@ function makeCtx(): PluginContext {
     http: {
       fetch: vi.fn(),
     },
-    metrics: { emit: vi.fn() },
+    metrics: { emit: vi.fn(), write: vi.fn(async () => undefined) },
   } as unknown as PluginContext;
 }
 
@@ -324,6 +324,90 @@ describe("connectGateway", () => {
     const thread = { id: "t1", parent_id: "forum-1", name: "Crash", newly_created: true };
     socket.onmessage?.({ data: JSON.stringify({ op: 0, d: thread, s: 2, t: "THREAD_CREATE" }) });
     await vi.waitFor(() => expect(onThreadCreate).toHaveBeenCalledWith(thread));
+
+    result.close();
+  });
+
+  it("hands message edits and deletes, thread renames and thread deletes to their handlers; a throwing handler breaks nothing", async () => {
+    class FakeWebSocket {
+      static instances: FakeWebSocket[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => Promise<void> | void) | null = null;
+      onclose: ((event: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      sent: string[] = [];
+
+      constructor(_url: string) {
+        FakeWebSocket.instances.push(this);
+      }
+
+      send(payload: string) {
+        this.sent.push(payload);
+      }
+
+      close() {}
+    }
+
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+
+    const { connectGateway } = await import("../src/gateway.js");
+    const ctx = makeCtx();
+    (ctx.http.fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      json: async () => ({ url: "wss://gateway.discord.test" }),
+    });
+
+    // Every handler throws on its first call; dispatch must carry on regardless.
+    const failOnce = () => vi.fn<(event: unknown) => Promise<void>>().mockRejectedValueOnce(new Error("handler blew up"));
+    const onMessageUpdate = failOnce();
+    const onMessageDelete = failOnce();
+    const onThreadUpdate = failOnce();
+    const onThreadDelete = failOnce();
+    const onMessage = vi.fn(async () => {});
+    const result = await connectGateway(ctx, "fake-token", vi.fn(), onMessage, {
+      listenForMessages: true,
+      includeMessageContent: true,
+      onMessageUpdate,
+      onMessageDelete,
+      onThreadUpdate,
+      onThreadDelete,
+    });
+
+    const socket = FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
+    await socket.onmessage?.({
+      data: JSON.stringify({ op: 10, d: { heartbeat_interval: 10000 }, s: null, t: null }),
+    });
+    let seq = 1;
+    const dispatch = (t: string, d: unknown) => socket.onmessage?.({ data: JSON.stringify({ op: 0, d, s: seq++, t }) });
+
+    const edit = { id: "m1", channel_id: "t1", guild_id: "g1", content: "edited", author: { id: "u1", username: "casey" } };
+    const rename = { id: "t1", parent_id: "forum-1", name: "Crash on start" };
+    for (let round = 0; round < 2; round++) {
+      await dispatch("MESSAGE_UPDATE", edit);
+      await dispatch("MESSAGE_DELETE", { id: "m1", channel_id: "t1", guild_id: "g1" });
+      await dispatch("MESSAGE_DELETE_BULK", { ids: ["m2", "m3"], channel_id: "t1", guild_id: "g1" });
+      await dispatch("THREAD_UPDATE", rename);
+      await dispatch("THREAD_DELETE", { id: "t1", guild_id: "g1", parent_id: "forum-1", type: 11 });
+    }
+    // A later message still reaches its handler after all those failures.
+    await dispatch("MESSAGE_CREATE", { id: "m9", channel_id: "t1", guild_id: "g1", content: "hi", author: { id: "u1", username: "casey" } });
+
+    expect(onMessageUpdate).toHaveBeenCalledTimes(2);
+    expect(onMessageUpdate).toHaveBeenCalledWith(edit);
+    expect(onMessageDelete.mock.calls).toEqual([
+      [{ ids: ["m1"], channel_id: "t1", guild_id: "g1" }],
+      [{ ids: ["m2", "m3"], channel_id: "t1", guild_id: "g1" }],
+      [{ ids: ["m1"], channel_id: "t1", guild_id: "g1" }],
+      [{ ids: ["m2", "m3"], channel_id: "t1", guild_id: "g1" }],
+    ]);
+    expect(onThreadUpdate).toHaveBeenCalledTimes(2);
+    expect(onThreadUpdate).toHaveBeenCalledWith(rename);
+    expect(onThreadDelete).toHaveBeenCalledTimes(2);
+    expect(onThreadDelete).toHaveBeenCalledWith(expect.objectContaining({ id: "t1" }));
+    await vi.waitFor(() => expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ id: "m9" })));
+    for (const label of ["message update", "message delete", "thread update", "thread delete"]) {
+      expect(ctx.logger.error).toHaveBeenCalledWith(`Gateway ${label} handler error`, { error: "handler blew up" });
+    }
 
     result.close();
   });
