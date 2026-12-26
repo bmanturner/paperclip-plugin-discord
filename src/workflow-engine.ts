@@ -2,6 +2,7 @@ import type { PluginContext } from "@paperclipai/plugin-sdk";
 import { postEmbedWithId } from "./discord-api.js";
 import { COLORS } from "./constants.js";
 import { paperclipFetch } from "./paperclip-fetch.js";
+import { ISSUE_REF } from "./id-formats.js";
 
 // ---------------------------------------------------------------------------
 // Workflow Engine — sequential step execution with template interpolation
@@ -125,9 +126,11 @@ async function execFetchIssue(
 ): Promise<StepResult> {
   const issueId = interpolate(step.issueId ?? "", wfCtx);
   if (!issueId) return { ok: false, error: "Missing issueId" };
+  // Workflow args come from whoever ran the command; never let one carry a path.
+  if (!ISSUE_REF.test(issueId)) return { ok: false, error: "Invalid issueId" };
 
   try {
-    const resp = await paperclipFetch(`${baseUrl}/api/issues/${issueId}`, {
+    const resp = await paperclipFetch(`${baseUrl}/api/issues/${encodeURIComponent(issueId)}`, {
       method: "GET",
       headers: { "Content-Type": "application/json" },
     }, apiKey);

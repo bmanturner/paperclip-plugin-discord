@@ -4,32 +4,36 @@
  *
  * Each configured forum channel is an intake queue. A new post (a forum thread)
  * files one task assigned to the forum's owner agent; later messages in the
- * thread become comments on that task; the thread's forum tag follows the
- * task's status; and `[duplicate of ABC-123]` from the triage side tags the
- * post Duplicate.
+ * thread become comments on that task.
  *
  * Who speaks: triage (the owner) and the public voice (the liaison) are
- * separate. Task comments never reach Discord. Only the forum's liaison agent
- * can post into a thread, through the `discord_intake_reply` tool, and only
- * when the forum's public-reply mode is live; in draft mode the reply is kept
- * on the task instead. The bot's own notices (duplicate, rate limit) also go
- * out only in live mode, so with the default mode (off) Discord sees nothing
- * from this feature but forum tags.
+ * separate. Task comments and task status never reach Discord. Only the
+ * forum's liaison agent can post into a thread or set its forum tag, through
+ * the `discord_intake_reply` tool, and only when the forum's public-reply mode
+ * is live; in draft mode the reply and tag are kept on the task instead. The
+ * bot's own rate-limit notice also goes out only in live mode, so with the
+ * default mode (off) Discord sees nothing from this feature.
  *
  * Trust boundary: community members never act in Paperclip. Their words only
  * ever become quoted comments on their own thread's task.
  */
 import { setTimeout as delay } from "node:timers/promises";
-import type { Issue, IssueComment, PluginContext, PluginEvent, ToolResult } from "@paperclipai/plugin-sdk";
-import { INTAKE_DEFAULTS, PLUGIN_ID } from "./constants.js";
+import type { Issue, PluginContext, ToolResult } from "@paperclipai/plugin-sdk";
+import { INTAKE_DEFAULTS } from "./constants.js";
 import { discordFetch } from "./discord-api.js";
 import { throwOnRetryableStatus, withRetry } from "./retry.js";
 import type { DiscordAttachment, MessageCreateEvent, ThreadCreateEvent } from "./gateway.js";
 
 export type IntakeKind = "bug" | "feature";
 
-/** Marks every task this feature files, so a lost mapping can be recovered. */
-export const INTAKE_ORIGIN_KIND = `plugin:${PLUGIN_ID}:forum-intake` as const;
+/**
+ * Marks every task this feature files, so a lost mapping can be recovered. The
+ * host only lets a plugin use origin kinds under its own id, so the community
+ * install files under its id.
+ */
+export function intakeOriginKind(pluginId: string): `plugin:${string}` {
+  return `plugin:${pluginId}:forum-intake`;
+}
 
 const KIND_LABELS: Record<IntakeKind, { title: string; noun: string }> = {
   bug: { title: "Bug", noun: "bug report" },
@@ -38,11 +42,11 @@ const KIND_LABELS: Record<IntakeKind, { title: string; noun: string }> = {
 
 const SNOWFLAKE = /^\d{17,20}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ISSUE_IDENTIFIER = /\b([A-Z][A-Z0-9]*-\d+)\b/;
 const WHOLE_ISSUE_IDENTIFIER = /^[A-Z][A-Z0-9]*-\d+$/i;
 const DISCORD_MESSAGE_LIMIT = 2000;
 const DISCORD_MAX_APPLIED_TAGS = 5;
 const DISCORD_MAX_FORUM_TAGS = 20;
+const DISCORD_TAG_NAME_LIMIT = 20;
 const HOUR_MS = 60 * 60 * 1000;
 /** Discord message types a person writes: 0 is an ordinary message, 19 a reply. */
 const PERSON_MESSAGE_TYPES = new Set([0, 19]);
@@ -53,7 +57,7 @@ const TITLE_LIMIT = 200;
 // Settings
 // ---------------------------------------------------------------------------
 
-/** What may reach a forum's threads besides tags: nothing, drafts kept on the task, or live posts. */
+/** What may reach a forum's threads: nothing, drafts kept on the task, or live replies and tags. */
 export type PublicReplyMode = "off" | "draft" | "live";
 const PUBLIC_REPLY_MODES: readonly PublicReplyMode[] = ["off", "draft", "live"];
 
@@ -71,8 +75,8 @@ export interface IntakeForum {
 
 export interface IntakeSettings {
   forums: ReadonlyMap<string, IntakeForum>;
-  statusTags: Readonly<Record<string, string>>;
-  duplicateTag: string;
+  /** Forum tag names the liaison may set; the only tags the plugin ever touches on a thread. */
+  tags: readonly string[];
   createMissingTags: boolean;
   /** 0 turns the limit off. */
   maxPostsPerUserPerHour: number;
@@ -96,6 +100,32 @@ function replyMode(value: unknown, field: string, errors: string[]): PublicReply
   if (PUBLIC_REPLY_MODES.includes(value as PublicReplyMode)) return value as PublicReplyMode;
   errors.push(`${field} must be "off", "draft" or "live"`);
   return null;
+}
+
+/** The configured tag names, trimmed and without case-insensitive repeats. Unset means the defaults. */
+function intakeTags(value: unknown, errors: string[]): string[] {
+  if (value === undefined || value === null) return [...INTAKE_DEFAULTS.tags];
+  if (!Array.isArray(value)) {
+    errors.push("intakeTags must be a list of tag names");
+    return [...INTAKE_DEFAULTS.tags];
+  }
+  const tags: string[] = [];
+  const seen = new Set<string>();
+  value.forEach((entry: unknown, index: number) => {
+    const name = trimmedString(entry);
+    if (!name) {
+      errors.push(`intakeTags[${index}] must be a tag name`);
+      return;
+    }
+    if (name.length > DISCORD_TAG_NAME_LIMIT) {
+      errors.push(`intakeTags[${index}] is longer than Discord's ${DISCORD_TAG_NAME_LIMIT}-character tag limit`);
+      return;
+    }
+    if (seen.has(name.toLowerCase())) return;
+    seen.add(name.toLowerCase());
+    tags.push(name);
+  });
+  return tags;
 }
 
 /**
@@ -156,19 +186,10 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
   });
   if (forums.size === 0) return { settings: null, errors };
 
-  const statusTags: Record<string, string> = { ...INTAKE_DEFAULTS.statusTags };
-  const rawTags = config.intakeStatusTags;
-  if (rawTags && typeof rawTags === "object" && !Array.isArray(rawTags)) {
-    for (const [status, name] of Object.entries(rawTags as Record<string, unknown>)) {
-      if (typeof name === "string") statusTags[status] = name.trim();
-    }
-  }
-
   return {
     settings: {
       forums,
-      statusTags,
-      duplicateTag: trimmedString(config.intakeDuplicateTag) ?? INTAKE_DEFAULTS.duplicateTag,
+      tags: intakeTags(config.intakeTags, errors),
       createMissingTags: config.intakeCreateMissingTags !== false,
       maxPostsPerUserPerHour: limitValue(
         config.intakeMaxPostsPerUserPerHour,
@@ -181,23 +202,6 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
     },
     errors,
   };
-}
-
-// ---------------------------------------------------------------------------
-// Triage-side comment marker
-// ---------------------------------------------------------------------------
-
-const DUPLICATE_MARKER = /^\s*\[duplicate\b/i;
-
-/**
- * The original task's identifier when a comment closes the post as a
- * duplicate: a first line starting `[duplicate` that names a task identifier,
- * linked or not (`[duplicate of ABC-123]`). Null for every other comment.
- */
-export function parseDuplicateMarker(body: string): string | null {
-  if (!DUPLICATE_MARKER.test(body)) return null;
-  const firstLine = body.trimStart().split("\n", 1)[0]!;
-  return ISSUE_IDENTIFIER.exec(firstLine)?.[1] ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -260,27 +264,34 @@ export function buildTaskDescription(input: {
       "---",
       "**How this task talks to Discord**",
       "- New messages in the thread arrive here as comments.",
-      "- Comments on this task never reach Discord. Only the forum's community liaison agent can answer in the thread, with the `discord_intake_reply` tool.",
-      "- To close the post as a duplicate, comment `[duplicate of ABC-123]` with the original task's identifier. The thread gets the Duplicate tag.",
-      "- The thread's forum tag follows this task's status.",
+      "- Comments on this task never reach Discord. Only the forum's community liaison agent can answer in the thread or set its forum tag, with the `discord_intake_reply` tool.",
+      "- This task's status never reaches Discord: closing it changes no tag. The liaison sets the thread's tag (for example Fixed) once the outcome is real for the community.",
     ].join("\n"),
   );
   return sections.join("\n\n");
 }
 
-/** The task's record of a liaison reply: what went to the thread, or the draft that did not. */
+/** The task's record of a liaison reply or tag: what reached the thread, or the draft that did not. */
 export function buildLiaisonComment(input: {
   agentName: string;
-  text: string;
+  text: string | null;
+  tag: string | null;
   mode: "draft" | "live";
   link: string;
 }): string {
   const who = `**${escapeMarkdown(input.agentName)}**`;
-  const head =
-    input.mode === "live"
-      ? `${who} replied in the [Discord thread](${input.link}):`
-      : `Draft reply from ${who} for the [Discord thread](${input.link}). Not posted: public replies for this forum are in draft mode.`;
-  return `${head}\n\n${quote(input.text)}`;
+  const thread = `[Discord thread](${input.link})`;
+  const tag = input.tag ? `**${escapeMarkdown(input.tag)}**` : null;
+  let head: string;
+  if (input.mode === "draft") {
+    head = `Draft ${input.text ? "reply" : "tag"} from ${who} for the ${thread}. Not posted: public replies for this forum are in draft mode.`;
+    if (tag) head += `\nTag it would set: ${tag}`;
+  } else if (tag) {
+    head = input.text ? `${who} set the ${thread}'s tag to ${tag} and replied:` : `${who} set the ${thread}'s tag to ${tag}.`;
+  } else {
+    head = `${who} replied in the ${thread}:`;
+  }
+  return input.text ? `${head}\n\n${quote(input.text)}` : head;
 }
 
 export function buildReplyComment(message: MessageCreateEvent, isReporter: boolean): string {
@@ -377,16 +388,14 @@ export interface IntakeThreadRecord {
   issueId: string | null;
   identifier: string | null;
   reporterId: string | null;
-  /** Last forum tag this feature applied, so repeat events cost nothing. */
-  lastTag: string | null;
-  /** Identifier of the original task when this post was closed as a duplicate. */
-  duplicateOf: string | null;
   createdAt: string;
 }
 
 export interface ForumIntakeOptions {
   ctx: PluginContext;
   companyId: string;
+  /** The installed plugin's id; see `intakeOriginKind`. */
+  pluginId: string;
   token: string;
   settings: IntakeSettings;
   now?: () => number;
@@ -423,6 +432,7 @@ const STARTER_RETRY_DELAY_MS = 750;
 export class ForumIntake {
   private ctx: PluginContext;
   private companyId: string;
+  private readonly originKind: `plugin:${string}`;
   private token: string;
   private settings: IntakeSettings;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -430,10 +440,8 @@ export class ForumIntake {
   private readonly limiter: SlidingWindowLimiter;
   /** Thread filings in progress, so concurrent deliveries share one. */
   private readonly filing = new Map<string, Promise<void>>();
-  /** Per-thread queue for Discord-side writes, so tags land in event order. */
-  private readonly threadQueues = new Map<string, Promise<void>>();
-  /** Duplicate markers being applied right now; the state marker covers later replays. */
-  private readonly applying = new Set<string>();
+  /** Per-thread queue for tag edits, so two edits never race on one thread's tag list. */
+  private readonly threadQueues = new Map<string, Promise<unknown>>();
   private readonly threadCache = new BoundedCache<string, IntakeThreadRecord | null>(CACHE_LIMIT);
   private readonly issueCache = new BoundedCache<string, string | null>(CACHE_LIMIT);
   private readonly forumTags = new Map<string, DiscordForumTag[]>();
@@ -442,6 +450,7 @@ export class ForumIntake {
   constructor(options: ForumIntakeOptions) {
     this.ctx = options.ctx;
     this.companyId = options.companyId;
+    this.originKind = intakeOriginKind(options.pluginId);
     this.token = options.token;
     this.settings = options.settings;
     this.sleep = options.sleep ?? ((ms) => delay(ms));
@@ -574,7 +583,7 @@ export class ForumIntake {
         }),
         status: "todo",
         ...(ownerAgentId ? { assigneeAgentId: ownerAgentId } : {}),
-        originKind: INTAKE_ORIGIN_KIND,
+        originKind: this.originKind,
         originId: thread.id,
       });
     } catch (error) {
@@ -593,7 +602,6 @@ export class ForumIntake {
       identifier: issue.identifier,
     });
     if (issue.assigneeAgentId) await this.wake(issue.id, `discord-intake-post:${thread.id}`);
-    await this.syncTag(record, issue.status);
   }
 
   private newRecord(
@@ -613,8 +621,6 @@ export class ForumIntake {
       issueId: issue?.id ?? null,
       identifier: issue?.identifier ?? null,
       reporterId,
-      lastTag: null,
-      duplicateOf: null,
       createdAt: new Date().toISOString(),
     };
   }
@@ -623,7 +629,7 @@ export class ForumIntake {
     try {
       const found = await this.ctx.issues.list({
         companyId: this.companyId,
-        originKind: INTAKE_ORIGIN_KIND,
+        originKind: this.originKind,
         originId: threadId,
         limit: 1,
       });
@@ -680,14 +686,16 @@ export class ForumIntake {
   // --- Paperclip → Discord ------------------------------------------------
 
   /**
-   * The liaison's public reply in an intake thread (the `discord_intake_reply`
-   * tool). The only way words from Paperclip reach a thread: the caller must be
-   * the forum's liaison agent, and the forum's mode decides whether the reply
-   * is posted (live), kept on the task as a draft (draft), or refused (off).
+   * The liaison's reply and/or tag change in an intake thread (the
+   * `discord_intake_reply` tool). The only way anything from Paperclip reaches
+   * a thread: the caller must be the forum's liaison agent, and the forum's
+   * mode decides whether the reply and tag go out (live), are kept on the task
+   * as a draft (draft), or are refused (off).
    */
-  async publicReply(input: { agentId: string; task: string; text: string }): Promise<ToolResult> {
-    const text = input.text.trim();
-    if (!text) return { error: "The reply is empty." };
+  async publicReply(input: { agentId: string; task: string; text?: string; tag?: string }): Promise<ToolResult> {
+    const text = input.text?.trim() || null;
+    const requestedTag = input.tag?.trim() || null;
+    if (!text && !requestedTag) return { error: "The reply is empty: give the text, a tag, or both." };
     const ref = input.task.trim();
     const record = ref ? await this.recordForTask(ref) : null;
     if (!record?.issueId || record.state !== "filed") {
@@ -695,11 +703,23 @@ export class ForumIntake {
     }
     const forum = this.settings.forums.get(record.forumId);
     if (!forum || forum.publicReplyMode === "off" || !forum.liaisonAgent) {
-      return { error: "Public replies are off for this forum. Nothing was posted." };
+      return { error: "Public replies are off for this forum. Nothing changed in Discord." };
     }
     const liaisonId = await this.resolveAgentId(forum.liaisonAgent).catch(() => null);
     if (!liaisonId || liaisonId !== input.agentId) {
-      return { error: "Only this forum's community liaison agent can reply in its Discord threads. Nothing was posted." };
+      return {
+        error: "Only this forum's community liaison agent can reply in or tag its Discord threads. Nothing changed in Discord.",
+      };
+    }
+    let tag: string | null = null;
+    if (requestedTag) {
+      tag = this.settings.tags.find((name) => name.toLowerCase() === requestedTag.toLowerCase()) ?? null;
+      if (!tag) {
+        const allowed = this.settings.tags.length
+          ? this.settings.tags.map((name) => `"${name}"`).join(", ")
+          : "none (intakeTags is empty)";
+        return { error: `"${requestedTag}" is not a tag you can set. Allowed tags: ${allowed}. Nothing changed in Discord.` };
+      }
     }
 
     const link = threadUrl(record.guildId, record.threadId);
@@ -707,185 +727,90 @@ export class ForumIntake {
     if (forum.publicReplyMode === "draft") {
       await this.ctx.issues.createComment(
         record.issueId,
-        buildLiaisonComment({ agentName, text, mode: "draft", link }),
+        buildLiaisonComment({ agentName, text, tag, mode: "draft", link }),
         this.companyId,
       );
       return {
-        content: `Saved as a draft on ${record.identifier ?? "the task"}. Public replies for this forum are in draft mode, so nothing was posted to Discord.`,
+        content: `Saved as a draft on ${record.identifier ?? "the task"}. Public replies for this forum are in draft mode, so nothing changed in Discord.`,
       };
     }
 
-    const chunks = chunkForDiscord(text);
+    // The tag goes first: if Discord refuses it, nothing has been said yet.
+    if (tag) {
+      const tagError = await this.setThreadTag(record, tag);
+      if (tagError) return { error: `${tagError} Nothing changed in Discord.` };
+    }
+    const chunks = text ? chunkForDiscord(text) : [];
     let sent = 0;
     for (const chunk of chunks) {
       if (!(await this.post(record.threadId, chunk))) break;
       sent += 1;
     }
-    if (sent > 0) {
-      const posted = sent === chunks.length ? text : chunks.slice(0, sent).join("\n\n");
+    if (tag || sent > 0) {
+      const posted = sent === 0 ? null : sent === chunks.length ? text : chunks.slice(0, sent).join("\n\n");
       await this.ctx.issues.createComment(
         record.issueId,
-        buildLiaisonComment({ agentName, text: posted, mode: "live", link }),
+        buildLiaisonComment({ agentName, text: posted, tag, mode: "live", link }),
         this.companyId,
       );
     }
     if (sent < chunks.length) {
+      const tagged = tag ? ` The tag "${tag}" was set.` : "";
       return {
-        error: `Discord did not accept the reply: ${sent} of ${chunks.length} parts were posted to ${link}. Check the plugin logs before retrying.`,
+        error: `Discord did not accept the reply: ${sent} of ${chunks.length} parts were posted to ${link}.${tagged} Check the plugin logs before retrying.`,
       };
     }
-    return { content: `Posted to the Discord thread: ${link}` };
+    if (!tag) return { content: `Posted to the Discord thread: ${link}` };
+    return { content: `Set the tag "${tag}"${text ? " and posted the reply" : ""} in the Discord thread: ${link}` };
   }
 
-  /** Apply a `[duplicate of …]` comment from the triage side. */
-  async handleCommentCreated(event: PluginEvent): Promise<void> {
-    if (event.companyId !== this.companyId || !event.entityId) return;
-    const payload = (event.payload ?? {}) as { commentId?: unknown; bodySnippet?: unknown };
-    const commentId = typeof payload.commentId === "string" ? payload.commentId : null;
-    if (!commentId) return;
-    // Cheap pre-filter: almost no comment is a duplicate marker.
-    if (typeof payload.bodySnippet === "string" && !DUPLICATE_MARKER.test(payload.bodySnippet)) return;
-
-    const record = await this.issueRecord(event.entityId);
-    if (!record?.issueId || this.applying.has(commentId)) return;
-    this.applying.add(commentId);
-    try {
-      const appliedKey = `intake_relayed_${commentId}`;
-      if (await this.ctx.state.get(this.scope(appliedKey))) return;
-
-      const comments = await this.ctx.issues.listComments(record.issueId, this.companyId);
-      const comment = comments.find((c) => c.id === commentId);
-      if (!comment) return;
-      const identifier = parseDuplicateMarker(comment.body);
-      if (!identifier) return;
-      if (!(await this.mayTriage(comment, record))) {
-        this.ctx.logger.warn("Discord intake: ignored a duplicate marker from an author who does not triage this post", {
-          issueId: record.issueId,
-          commentId,
-        });
-        return;
-      }
-      await this.markDuplicate(record, identifier);
-      await this.ctx.state.set(this.scope(appliedKey), true);
-    } finally {
-      this.applying.delete(commentId);
-    }
-  }
-
-  /**
-   * Board users may always triage. Agents only when they own the post: the
-   * task's assignee or the forum's configured owner.
-   */
-  private async mayTriage(comment: IssueComment, record: IntakeThreadRecord): Promise<boolean> {
-    if (comment.authorUserId) return true;
-    if (!comment.authorAgentId) return false;
-    const issue = await this.ctx.issues.get(record.issueId!, this.companyId);
-    if (issue?.assigneeAgentId === comment.authorAgentId) return true;
-    const forum = this.settings.forums.get(record.forumId);
-    if (!forum) return false;
-    const ownerId = await this.resolveAgentId(forum.ownerAgent).catch(() => null);
-    return ownerId === comment.authorAgentId;
-  }
-
-  /** Tag the post Duplicate; in live mode also point the thread at the original post. */
-  private async markDuplicate(record: IntakeThreadRecord, identifier: string): Promise<void> {
-    if (this.settings.forums.get(record.forumId)?.publicReplyMode === "live") {
-      const original = await this.recordForTask(identifier);
-      const where =
-        original && original.threadId !== record.threadId
-          ? `this existing post: ${threadUrl(original.guildId, original.threadId)}. Follow that thread for updates.`
-          : "something the team is already tracking. Updates will be posted there.";
-      await this.post(record.threadId, `Thanks for posting! This looks like a duplicate of ${where}`);
-    }
-    record.duplicateOf = identifier;
-    await this.saveRecord(record);
-    await this.syncTag(record, null);
-  }
-
-  /** Keep the thread's forum tag in step with its task's status. */
-  async handleIssueChanged(event: PluginEvent): Promise<void> {
-    if (event.companyId !== this.companyId || !event.entityId) return;
-    const payload = (event.payload ?? {}) as { status?: unknown };
-    let status = typeof payload.status === "string" ? payload.status : null;
-    // An update that does not carry a status did not change it.
-    if (!status && event.eventType === "issue.updated") return;
-    const record = await this.issueRecord(event.entityId);
-    if (!record?.issueId) return;
-    if (!status) {
-      const issue = await this.ctx.issues.get(record.issueId, this.companyId);
-      status = issue?.status ?? null;
-    }
-    if (status) await this.syncTag(record, status);
-  }
-
-  /** `status` null re-applies whatever the record already implies (duplicates). */
-  private syncTag(record: IntakeThreadRecord, status: string | null): Promise<void> {
+  /** Queue a tag change on a thread. Resolves to null once the tag is on, or to what went wrong. */
+  private setThreadTag(record: IntakeThreadRecord, tag: string): Promise<string | null> {
     const previous = this.threadQueues.get(record.threadId) ?? Promise.resolve();
-    const next = previous
-      .then(() => this.applyTag(record, status))
-      .catch((error) => {
-        this.ctx.logger.warn("Discord intake: could not update the thread's forum tag", {
-          threadId: record.threadId,
-          error: errorMessage(error),
-        });
-      })
-      .finally(() => {
-        if (this.threadQueues.get(record.threadId) === next) this.threadQueues.delete(record.threadId);
-      });
+    const next = previous.catch(() => undefined).then(() => this.applyTag(record, tag));
     this.threadQueues.set(record.threadId, next);
+    const release = () => {
+      if (this.threadQueues.get(record.threadId) === next) this.threadQueues.delete(record.threadId);
+    };
+    next.then(release, release);
     return next;
   }
 
-  private async applyTag(record: IntakeThreadRecord, status: string | null): Promise<void> {
-    const target = record.duplicateOf
-      ? this.settings.duplicateTag
-      : status !== null
-        ? this.settings.statusTags[status] || null
-        : record.lastTag;
-    if (target === record.lastTag && status !== null) return;
-
+  /** Swap the thread's intake tag for `tag`. Every other tag on the thread (the reporter's) stays. */
+  private async applyTag(record: IntakeThreadRecord, tag: string): Promise<string | null> {
     const tags = await this.forumTagList(record.forumId);
-    if (!tags) return;
-    const managed = new Set(this.managedTagNames().map((name) => name.toLowerCase()));
-    const managedIds = new Set(tags.filter((t) => managed.has(t.name.toLowerCase())).map((t) => t.id));
-    const targetId = target ? tags.find((t) => t.name.toLowerCase() === target.toLowerCase())?.id : undefined;
-    if (target && !targetId) {
-      this.warnOnce(`missing:${record.forumId}:${target}`, "Discord intake: forum has no tag with this name", {
-        forumId: record.forumId,
-        tag: target,
-      });
+    if (!tags) return "Could not read the forum's tags from Discord.";
+    const target = tags.find((t) => t.name.toLowerCase() === tag.toLowerCase());
+    if (!target) {
+      // Read the forum afresh next time, in case someone adds the tag by hand.
+      this.forumTags.delete(record.forumId);
+      return this.settings.createMissingTags
+        ? `The forum has no "${tag}" tag and the plugin could not create it (that needs Manage Channels, and room under Discord's ${DISCORD_MAX_FORUM_TAGS}-tag limit).`
+        : `The forum has no "${tag}" tag. Create it in Discord, or turn on intakeCreateMissingTags.`;
     }
+    const managed = new Set(this.settings.tags.map((name) => name.toLowerCase()));
+    const managedIds = new Set(tags.filter((t) => managed.has(t.name.toLowerCase())).map((t) => t.id));
 
     const thread = await this.discord<DiscordThreadChannel>("GET", `/channels/${record.threadId}`);
-    if (!thread.ok || !thread.data) return;
+    if (!thread.ok || !thread.data) return "Could not read the thread from Discord.";
     const current = thread.data.applied_tags ?? [];
     const kept = current.filter((id) => !managedIds.has(id));
-    const next = (targetId ? [targetId, ...kept] : kept).slice(0, DISCORD_MAX_APPLIED_TAGS);
-    const unchanged = next.length === current.length && next.every((id) => current.includes(id));
+    const next = [target.id, ...kept].slice(0, DISCORD_MAX_APPLIED_TAGS);
+    if (next.length === current.length && next.every((id) => current.includes(id))) return null;
 
-    if (!unchanged) {
-      // Discord refuses to edit an archived thread unless the edit unarchives
-      // it, so reopen it for the edit and put it back afterwards.
-      const archived = thread.data.thread_metadata?.archived === true;
-      const edit = await this.discord("PATCH", `/channels/${record.threadId}`, {
-        applied_tags: next,
-        ...(archived ? { archived: false } : {}),
-      });
-      if (!edit.ok) return;
-      if (archived) await this.discord("PATCH", `/channels/${record.threadId}`, { archived: true });
-    }
-    record.lastTag = target;
-    await this.saveRecord(record);
+    // Discord refuses to edit an archived thread unless the edit unarchives
+    // it, so reopen it for the edit and put it back afterwards.
+    const archived = thread.data.thread_metadata?.archived === true;
+    const edit = await this.discord("PATCH", `/channels/${record.threadId}`, {
+      applied_tags: next,
+      ...(archived ? { archived: false } : {}),
+    });
+    if (!edit.ok) return "Discord did not accept the tag change (the bot needs Manage Threads).";
+    if (archived) await this.discord("PATCH", `/channels/${record.threadId}`, { archived: true });
+    return null;
   }
 
-  private managedTagNames(): string[] {
-    const names = new Set<string>();
-    for (const name of Object.values(this.settings.statusTags)) if (name) names.add(name);
-    names.add(this.settings.duplicateTag);
-    return [...names];
-  }
-
-  /** The forum's tags, creating any managed tag it lacks when allowed. */
+  /** The forum's tags, creating any intake tag it lacks when allowed. */
   private async forumTagList(forumId: string): Promise<DiscordForumTag[] | null> {
     const cached = this.forumTags.get(forumId);
     if (cached) return cached;
@@ -894,10 +819,10 @@ export class ForumIntake {
     let tags = forum.data.available_tags ?? [];
 
     const have = new Set(tags.map((t) => t.name.toLowerCase()));
-    const missing = this.managedTagNames().filter((name) => !have.has(name.toLowerCase()));
+    const missing = this.settings.tags.filter((name) => !have.has(name.toLowerCase()));
     if (missing.length && this.settings.createMissingTags) {
       if (tags.length + missing.length > DISCORD_MAX_FORUM_TAGS) {
-        this.warnOnce(`full:${forumId}`, "Discord intake: forum has no room for the status tags it needs", {
+        this.warnOnce(`full:${forumId}`, "Discord intake: forum has no room for the intake tags it needs", {
           forumId,
           missing,
         });

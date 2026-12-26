@@ -1,10 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   ForumIntake,
-  INTAKE_ORIGIN_KIND,
   SlidingWindowLimiter,
   chunkForDiscord,
-  parseDuplicateMarker,
   parseIntakeSettings,
   type IntakeSettings,
 } from "../src/forum-intake.js";
@@ -31,7 +29,10 @@ class FakeDiscord {
   threads = new Map<string, { applied_tags: string[]; archived: boolean }>();
   starters = new Map<string, Json>();
   posts: Array<{ channelId: string; body: Json }> = [];
+  /** Edits to threads (tags, archiving). */
   patches: Array<{ channelId: string; body: Json }> = [];
+  /** Edits to forums (tag creation). */
+  forumPatches: Array<{ channelId: string; body: Json }> = [];
   private nextTagId = 900;
 
   constructor() {
@@ -58,6 +59,7 @@ class FakeDiscord {
       const forum = this.forumTags.get(id);
       if (forum) {
         if (method === "PATCH") {
+          this.forumPatches.push({ channelId: id, body });
           const tags = (body.available_tags as Json[]).map((tag) => ({
             id: tag.id ?? String(this.nextTagId++),
             name: tag.name,
@@ -156,42 +158,7 @@ function buildHost(discord = new FakeDiscord(), state = new Map<string, unknown>
     },
   } as any;
 
-  /** Add a comment as Paperclip would and return the event the host emits. */
-  function comment(issueId: string, body: string, author: { agentId?: string; userId?: string } = {}) {
-    const record = {
-      id: `comment-${comments.size}-${Math.random()}`,
-      issueId,
-      body,
-      authorAgentId: author.agentId ?? null,
-      authorUserId: author.userId ?? null,
-    };
-    comments.set(issueId, [...(comments.get(issueId) ?? []), record]);
-    return {
-      eventId: `evt-${record.id}`,
-      eventType: "issue.comment.created",
-      companyId: COMPANY,
-      entityId: issueId,
-      entityType: "issue",
-      occurredAt: new Date().toISOString(),
-      payload: { commentId: record.id, bodySnippet: body.slice(0, 120) },
-    } as any;
-  }
-
-  function statusEvent(issueId: string, status: string) {
-    const issue = issues.find((i) => i.id === issueId);
-    if (issue) issue.status = status;
-    return {
-      eventId: `evt-status-${Math.random()}`,
-      eventType: "issue.updated",
-      companyId: COMPANY,
-      entityId: issueId,
-      entityType: "issue",
-      occurredAt: new Date().toISOString(),
-      payload: { status, identifier: issue?.identifier },
-    } as any;
-  }
-
-  return { ctx, discord, state, issues, comments, comment, statusEvent };
+  return { ctx, discord, state, issues, comments };
 }
 
 function settingsFrom(config: Json = {}): IntakeSettings {
@@ -210,6 +177,7 @@ function makeIntake(host: ReturnType<typeof buildHost>, config: Json = {}, now =
   return new ForumIntake({
     ctx: host.ctx,
     companyId: COMPANY,
+    pluginId: "paperclip-plugin-discord",
     token: "bot-token",
     settings: settingsFrom(config),
     now,
@@ -251,15 +219,24 @@ describe("forum intake settings", () => {
     expect(settings!.forums.get(FEATURE_FORUM)!.ownerAgent).toBe("Skillshot");
   });
 
-  it("lets one forum override the owner and project, and remaps status tags", () => {
+  it("lets one forum override the owner and project", () => {
     const settings = settingsFrom({
       intakeForums: [{ channelId: BUG_FORUM, kind: "bug", ownerAgent: "engineer", projectId: "p-bugs" }],
-      intakeStatusTags: { done: "Shipped", todo: "" },
     });
     expect(settings.forums.get(BUG_FORUM)).toMatchObject({ ownerAgent: "engineer", projectId: "p-bugs" });
-    expect(settings.statusTags.done).toBe("Shipped");
-    expect(settings.statusTags.todo).toBe("");
-    expect(settings.statusTags.cancelled).toBe("Won't do");
+  });
+
+  it("reads the tags the liaison may set, defaulting to the usual six", () => {
+    expect(settingsFrom().tags).toEqual(["Triaged", "Planned", "In progress", "Fixed", "Won't do", "Duplicate"]);
+    const { settings, errors } = parseIntakeSettings({
+      intakeForums: [{ channelId: BUG_FORUM, kind: "bug" }],
+      intakeTags: [" Shipped ", "shipped", "", "A tag name far too long for Discord", "Needs info"],
+    });
+    expect(settings!.tags).toEqual(["Shipped", "Needs info"]);
+    expect(errors).toEqual([expect.stringContaining("intakeTags[2]"), expect.stringContaining("intakeTags[3]")]);
+    expect(parseIntakeSettings({ intakeForums: [{ channelId: BUG_FORUM, kind: "bug" }], intakeTags: "Fixed" }).errors).toEqual([
+      expect.stringContaining("intakeTags must be a list"),
+    ]);
   });
 
   it("keeps public replies off by default, and on only with a liaison agent", () => {
@@ -284,15 +261,7 @@ describe("forum intake settings", () => {
   });
 });
 
-describe("triage comment marker", () => {
-  it("recognizes [duplicate of …], and nothing else", () => {
-    expect(parseDuplicateMarker("[duplicate of FOG-12]")).toBe("FOG-12");
-    expect(parseDuplicateMarker("  [Duplicate of [FOG-12](/FOG/issues/FOG-12)] same crash")).toBe("FOG-12");
-    expect(parseDuplicateMarker("[duplicate] no identifier")).toBeNull();
-    expect(parseDuplicateMarker("Looks like a [duplicate of FOG-12]")).toBeNull();
-    expect(parseDuplicateMarker("[public] Thanks, fixed in 1.5")).toBeNull();
-  });
-
+describe("chunkForDiscord", () => {
   it("splits long replies at line breaks within Discord's limit", () => {
     const text = `${"a".repeat(1500)}\n\n${"b".repeat(1500)}`;
     const chunks = chunkForDiscord(text);
@@ -323,7 +292,7 @@ describe("new forum post → triage task", () => {
       title: "Bug: Crash on settings",
       status: "todo",
       assigneeAgentId: SKILLSHOT,
-      originKind: INTAKE_ORIGIN_KIND,
+      originKind: "plugin:paperclip-plugin-discord:forum-intake",
       originId: THREAD,
     });
     expect(input.description).toContain("Community bug report");
@@ -333,8 +302,11 @@ describe("new forum post → triage task", () => {
     expect(input.description).toContain(`https://discord.com/channels/${GUILD}/${THREAD}`);
     // The owner is woken: a plugin-created task wakes nobody on its own.
     expect(host.ctx.issues.requestWakeup).toHaveBeenCalledWith("issue-1", COMPANY, expect.anything());
-    // The new post shows its status straight away.
-    expect(host.discord.tagNames(THREAD)).toEqual(["Triaged"]);
+    // Filing changes nothing in Discord: only the liaison sets tags.
+    expect(host.discord.tagNames(THREAD)).toEqual([]);
+    expect(host.discord.patches).toHaveLength(0);
+    expect(host.discord.forumPatches).toHaveLength(0);
+    expect(host.discord.posts).toHaveLength(0);
   });
 
   it("labels feature requests by their forum's kind", async () => {
@@ -528,14 +500,6 @@ describe("liaison replies → thread", () => {
     expect(host.discord.posts).toHaveLength(0);
   });
 
-  it("never relays task comments, whoever writes them", async () => {
-    const intake = await intakeWith(LIVE);
-    await intake.handleCommentCreated(host.comment("issue-1", "Repro confirmed, internal only", { agentId: SKILLSHOT }));
-    await intake.handleCommentCreated(host.comment("issue-1", "[public] Fixed in 1.5", { agentId: LIAISON }));
-    await intake.handleCommentCreated(host.comment("issue-1", "[public] Hello from the team", { userId: "user-1" }));
-    expect(host.discord.posts).toHaveLength(0);
-  });
-
   it("refuses tasks that did not come from a forum post, and empty replies", async () => {
     const intake = await intakeWith(LIVE);
     expect((await intake.publicReply({ agentId: LIAISON, task: "FOG-404", text: "Hi" })).error).toContain("FOG-404");
@@ -544,96 +508,108 @@ describe("liaison replies → thread", () => {
   });
 });
 
-describe("status → forum tag", () => {
+describe("liaison tags → thread", () => {
   let host: ReturnType<typeof buildHost>;
-  let intake: ForumIntake;
-  beforeEach(async () => {
-    host = buildHost();
-    intake = makeIntake(host);
+  async function intakeWith(config: Json) {
+    const intake = makeIntake(host, config);
     await intake.handleThreadCreate(host.discord.newPost(THREAD));
+    host.ctx.issues.createComment.mockClear();
+    return intake;
+  }
+  beforeEach(() => {
+    host = buildHost();
   });
 
-  it("creates the missing status tags once and follows the task's status", async () => {
+  it("sets the tag in live mode, creating missing tags once and keeping the reporter's own tags", async () => {
+    const intake = await intakeWith(LIVE);
+    host.discord.threads.get(THREAD)!.applied_tags.push("800");
+
+    const result = await intake.publicReply({ agentId: LIAISON, task: "FOG-1", tag: "triaged" });
+    expect(result.error).toBeUndefined();
     expect(host.discord.forumTags.get(BUG_FORUM)!.map((t) => t.name)).toEqual([
       "Crash",
-      "Planned",
       "Triaged",
+      "Planned",
       "In progress",
       "Fixed",
       "Won't do",
       "Duplicate",
     ]);
-    await intake.handleIssueChanged(host.statusEvent("issue-1", "in_progress"));
-    expect(host.discord.tagNames(THREAD)).toEqual(["In progress"]);
-    await intake.handleIssueChanged(host.statusEvent("issue-1", "done"));
+    expect(host.discord.tagNames(THREAD).sort()).toEqual(["Crash", "Triaged"]);
+
+    await intake.publicReply({ agentId: LIAISON, task: "FOG-1", tag: "Fixed" });
+    const fixedId = host.discord.forumTags.get(BUG_FORUM)!.find((t) => t.name === "Fixed")!.id;
+    expect(host.discord.patches.at(-1)).toEqual({ channelId: THREAD, body: { applied_tags: [fixedId, "800"] } });
+    expect(host.discord.tagNames(THREAD).sort()).toEqual(["Crash", "Fixed"]);
+    expect(host.discord.forumPatches).toHaveLength(1);
+    expect(host.discord.posts).toHaveLength(0);
+    // Each tag change is recorded on the task.
+    expect(host.ctx.issues.createComment).toHaveBeenCalledTimes(2);
+    expect(host.ctx.issues.createComment.mock.calls[1][1]).toContain("**Apron Card** set the [Discord thread]");
+    expect(host.ctx.issues.createComment.mock.calls[1][1]).toContain("tag to **Fixed**");
+  });
+
+  it("sets the tag and posts the reply together", async () => {
+    const intake = await intakeWith(LIVE);
+    const result = await intake.publicReply({ agentId: LIAISON, task: "FOG-1", text: "Fixed in 1.5", tag: "Fixed" });
+    expect(result.content).toContain("Fixed");
     expect(host.discord.tagNames(THREAD)).toEqual(["Fixed"]);
-  });
-
-  it("keeps the tags the reporter chose and skips repeat statuses", async () => {
-    host.discord.threads.get(THREAD)!.applied_tags.push("800");
-    await intake.handleIssueChanged(host.statusEvent("issue-1", "backlog"));
-    expect(host.discord.tagNames(THREAD).sort()).toEqual(["Crash", "Planned"]);
-    const patches = host.discord.patches.length;
-    await intake.handleIssueChanged(host.statusEvent("issue-1", "backlog"));
-    // An update that does not change the status needs no Discord call at all.
-    await intake.handleIssueChanged({ ...host.statusEvent("issue-1", "backlog"), payload: { title: "renamed" } });
-    expect(host.discord.patches.length).toBe(patches);
-  });
-
-  it("reads the status itself for checkout events, which do not carry one", async () => {
-    host.issues[0]!.status = "in_progress";
-    await intake.handleIssueChanged({ ...host.statusEvent("issue-1", "in_progress"), eventType: "issue.checked_out", payload: {} });
-    expect(host.discord.tagNames(THREAD)).toEqual(["In progress"]);
+    expect(host.discord.posts.map((p) => p.body.content)).toEqual(["Fixed in 1.5"]);
+    const body = host.ctx.issues.createComment.mock.calls[0][1];
+    expect(body).toContain("tag to **Fixed** and replied");
+    expect(body).toContain("> Fixed in 1.5");
   });
 
   it("re-archives an archived thread after changing its tag", async () => {
+    const intake = await intakeWith(LIVE);
     host.discord.threads.get(THREAD)!.archived = true;
-    await intake.handleIssueChanged(host.statusEvent("issue-1", "cancelled"));
+    await intake.publicReply({ agentId: LIAISON, task: "FOG-1", tag: "Won't do" });
     expect(host.discord.tagNames(THREAD)).toEqual(["Won't do"]);
     expect(host.discord.threads.get(THREAD)!.archived).toBe(true);
   });
 
-  it("uses only existing tags when tag creation is off", async () => {
-    const other = buildHost();
-    await makeIntake(other, { intakeCreateMissingTags: false }).handleThreadCreate(other.discord.newPost(THREAD));
-    expect(other.discord.forumTags.get(BUG_FORUM)!.map((t) => t.name)).toEqual(["Crash"]);
-    expect(other.discord.tagNames(THREAD)).toEqual([]);
-  });
-});
-
-describe("duplicates", () => {
-  it("points the reporter at the original thread in live mode and tags the post Duplicate for good", async () => {
-    const host = buildHost();
-    const intake = makeIntake(host, LIVE);
-    const ORIGINAL = "500000000000000007";
-    await intake.handleThreadCreate(host.discord.newPost(ORIGINAL));
-    await intake.handleThreadCreate(host.discord.newPost(THREAD, { author: NEIGHBOUR }));
-
-    await intake.handleCommentCreated(
-      host.comment("issue-2", "[duplicate of [FOG-1](/FOG/issues/FOG-1)] same crash", { agentId: SKILLSHOT }),
-    );
-    expect(host.discord.posts).toHaveLength(1);
-    expect(host.discord.posts[0]!.channelId).toBe(THREAD);
-    expect(host.discord.posts[0]!.body.content).toContain(`https://discord.com/channels/${GUILD}/${ORIGINAL}`);
-    // Free text after the marker is internal and never posted.
-    expect(host.discord.posts[0]!.body.content).not.toContain("same crash");
-    expect(host.discord.tagNames(THREAD)).toEqual(["Duplicate"]);
-
-    await intake.handleIssueChanged(host.statusEvent("issue-2", "cancelled"));
-    expect(host.discord.tagNames(THREAD)).toEqual(["Duplicate"]);
-  });
-
-  it("only tags the post while public replies are off, and ignores agents that do not triage it", async () => {
-    const host = buildHost();
-    const intake = makeIntake(host);
-    await intake.handleThreadCreate(host.discord.newPost("500000000000000007"));
-    await intake.handleThreadCreate(host.discord.newPost(THREAD, { author: NEIGHBOUR }));
-
-    await intake.handleCommentCreated(host.comment("issue-2", "[duplicate of FOG-1]", { agentId: ENGINEER }));
-    expect(host.discord.tagNames(THREAD)).toEqual(["Triaged"]);
-    await intake.handleCommentCreated(host.comment("issue-2", "[duplicate of FOG-1]", { agentId: SKILLSHOT }));
-    expect(host.discord.tagNames(THREAD)).toEqual(["Duplicate"]);
+  it("records the tag as a draft in draft mode and changes nothing in Discord", async () => {
+    const intake = await intakeWith({ ...LIVE, intakePublicReplyMode: "draft" });
+    const result = await intake.publicReply({ agentId: LIAISON, task: "FOG-1", tag: "fixed" });
+    expect(result.content).toContain("draft");
+    const body = host.ctx.issues.createComment.mock.calls[0][1];
+    expect(body).toContain("Draft tag from **Apron Card**");
+    expect(body).toContain("Tag it would set: **Fixed**");
+    expect(host.discord.patches).toHaveLength(0);
+    expect(host.discord.forumPatches).toHaveLength(0);
     expect(host.discord.posts).toHaveLength(0);
+  });
+
+  it("refuses tags while public replies are off, from agents other than the liaison, and unknown tags", async () => {
+    const offHost = host;
+    const off = await intakeWith({ intakeLiaisonAgent: "Apron Card" });
+    expect((await off.publicReply({ agentId: LIAISON, task: "FOG-1", tag: "Fixed" })).error).toContain("off");
+    expect(offHost.discord.patches).toHaveLength(0);
+    expect(offHost.discord.forumPatches).toHaveLength(0);
+    expect(offHost.ctx.issues.createComment).not.toHaveBeenCalled();
+
+    host = buildHost();
+    const live = await intakeWith(LIVE);
+    for (const agentId of [SKILLSHOT, ENGINEER]) {
+      expect((await live.publicReply({ agentId, task: "FOG-1", tag: "Fixed" })).error).toContain("liaison");
+    }
+    const unknown = await live.publicReply({ agentId: LIAISON, task: "FOG-1", text: "Done!", tag: "Shipped" });
+    expect(unknown.error).toContain('"Shipped" is not a tag');
+    expect(unknown.error).toContain('"Triaged", "Planned", "In progress", "Fixed", "Won\'t do", "Duplicate"');
+
+    expect(host.discord.patches).toHaveLength(0);
+    expect(host.discord.posts).toHaveLength(0);
+    expect(host.ctx.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it("reports a tag the forum lacks when tag creation is off, and posts nothing", async () => {
+    const intake = await intakeWith({ ...LIVE, intakeCreateMissingTags: false });
+    const result = await intake.publicReply({ agentId: LIAISON, task: "FOG-1", text: "Fixed!", tag: "Fixed" });
+    expect(result.error).toContain('no "Fixed" tag');
+    expect(host.discord.forumTags.get(BUG_FORUM)!.map((t) => t.name)).toEqual(["Crash"]);
+    expect(host.discord.patches).toHaveLength(0);
+    expect(host.discord.posts).toHaveLength(0);
+    expect(host.ctx.issues.createComment).not.toHaveBeenCalled();
   });
 });
 

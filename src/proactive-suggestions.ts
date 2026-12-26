@@ -1,6 +1,7 @@
 import type { PluginContext } from "@paperclipai/plugin-sdk";
 import { postEmbed, getChannelMessages } from "./discord-api.js";
 import { COLORS, METRIC_NAMES } from "./constants.js";
+import { agentChannelRefusal, type AgentChannelAllowlist } from "./agent-channel-allowlist.js";
 
 // ---------------------------------------------------------------------------
 // Phase 5: Proactive Suggestions
@@ -66,6 +67,9 @@ export async function registerWatch(
   if (patterns.length === 0) {
     return { ok: false, watchId: "", error: "At least one pattern is required." };
   }
+  if (channelIds.length === 0) {
+    return { ok: false, watchId: "", error: "At least one channel ID is required." };
+  }
 
   // Validate regex patterns
   for (const p of patterns) {
@@ -81,6 +85,9 @@ export async function registerWatch(
 
   // Check for duplicate name
   const existing = watches.find((w) => w.watchName === watchName);
+  if (existing && existing.agentId !== agentId) {
+    return { ok: false, watchId: "", error: `A watch named "${watchName}" belongs to another agent.` };
+  }
   if (existing) {
     existing.patterns = patterns;
     existing.channelIds = channelIds;
@@ -120,7 +127,7 @@ export async function checkWatches(
   ctx: PluginContext,
   token: string,
   companyId: string,
-  defaultChannelId: string,
+  allowlist: AgentChannelAllowlist,
 ): Promise<void> {
   const watches = await getWatches(ctx, companyId);
   if (watches.length === 0) return;
@@ -134,9 +141,22 @@ export async function checkWatches(
       if (elapsed < watch.cooldownMinutes * 60 * 1000) continue;
     }
 
-    // Determine which channels to scan
-    const channelsToScan =
-      watch.channelIds.length > 0 ? watch.channelIds : [defaultChannelId];
+    // Scan (and so post to) only channels the watch's agent is still allowed
+    // to post to: the allowlist may have changed since the watch was registered.
+    const channelsToScan: string[] = [];
+    for (const channelId of watch.channelIds) {
+      const refusal = await agentChannelRefusal(ctx, token, allowlist, watch.agentId, channelId);
+      if (refusal) {
+        ctx.logger.warn("Skipping watch channel outside the agent's channel allowlist", {
+          watchId: watch.watchId,
+          agentId: watch.agentId,
+          channelId,
+        });
+        continue;
+      }
+      channelsToScan.push(channelId);
+    }
+    if (channelsToScan.length === 0) continue;
 
     const compiledPatterns = watch.patterns.map((p) => new RegExp(p, "i"));
 

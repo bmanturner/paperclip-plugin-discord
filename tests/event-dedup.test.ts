@@ -443,6 +443,7 @@ describe("event deduplication", () => {
   it("escalation-created: duplicate is skipped", async () => {
     const { ctx, eventHandlers, mockDiscordFetch } = buildPluginContext({
       enableEscalations: true,
+      escalationChannelId: "1234567890123456789",
     });
     await getSetup()(ctx);
 

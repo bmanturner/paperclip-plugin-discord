@@ -1,0 +1,67 @@
+import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
+import fullManifest from "./manifest.js";
+import { COMMUNITY_PLUGIN_ID } from "./constants.js";
+import { COMMUNITY_REGISTRATIONS } from "./profile.js";
+
+/**
+ * Manifest of the community install: the bot that sits on a public server.
+ *
+ * It is a separate plugin (its own id, so it installs next to the team bot)
+ * built from the same code with the `community` profile. It asks for only the
+ * host capabilities forum intake needs, offers only the intake settings, and
+ * declares no jobs, no webhook and only the liaison reply tool.
+ */
+
+const CAPABILITIES: PaperclipPluginManifestV1["capabilities"] = [
+  "companies.read",
+  "issues.read",
+  "issues.create",
+  "issue.comments.create",
+  "issues.wakeup",
+  "agents.read",
+  "events.subscribe",
+  "plugin.state.read",
+  "plugin.state.write",
+  "http.outbound",
+  "secrets.read-ref",
+  "metrics.write",
+  "agent.tools.register",
+];
+
+const fullSchema = fullManifest.instanceConfigSchema as {
+  properties: Record<string, Record<string, unknown>>;
+};
+
+/** Settings the community install offers: the bot token, its guild, moderators and forum intake. */
+const properties = Object.fromEntries(
+  Object.entries(fullSchema.properties).filter(
+    ([key]) =>
+      key === "discordBotTokenRef" || key === "defaultGuildId" || key === "moderatorUserIds" || key.startsWith("intake"),
+  ),
+);
+properties.defaultGuildId = {
+  ...properties.defaultGuildId,
+  description:
+    "The community server's ID. The bot clears any slash commands registered there, since the community bot has none.",
+};
+
+const manifest: PaperclipPluginManifestV1 = {
+  ...fullManifest,
+  id: COMMUNITY_PLUGIN_ID,
+  displayName: "Discord Community Bot",
+  description:
+    "Community-facing Discord bot for a public server: forum posts become triage tasks, and only the configured liaison agent can answer in their threads. No slash commands, notifications or direct messages.",
+  categories: ["connector"],
+  capabilities: CAPABILITIES,
+  entrypoints: { worker: "./worker.js" },
+  instanceConfigSchema: {
+    type: "object",
+    properties,
+    required: ["discordBotTokenRef"],
+  },
+  jobs: [],
+  tools: (fullManifest.tools ?? []).filter((tool) => COMMUNITY_REGISTRATIONS.tools.has(tool.name)),
+  webhooks: [],
+};
+
+export default manifest;

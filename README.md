@@ -34,14 +34,14 @@ This is that plugin.
 - Approve/reject buttons on every approval notification
 - Works via Discord Gateway (WebSocket) so buttons work in local deployments without a public URL
 - Clicking a button calls the Paperclip API and updates the Discord message inline
-- Identifies which Discord user acted (logged as `discord:{username}`)
+- Only moderators can press the buttons (see [Who can use the bot](#who-can-use-the-bot)); Paperclip records the decision as `discord:<user id>`
 
 ### Per-type channel routing
 - `approvalsChannelId` - Dedicated channel for approval notifications
 - `errorsChannelId` - Dedicated channel for agent errors
 - `bdPipelineChannelId` - Dedicated channel for agent run lifecycle
-- `escalationChannelId` - Dedicated channel for agent escalations
-- Falls back to `defaultChannelId` when per-type channels aren't configured
+- `escalationChannelId` - Dedicated channel for agent escalations (never falls back: without it, escalations are refused)
+- The other per-type channels fall back to `defaultChannelId` when they aren't configured
 
 ### Slash commands
 - `/clip status` - Show active agents and recent completions
@@ -72,6 +72,8 @@ This is that plugin.
 
 ### Phase 1: HITL Escalation
 - Agents that get stuck can escalate to a dedicated Discord channel with full conversation context
+- Escalations go only to `escalationChannelId`, never to the default channel, a `/clip connect-channel` mapping or `companyChannels`. When `escalationChannelId` is unset, `escalate_to_human` returns an error and nothing is posted
+- The escalation shows the calling agent's own name, taken from the agent run; an agent can't escalate under another agent's name
 - Rich embed formatting (yellow for pending, green for resolved, red for timed out)
 - "Use Suggested Reply" button when the agent has a best-guess response
 - "Reply to Customer", "Override Agent", and "Dismiss" component buttons
@@ -90,6 +92,7 @@ This is that plugin.
   - Configurable max turns (2-50) and human checkpoint intervals
   - "Continue Discussion" / "End Discussion" buttons at each checkpoint
   - Automatic stale detection (5 min inactivity)
+- Handoffs and discussions only go to threads the calling agent is allowed to post in (see `agentChannelAllowlist`), and are always shown under the calling agent's own name
 - **Dual transport** - native Paperclip sessions with ACP (Agent Client Protocol) fallback
 - **Output sequencing** - queued output with 500ms flush delay to prevent interleaving in multi-agent threads
 - Per-agent join/leave/complete/fail embeds in-thread
@@ -107,6 +110,7 @@ This is that plugin.
 - Reply to any bot notification to route your message back to Paperclip
 - Replies to issue notifications create issue comments automatically
 - Replies to escalation notifications resolve the escalation as a human reply
+- Only replies from moderators count (see [Who can use the bot](#who-can-use-the-bot)). Anyone else's reply changes nothing. Comments and resolutions are attributed to `discord:<user id>`
 - Message mappings stored per-channel/message for accurate routing
 - A direct message to the bot gets a reply listing the `/clip` and `/acp` commands. DMs are not routed to Paperclip and do not create issues
 - Enable/disable with `enableInbound` config toggle (default: true)
@@ -115,9 +119,7 @@ This is that plugin.
 - Each configured Discord **forum channel** is an intake queue. Every new post files one Paperclip triage task, assigned to the forum's owner agent (Skillshot by default)
 - The task carries the post's title and body, attachment links, the author's Discord name, the kind (bug or feature) and a link back to the thread
 - Later messages in the thread become comments on that task, attributed to their Discord name. A reply from the original reporter also wakes the owner agent
-- Task comments never reach Discord. Only the forum's **liaison agent**, a separate setting from the owner, can answer in the thread, with the `discord_intake_reply` tool. Public replies are **off by default** (see [the public-reply rule](#the-public-reply-rule))
-- The thread's forum tag follows the task's status: Triaged, Planned, In progress, Fixed, Won't do (configurable)
-- A `[duplicate of ABC-123]` comment from the triage side tags the thread Duplicate and, when public replies are live, links the thread to the original post
+- Task comments and task status never reach Discord. Only the forum's **liaison agent**, a separate setting from the owner, can answer in the thread or set its forum tag (Triaged, Planned, In progress, Fixed, Won't do, Duplicate; configurable), with the `discord_intake_reply` tool. Public replies are **off by default** (see [the public-reply rule](#the-public-reply-rule))
 - Community members never get Paperclip access. Bot and webhook messages are ignored, and posts and replies are rate-limited per user
 - Off unless `intakeForums` lists at least one forum. Setup: [Forum intake setup](#forum-intake-setup)
 
@@ -149,6 +151,7 @@ This is that plugin.
 ### Phase 5: Proactive Agent Suggestions
 - Agents register watch conditions via the `register_watch` tool
 - Watches define regex patterns, target channels, a response template, and a cooldown period
+- Every target channel must be in the agent's `agentChannelAllowlist` entry; a watch with a channel outside it is refused. If a channel is later removed from the allowlist, the watch stops scanning and posting there
 - The `check-watches` job runs on a configurable interval (default 15 min) and scans recent messages (20 min window)
 - When a pattern matches, the plugin posts a suggestion embed and invokes the agent for deeper analysis
 - Response templates support `{{author}}`, `{{content}}`, and `{{channel}}` interpolation
@@ -189,6 +192,17 @@ curl -X POST http://127.0.0.1:3100/api/plugins/install \
 > **Note — `paperclipai` master, post [#5429](https://github.com/paperclipai/paperclip/pull/5429) (2026-05-09):**
 > The new Secrets Manager ships with a temporary kill switch on plugin secret-ref UUIDs while a company-scoped `plugin_config` follow-up lands. If you're running paperclipai master, plugin activation will fail with `Plugin secret references are disabled until company-scoped plugin config lands`, and `POST /api/plugins/:id/config` returns HTTP 422 for configs containing secret-ref UUIDs (e.g. `discordBotTokenRef`). This is intentional fail-closed mitigation (PAP-2394 — see the [upstream plan doc](https://github.com/paperclipai/paperclip/blob/master/doc/plans/2026-04-26-plugin-secret-ref-company-scope.md)). Until the follow-up lands, pin to the last paperclipai release before #5429. This callout will be removed once secret-ref resolution is restored.
 
+### Community install (public servers)
+
+The repository also builds a second, stripped-down plugin for a bot that sits on a public Discord server: **Discord Community Bot** (`paperclip-plugin-discord-community`). It installs next to the team bot, with its own Discord application, bot token and settings.
+
+- It runs [forum intake](#forum-intake-community-bug-reports-and-feature-requests) and the `discord_intake_reply` tool, nothing else.
+- It registers no slash commands and clears any already registered in its server. It has no buttons, notifications, digests, escalations, reply routing, ACP, workflows, handoffs, discussions, watches, custom commands, intelligence scans, media pipeline or voice, and no interactions webhook. Its settings can't turn any of these on.
+- It doesn't ask for the direct-messages intent, so Discord doesn't deliver DMs to it, and it never answers one.
+- It doesn't use a Paperclip board API key.
+
+To install it, build this repository (`npm install && npm run build`), then install the **`community/`** directory as a plugin from a local path, for example in Paperclip's plugin settings or with `{"localPath": "/path/to/paperclip-plugin-discord/community"}`. Its settings are the bot token, the server ID (`defaultGuildId`), `moderatorUserIds` and the `intake*` settings.
+
 ## Troubleshooting: confirm your Paperclip host
 
 Before filing a bug, confirm which Paperclip host this plugin is actually talking to. Run `paperclipai plugin target` ([#8575](https://github.com/paperclipai/paperclip/pull/8575)) — it prints the resolved API URL plus the server's status, version, deploymentMode, and deploymentExposure *before* anything is installed. A server version older than this plugin expects is the most common cause of activation failures and secret-resolution errors (e.g. `discordBotTokenRef` not resolving) that look like plugin bugs but aren't. If the URL or version is wrong, point Paperclip at the right host — or update the server — before opening an issue.
@@ -206,6 +220,17 @@ Before filing a bug, confirm which Paperclip host this plugin is actually talkin
 
    Copy the resulting secret UUID — you'll paste it into `discordBotTokenRef` in the next step.
 6. Configure the plugin with the secret UUID in `discordBotTokenRef`, your guild ID, and channel ID
+7. List the Discord user IDs of the people who may use the bot in `moderatorUserIds` (in Discord, turn on **Developer Mode**, then right-click a user → **Copy User ID**). Until you do, nobody can run commands or press buttons
+8. Only if you point Discord's **Interactions Endpoint URL** at the plugin's webhook: copy the application's **Public Key** (Developer Portal → General Information) into `discordPublicKey`. Commands and buttons work over the gateway without this
+
+### Who can use the bot
+
+The bot can act with your Paperclip board API key, so it trusts people by their Discord **user ID**, never by username or display name (anyone can copy those).
+
+- Slash commands, autocomplete and every button (approvals, escalations, workflows, handoffs, discussions, issues, digest) work only for users listed in `moderatorUserIds`. Anyone else gets a private "only moderators" reply and nothing happens. An empty list means nobody.
+- Replies to bot notifications only reach Paperclip when a moderator sends them.
+- IDs typed into commands or carried by buttons are checked before use, so a malformed ID such as `/clip approve id:../x` is refused without calling Paperclip.
+- The interactions webhook accepts only requests signed by Discord: it checks `X-Signature-Ed25519` against `discordPublicKey` and refuses requests older than 5 minutes. Unsigned or forged requests are rejected and recorded as failed deliveries; while `discordPublicKey` is empty, it rejects everything.
 
 ## Configuration
 
@@ -217,7 +242,8 @@ Before filing a bug, confirm which Paperclip host this plugin is actually talkin
 | `approvalsChannelId` | No | Dedicated channel for approvals |
 | `errorsChannelId` | No | Dedicated channel for agent errors |
 | `bdPipelineChannelId` | No | Dedicated channel for agent run lifecycle |
-| `escalationChannelId` | No | Dedicated channel for agent escalations |
+| `escalationChannelId` | No | Dedicated channel for agent escalations. No fallback: when unset, escalations are refused |
+| `agentChannelAllowlist` | No | Which Discord channels each agent may post to through `handoff_to_agent`, `discuss_with_agent` and `register_watch`. Keys are Paperclip agent IDs (UUIDs), values are lists of Discord channel IDs, e.g. `{"<agent-uuid>": ["1490608926423646298"]}`. A thread counts when it or its parent channel is listed. An agent with no entry can't post through these tools |
 | `notifyOnIssueCreated` | No | Post when issues are created (default: true) |
 | `notifyOnIssueDone` | No | Post when issues complete (default: true) |
 | `notifyOnApprovalCreated` | No | Post when approvals are needed (default: true) |
@@ -230,6 +256,8 @@ Before filing a bug, confirm which Paperclip host this plugin is actually talkin
 | `intelligenceRetentionDays` | No | Days to retain intelligence signals (default: 30, max: 365) |
 | `maxAgentsPerThread` | No | Max concurrent agents per Discord thread (default: 5, max: 10) |
 | `enableCommands` | No | Enable slash command handling (default: true) |
+| `moderatorUserIds` | No | Discord user IDs (17–20 digits) allowed to run slash commands, press buttons and answer by reply. Empty = nobody (default: empty) |
+| `discordPublicKey` | No | The Discord application's public key (64 hex characters), used to verify requests to the interactions webhook. Empty = the webhook rejects everything (default: empty) |
 | `enableInbound` | No | Enable reply routing to Paperclip (default: true) |
 | `topicRouting` | No | Route notifications by project-to-channel mappings (default: false) |
 | `digestMode` | No | Digest frequency: off, daily, bidaily, tridaily (default: off) |
@@ -246,10 +274,9 @@ Before filing a bug, confirm which Paperclip host this plugin is actually talkin
 | `intakeProjectId` | No | Project ID for intake tasks, unless a forum names its own (default: none) |
 | `intakeOwnerAgent` | No | Agent ID, name or URL key that intake tasks are assigned to, unless a forum names its own (default: `Skillshot`) |
 | `intakeLiaisonAgent` | No | Agent ID, name or URL key of the only agent that may reply in intake threads, unless a forum names its own (default: none, so no agent can reply) |
-| `intakePublicReplyMode` | No | `off`, `draft` or `live`: what may reach the threads besides tags, unless a forum sets its own. Needs a liaison agent for anything but `off` (default: `off`) |
-| `intakeStatusTags` | No | Task status → forum tag name. Keys: `backlog`, `todo`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled`; an empty value removes the status tag (defaults below) |
-| `intakeDuplicateTag` | No | Forum tag for posts closed as duplicates (default: `Duplicate`) |
-| `intakeCreateMissingTags` | No | Create status tags the forum lacks; needs Manage Channels (default: true) |
+| `intakePublicReplyMode` | No | `off`, `draft` or `live`: whether the liaison's replies and tag changes reach the threads, unless a forum sets its own. Needs a liaison agent for anything but `off` (default: `off`) |
+| `intakeTags` | No | Forum tag names the liaison may set on a thread, each up to 20 characters (default: `Triaged`, `Planned`, `In progress`, `Fixed`, `Won't do`, `Duplicate`) |
+| `intakeCreateMissingTags` | No | Create intake tags the forum lacks; needs Manage Channels (default: true) |
 | `intakeMaxPostsPerUserPerHour` | No | New posts per person per hour that become tasks; 0 = no limit (default: 3) |
 | `intakeMaxRepliesPerUserPerHour` | No | Thread replies per person per hour recorded as comments; 0 = no limit (default: 30) |
 
@@ -273,40 +300,27 @@ Forum intake is designed for a **separate, community-facing bot**: install this 
    }
    ```
 
-   This keeps public replies off: posts become tasks and replies become comments, and the only thing the bot changes in Discord is the forum tags. To let an agent answer in the threads, add `"intakeLiaisonAgent": "<agent>"` and set `"intakePublicReplyMode"` to `"draft"` (replies are saved on the task, not posted) or `"live"`.
+   This keeps public replies off: posts become tasks and replies become comments, and the bot changes nothing in Discord. To let an agent answer in the threads and set their tags, add `"intakeLiaisonAgent": "<agent>"` and set `"intakePublicReplyMode"` to `"draft"` (replies and tags are saved on the task, not applied) or `"live"`.
 
    `defaultChannelId` is still required; point it at a private moderator channel and turn off the notification types (`notifyOn…`) you don't want there.
 
    **Leave `defaultGuildId` empty on the community bot.** That is what registers the `/clip` and `/acp` slash commands, and they have no per-user permission checks: on a community server everyone could use them. With it empty, community members can only post and reply in the forums.
 5. **Upgrading** from an earlier version adds two plugin capabilities: `issue.comments.create` (to record thread replies) and `issues.wakeup` (to wake the owner agent). Approve them when Paperclip asks.
 
-Default status tags:
-
-| Task status | Forum tag |
-|---|---|
-| `todo` (just filed) | Triaged |
-| `backlog` | Planned |
-| `in_progress`, `in_review`, `blocked` | In progress |
-| `done` | Fixed |
-| `cancelled` | Won't do |
-| closed as a duplicate | Duplicate |
-
-The plugin creates any of these tags the forum lacks (Discord allows 20 tags per forum) and only ever swaps its own tags on a thread: tags the reporter picked stay. The intake task is the tracking task for the post, so leave it open while work happens (for example in subtasks) and close it `done` when the fix or feature ships, or `cancelled` if it won't be done.
+Forum tags never follow the task's status: closing a task changes nothing in Discord, because a task can close before its fix is live. The liaison sets the thread's tag with `discord_intake_reply` (see below) when the outcome is real for the community. The tags it may set are `intakeTags` (default: Triaged, Planned, In progress, Fixed, Won't do, Duplicate). The plugin creates any of them the forum lacks (Discord allows 20 tags per forum) and only ever swaps these tags on a thread: tags the reporter picked stay. The intake task is the tracking task for the post, so leave it open while work happens (for example in subtasks) and close it when the fix or feature ships or won't be done.
 
 #### The public-reply rule
 
-Triage and the public voice are separate. The **owner agent** triages the task; the **liaison agent** is the only one that can speak in the thread. Task comments never reach Discord, whoever writes them.
+Triage and the public voice are separate. The **owner agent** triages the task; the **liaison agent** is the only one that can speak in the thread or change its tag. Task comments and status changes never reach Discord, whoever makes them.
 
-- **Replies go through the `discord_intake_reply` tool**, called with the task (`ABC-123` or its ID) and the text. Only the forum's liaison agent can call it for that forum's tasks. Long replies are split into several messages, and `@everyone`, role and user mentions never ping. Each reply is also recorded on the task.
+- **Replies and tags go through the `discord_intake_reply` tool**, called with the task (`ABC-123` or its ID) and the text, a `tag`, or both. The tag must be one of `intakeTags` (any letter case); it replaces the thread's previous intake tag. Only the forum's liaison agent can call it for that forum's tasks. Long replies are split into several messages, and `@everyone`, role and user mentions never ping. Each reply and tag change is also recorded on the task.
 - **`publicReplyMode` decides what the tool does:**
 
-  | Mode | Liaison reply | Duplicate and rate-limit notes | Forum tags |
-  |---|---|---|---|
-  | `off` (default) | Refused | Not posted | Updated |
-  | `draft` | Saved on the task as a draft, not posted | Not posted | Updated |
-  | `live` | Posted in the thread | Posted in the thread | Updated |
-
-- **`[duplicate of ABC-123]` at the very start of a comment** (a linked identifier works too) tags the post Duplicate. In `live` mode the bot also posts a fixed note pointing to ABC-123's thread. Anything after the marker stays internal. Only board users, the task's assignee and the forum's owner agent can use the marker.
+  | Mode | Liaison reply and tag | Rate-limit note |
+  |---|---|---|
+  | `off` (default) | Refused | Not posted |
+  | `draft` | Saved on the task as a draft (naming the tag it would set), nothing changes in Discord | Not posted |
+  | `live` | Posted and tagged in the thread | Posted in the thread |
 
 #### What the bot ignores
 
@@ -419,7 +433,7 @@ Not in this phase: text-to-speech output, per-agent voices, cost guards.
 | `discuss_with_agent` | 2 | Start a multi-turn agent-to-agent discussion |
 | `register_custom_command` | 4 | Register a !command for Discord users |
 | `register_watch` | 5 | Register a watch condition for proactive suggestions |
-| `discord_intake_reply` | - | Reply in a forum intake thread; only the forum's liaison agent, and only when public replies are on |
+| `discord_intake_reply` | - | Reply in a forum intake thread and/or set its forum tag; only the forum's liaison agent, and only when public replies are on |
 
 ## Credits
 

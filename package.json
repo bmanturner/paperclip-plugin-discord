@@ -55,7 +55,8 @@
     "ws": "^8.21.3"
   },
   "files": [
-    "dist/"
+    "dist/",
+    "community/"
   ],
   "repository": {
     "type": "git",

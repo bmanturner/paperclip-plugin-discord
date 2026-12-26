@@ -214,23 +214,34 @@ describe("registerWatch", () => {
     expect(result.error).toContain("Invalid regex");
   });
 
-  it("updates existing watch when same name is registered", async () => {
+  it("updates existing watch when the same agent registers the same name", async () => {
     const ctx = makeCtx();
     await registerWatch(ctx, "c1", "my-watch", ["v1"], ["ch-1"], "t1", 60, "a1", "Bot1");
-    const result = await registerWatch(ctx, "c1", "my-watch", ["v2"], ["ch-2"], "t2", 30, "a2", "Bot2");
+    const result = await registerWatch(ctx, "c1", "my-watch", ["v2"], ["ch-2"], "t2", 30, "a1", "Bot1");
     expect(result.ok).toBe(true);
 
     const stored = stateStore.get("proactive_watches") as { watches: WatchEntry[] };
     expect(stored.watches).toHaveLength(1);
     expect(stored.watches[0].patterns).toEqual(["v2"]);
-    expect(stored.watches[0].agentName).toBe("Bot2");
+    expect(stored.watches[0].channelIds).toEqual(["ch-2"]);
   });
 
-  it("scans default channel when channelIds is empty", () => {
-    const channelIds: string[] = [];
-    const defaultChannelId = "ch-default";
-    const channelsToScan = channelIds.length > 0 ? channelIds : [defaultChannelId];
-    expect(channelsToScan).toEqual(["ch-default"]);
+  it("refuses to let another agent take over a watch by name", async () => {
+    const ctx = makeCtx();
+    await registerWatch(ctx, "c1", "my-watch", ["v1"], ["ch-1"], "t1", 60, "a1", "Bot1");
+    const result = await registerWatch(ctx, "c1", "my-watch", ["v2"], ["ch-2"], "t2", 30, "a2", "Bot2");
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("another agent");
+
+    const stored = stateStore.get("proactive_watches") as { watches: WatchEntry[] };
+    expect(stored.watches[0]).toMatchObject({ agentId: "a1", agentName: "Bot1", channelIds: ["ch-1"] });
+  });
+
+  it("rejects a watch with no channels", async () => {
+    const ctx = makeCtx();
+    const result = await registerWatch(ctx, "c1", "w", ["v1"], [], "t", 60, "a1", "Bot1");
+    expect(result.ok).toBe(false);
+    expect(stateStore.get("proactive_watches")).toBeUndefined();
   });
 });
 

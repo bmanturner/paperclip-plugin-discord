@@ -94,7 +94,10 @@ function buildHost() {
         json: async () =>
           url.endsWith(`/messages/${THREAD}`)
             ? { id: THREAD, content: "it broke", author: { id: "u1", username: "casey" } }
-            : { id: "x", available_tags: [], applied_tags: [] },
+            : url.endsWith(`/channels/${FORUM}`)
+              ? { id: FORUM, available_tags: [{ id: "901", name: "Fixed" }] }
+              : // The thread, with a tag the reporter picked.
+                { id: THREAD, applied_tags: ["700"] },
         text: async () => "",
       })),
     },
@@ -178,6 +181,55 @@ describe("forum intake in the worker", () => {
       ([url, init]: any[]) => String(url).endsWith(`/channels/${THREAD}/messages`) && init?.method === "POST",
     );
     expect(JSON.parse(posted[1].body).content).toBe("Fixed in 1.5");
+  });
+
+  it("changes no tag when the task closes or a duplicate marker is commented; only the liaison sets tags", async () => {
+    const host = buildHost();
+    await definition().setup(host.ctx);
+    await definition().onConfigChanged(
+      storedConfig({
+        intakeForums: [{ channelId: FORUM, kind: "bug" }],
+        intakeLiaisonAgent: "Apron Card",
+        intakePublicReplyMode: "live",
+        intakeTags: ["Fixed"],
+      }),
+      { companyId: COMPANY },
+    );
+    await gatewayConnects[0].options.onThreadCreate({
+      id: THREAD,
+      guild_id: "100000000000000001",
+      parent_id: FORUM,
+      name: "Crash",
+      newly_created: true,
+    });
+    const discordCalls = () =>
+      host.ctx.http.fetch.mock.calls.filter(([url]: [string]) => String(url).startsWith("https://discord.com/"));
+    // Filing reads the starter message and writes nothing to Discord.
+    expect(discordCalls().every(([, init]: [string, RequestInit | undefined]) => (init?.method ?? "GET") === "GET")).toBe(true);
+    host.ctx.http.fetch.mockClear();
+    host.ctx.issues.createComment.mockClear();
+
+    const issueEvent = { entityId: "issue-1", entityType: "issue" };
+    await host.emit("issue.updated", { ...issueEvent, payload: { status: "done", identifier: "FOG-1" } });
+    await host.emit("issue.checked_out", { ...issueEvent, payload: {} });
+    await host.emit("issue.released", { ...issueEvent, payload: {} });
+    host.ctx.issues.listComments.mockResolvedValue([
+      { id: "c-dup", issueId: "issue-1", body: "[duplicate of FOG-2]", authorAgentId: "agent-1", authorUserId: null },
+    ]);
+    await host.emit("issue.comment.created", {
+      ...issueEvent,
+      payload: { commentId: "c-dup", bodySnippet: "[duplicate of FOG-2]" },
+    });
+    expect(discordCalls()).toEqual([]);
+    expect(host.ctx.issues.createComment).not.toHaveBeenCalled();
+
+    const reply = host.ctx.tools.register.mock.calls.find((call: unknown[]) => call[0] === "discord_intake_reply")![2];
+    const runCtx = { agentId: "agent-2", runId: "run-1", companyId: COMPANY, projectId: "p" };
+    expect((await reply({ task: "FOG-1", tag: "fixed" }, runCtx)).error).toBeUndefined();
+    const patches = discordCalls().filter(([, init]: [string, RequestInit | undefined]) => init?.method === "PATCH");
+    expect(patches).toHaveLength(1);
+    expect(patches[0][0]).toBe(`https://discord.com/api/v10/channels/${THREAD}`);
+    expect(JSON.parse(String(patches[0][1].body))).toEqual({ applied_tags: ["901", "700"] });
   });
 
   it("rejects a malformed intake forum in validation", async () => {

@@ -11,6 +11,7 @@ import {
   METRIC_NAMES,
 } from "./constants.js";
 import { readLegacyDefault } from "./legacy-scope.js";
+import { DISCUSSION_BUTTON, HANDOFF_BUTTON } from "./id-formats.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -756,11 +757,16 @@ export async function handleHandoffButton(
   ctx: PluginContext,
   token: string,
   customId: string,
-  actor: string,
+  /** Discord user ID of the moderator who pressed the button. */
+  userId: string,
 ): Promise<unknown> {
-  const parts = customId.split("_");
-  const action = parts[1];
-  const handoffId = parts.slice(2).join("_");
+  const parsed = HANDOFF_BUTTON.exec(customId);
+  if (!parsed) {
+    ctx.logger.warn("Refused a malformed handoff button", { customId: customId.slice(0, 120) });
+    return respondToInteraction({ type: 4, content: "That handoff button is not valid.", ephemeral: true });
+  }
+  const action = parsed[1];
+  const handoffId = parsed[2]!;
 
   // No companyId available yet — fallback read will check "default" scope
   const record = await getHandoff(ctx, handoffId);
@@ -774,7 +780,7 @@ export async function handleHandoffButton(
   if (action === "approve") {
     record.status = "approved";
     record.resolvedAt = new Date().toISOString();
-    record.resolvedBy = `discord:${actor}`;
+    record.resolvedBy = `discord:${userId}`;
     await saveHandoff(ctx, record);
 
     // Spawn the target agent in the thread with handoff context
@@ -786,7 +792,7 @@ export async function handleHandoffButton(
       data: {
         embeds: [{
           title: `Handoff Approved: ${record.fromAgent} -> ${record.toAgent}`,
-          description: `Approved by ${actor}. **${record.toAgent}** is now handling this.`,
+          description: `Approved by <@${userId}>. **${record.toAgent}** is now handling this.`,
           color: COLORS.GREEN,
           fields: [{ name: "Reason", value: record.reason.slice(0, 1024) }],
           footer: { text: "Paperclip Handoff" },
@@ -800,7 +806,7 @@ export async function handleHandoffButton(
   if (action === "reject") {
     record.status = "rejected";
     record.resolvedAt = new Date().toISOString();
-    record.resolvedBy = `discord:${actor}`;
+    record.resolvedBy = `discord:${userId}`;
     await saveHandoff(ctx, record);
 
     return {
@@ -808,7 +814,7 @@ export async function handleHandoffButton(
       data: {
         embeds: [{
           title: `Handoff Rejected: ${record.fromAgent} -> ${record.toAgent}`,
-          description: `Rejected by ${actor}. **${record.fromAgent}** continues.`,
+          description: `Rejected by <@${userId}>. **${record.fromAgent}** continues.`,
           color: COLORS.RED,
           fields: [{ name: "Reason", value: record.reason.slice(0, 1024) }],
           footer: { text: "Paperclip Handoff" },
@@ -830,7 +836,8 @@ export async function startDiscussion(
   ctx: PluginContext,
   token: string,
   threadId: string,
-  initiator: string,
+  /** The calling agent, from the authenticated run (never a tool parameter). */
+  initiatorAgent: { agentId: string; name: string },
   target: string,
   companyId: string,
   topic: string,
@@ -840,7 +847,7 @@ export async function startDiscussion(
   const discussionId = `disc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const clampedMaxTurns = Math.min(Math.max(maxTurns, 2), MAX_CONVERSATION_TURNS);
 
-  const initiatorAgentId = (await resolveAgentId(ctx, initiator, companyId)) ?? "";
+  const { agentId: initiatorAgentId, name: initiator } = initiatorAgent;
   const targetAgentId = (await resolveAgentId(ctx, target, companyId)) ?? "";
 
   const now = new Date().toISOString();
@@ -1003,11 +1010,17 @@ export async function handleDiscussionButton(
   ctx: PluginContext,
   token: string,
   customId: string,
-  actor: string,
+  /** Discord user ID of the moderator who pressed the button. */
+  userId: string,
 ): Promise<unknown> {
-  const parts = customId.split("_");
-  const action = parts[1];
-  const discussionId = parts.slice(2).join("_");
+  const parsed = DISCUSSION_BUTTON.exec(customId);
+  if (!parsed) {
+    ctx.logger.warn("Refused a malformed discussion button", { customId: customId.slice(0, 120) });
+    return respondToInteraction({ type: 4, content: "That discussion button is not valid.", ephemeral: true });
+  }
+  const action = parsed[1];
+  const discussionId = parsed[2]!;
+  const actor = `discord:${userId}`;
 
   const discussion = await getDiscussion(ctx, discussionId);
   if (!discussion) {
@@ -1044,7 +1057,7 @@ export async function handleDiscussionButton(
       data: {
         embeds: [{
           title: "Discussion Resumed",
-          description: `Resumed by ${actor}. Turn ${discussion.currentTurn}/${discussion.maxTurns}.`,
+          description: `Resumed by <@${userId}>. Turn ${discussion.currentTurn}/${discussion.maxTurns}.`,
           color: COLORS.PURPLE,
           footer: { text: `Discussion ${discussionId}` },
           timestamp: new Date().toISOString(),
@@ -1064,7 +1077,7 @@ export async function handleDiscussionButton(
       data: {
         embeds: [{
           title: "Discussion Ended",
-          description: `Ended by ${actor} after ${discussion.currentTurn} turns.`,
+          description: `Ended by <@${userId}> after ${discussion.currentTurn} turns.`,
           color: COLORS.GRAY,
           footer: { text: `Discussion ${discussionId}` },
           timestamp: new Date().toISOString(),

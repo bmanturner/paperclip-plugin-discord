@@ -112,6 +112,7 @@ const ROTATED_SECRET_ID = "66666666-6666-6666-6666-666666666666";
 const VOICE_ISSUE = "44444444-4444-4444-4444-444444444444";
 const CHANNEL_ISSUE = "55555555-5555-5555-5555-555555555555";
 const TEXT_CHANNEL = "1490608926423646298";
+const MODERATOR_ID = "100000000000000001";
 
 function storedConfig(overrides: Record<string, unknown> = {}) {
   return {
@@ -124,6 +125,7 @@ function storedConfig(overrides: Record<string, unknown> = {}) {
     enableEscalations: false,
     enableCommands: false,
     digestMode: "off",
+    moderatorUserIds: [MODERATOR_ID],
     ...overrides,
   };
 }
@@ -234,7 +236,7 @@ function typedMessage(overrides: Record<string, unknown> = {}) {
     id: "msg-2",
     channel_id: "chan-1",
     content: "a typed reply",
-    author: { id: "u1", username: "alice", bot: false },
+    author: { id: MODERATOR_ID, username: "alice", bot: false },
     message_reference: { message_id: "msg-1", channel_id: "chan-1" },
     ...overrides,
   } as any;
@@ -330,7 +332,7 @@ describe("inbound ingress — one path for typed replies and voice (F1)", () => 
     expect(String(url)).toContain("/api/issues/issue-9/comments");
     expect(JSON.parse(String(init.body))).toMatchObject({
       body: "a typed reply",
-      authorUserId: "discord:alice",
+      authorUserId: `discord:${MODERATOR_ID}`,
     });
   });
 
@@ -392,7 +394,7 @@ describe("inbound ingress — one path for typed replies and voice (F1)", () => 
     expect(commentPosts()).toHaveLength(0);
   });
 
-  it("keeps the escalation-resolved payload the refactor could have changed", async () => {
+  it("attributes an escalation resolved by reply to the moderator's user ID", async () => {
     const host = buildHost();
     await definition().setup(host.ctx);
     await host.deliver();
@@ -409,15 +411,14 @@ describe("inbound ingress — one path for typed replies and voice (F1)", () => 
 
     await gateway().onMessage(typedMessage());
 
-    // `resolvedBy` on the event is the bare username, as it has always been,
-    // while the stored record keeps the attributed `discord:` form.
+    // The event and the stored record both carry the user ID, never the username.
     expect(host.ctx.events.emit).toHaveBeenCalledWith(
       "escalation-resolved",
       COMPANY_A,
-      expect.objectContaining({ resolvedBy: "alice", responseText: "a typed reply" }),
+      expect.objectContaining({ resolvedBy: `discord:${MODERATOR_ID}`, responseText: "a typed reply" }),
     );
     expect(host.stateStore.get(`company:${COMPANY_A}:escalation_esc-1`)).toMatchObject({
-      resolvedBy: "discord:alice",
+      resolvedBy: `discord:${MODERATOR_ID}`,
     });
   });
 
