@@ -19,6 +19,8 @@ export interface OutboundPolicy {
   guildId: string | null;
   /** Longest text accepted after cleaning. Default 1800. */
   maxLength?: number;
+  /** Channel IDs whose `<#id>` mention is kept. Every other channel, user and role mention is removed. */
+  channelMentions?: readonly string[];
 }
 
 export type CleanResult = { ok: true; text: string } | { ok: false; reason: string };
@@ -29,7 +31,7 @@ export const SUPPRESS_EMBEDS_FLAG = 4;
 const DEFAULT_MAX_LENGTH = 1800;
 
 /** User, nickname, role and channel mentions. */
-const MENTION_RE = /([ \t]*)<(?:@[!&]?|#)\d+>([ \t]*)/g;
+const MENTION_RE = /([ \t]*)<(@[!&]?|#)(\d+)>([ \t]*)/g;
 /** @everyone / @here, however many "@" lead them. */
 const MASS_MENTION_RE = /@+(everyone|here)/gi;
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
@@ -74,14 +76,19 @@ function isPrivateIpv4(octets: number[]): boolean {
   return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
-/** Remove mentions until none are left (removing one can join the halves of another). */
-function removeMentions(text: string): string {
+/**
+ * Remove mentions until none are left but the kept channel mentions (removing
+ * one can join the halves of another).
+ */
+function removeMentions(text: string, keptChannels: ReadonlySet<string> | null): string {
   let previous: string;
   let current = text;
   do {
     previous = current;
     current = current
-      .replace(MENTION_RE, (_m, before: string, after: string) => (before && after ? " " : ""))
+      .replace(MENTION_RE, (match, before: string, sigil: string, id: string, after: string) =>
+        sigil === "#" && keptChannels?.has(id) ? match : before && after ? " " : "",
+      )
       .replace(MASS_MENTION_RE, "$1");
   } while (current !== previous);
   return current;
@@ -167,7 +174,8 @@ function refusal(text: string, policy: OutboundPolicy): string | null {
 /**
  * Clean text for Discord, or refuse it. Steps, in order:
  * 1. normalizeText: invisible/bidi chars stripped, look-alikes folded.
- * 2. Mentions removed; @everyone / @here lose the "@".
+ * 2. Mentions removed (except channel mentions in policy.channelMentions);
+ *    @everyone / @here lose the "@".
  * 3. Whitespace tidied. Empty → refuse.
  * 4. Refuse task IDs, UUIDs, masked links, internal hosts and paths, links to
  *    sites not allowed (Discord only as channel links for policy.guildId), and
@@ -176,7 +184,8 @@ function refusal(text: string, policy: OutboundPolicy): string | null {
  * Idempotent: cleaning a cleaned text returns it unchanged.
  */
 export function cleanOutboundText(text: string, policy: OutboundPolicy): CleanResult {
-  const cleaned = removeMentions(normalizeText(text))
+  const keptChannels = policy.channelMentions?.length ? new Set(policy.channelMentions) : null;
+  const cleaned = removeMentions(normalizeText(text), keptChannels)
     .replace(/[ \t]+$/gm, "")
     .replace(/\n{3,}/g, "\n\n")
     .trim();

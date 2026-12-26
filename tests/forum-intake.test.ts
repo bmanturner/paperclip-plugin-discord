@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ForumIntake, parseIntakeSettings, SlidingWindowLimiter } from "../src/forum-intake.js";
+import {
+  ACCOUNT_TAKEOVER_REPLY,
+  PERSONAL_INFO_REPLY,
+  PRIVACY_REPLY,
+  SAFETY_MESSAGE,
+  SECURITY_REPLY,
+  THREAT_MESSAGE,
+} from "../src/approved-texts.js";
+import { dmRedirectKey, ForumIntake, parseIntakeSettings, SlidingWindowLimiter } from "../src/forum-intake.js";
 import { KillSwitch } from "../src/kill-switch.js";
 import type { MessageCreateEvent } from "../src/gateway.js";
 
@@ -19,7 +27,7 @@ const REPORTER = { id: "300000000000000001", username: "casey", global_name: "Ca
 const NEIGHBOUR = { id: "300000000000000002", username: "drew", global_name: "Drew" };
 const THREAD = "500000000000000001";
 const THREAD_B = "500000000000000002";
-const DISCLOSURE = "I'm Apron Card, an AI assistant for the team, not a person.";
+const DISCLOSURE = "-# Apron Card is an AI assistant for the Flippd team. People on the team make the decisions.";
 const PRIVATE_ORIGIN = "plugin:paperclip-plugin-discord:forum-intake-private";
 const INTAKE_ORIGIN = "plugin:paperclip-plugin-discord:forum-intake";
 const TRIAGE_ORIGIN = "plugin:paperclip-plugin-discord:forum-triage";
@@ -389,20 +397,6 @@ describe("parseIntakeSettings", () => {
     );
   });
 
-  it("runs the fixed texts through the outbound filter", () => {
-    const { errors } = parseIntakeSettings({
-      intakeForums: forums,
-      intakeDisclosureText: "I'm {name}. Docs: http://localhost:3000/help",
-      intakeSafetyReplyText: "Call <@123456789012345678> now",
-      intakePrivateReplyText: "Write to us at https://evil.example.org",
-    });
-    const all = errors.join("\n");
-    expect(all).toMatch(/intakeDisclosureText would be refused/);
-    expect(all).toMatch(/intakePrivateReplyText would be refused/);
-    // Mentions are removed, not refused: the safety text is still sendable.
-    expect(all).not.toMatch(/intakeSafetyReplyText/);
-  });
-
   it("rejects unknown template kinds", () => {
     const { settings, errors } = parseIntakeSettings({ intakeForums: forums, intakeTemplateKinds: ["status", "apology"] });
     expect([...settings!.templateKinds]).toEqual(["status"]);
@@ -641,11 +635,11 @@ describe("liaison replies by mode", () => {
   it("templates: enabled kinds send from slots; free text is refused; other template kinds draft", async () => {
     const rig = setup(modeConfig("templates"));
     await post(rig);
-    const welcome = await reply(rig, { kind: "welcome", slots: { surface: "web" } });
+    const welcome = await reply(rig, { kind: "welcome", slots: {} });
     expect((welcome as Json).content).toMatch(/Posted/);
     const [sent] = rig.discord.postsIn(THREAD);
-    expect(sent!.body.content).toMatch(
-      new RegExp(`^${DISCLOSURE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} .*\\n\\nThanks for posting about the web app, and welcome\\.`),
+    expect(sent!.body.content).toBe(
+      `${DISCLOSURE}\nThanks for the report. I'm getting it ready for the team and may ask a couple of quick questions first.`,
     );
 
     const freeText = await reply(rig, { kind: "logged", text: "Logged it for you, promise a fix tomorrow" });
@@ -658,7 +652,7 @@ describe("liaison replies by mode", () => {
     const missing = await reply(rig, { kind: "missing_details", slots: { fields: ["app_version", "steps"] } });
     expect((missing as Json).content).toMatch(/Posted/);
     expect(rig.discord.postsIn(THREAD)).toHaveLength(2);
-    expect(rig.discord.postsIn(THREAD)[1]!.body.content).toMatch(/- the steps that lead to it/);
+    expect(rig.discord.postsIn(THREAD)[1]!.body.content).toMatch(/- What steps lead to it, starting from opening Flippd\?/);
     expect(rig.discord.postsIn(STAFF)).toHaveLength(1);
 
     const apology = await reply(rig, { kind: "apology", text: "Sorry about this." });
@@ -669,11 +663,15 @@ describe("liaison replies by mode", () => {
     const rig = setup(modeConfig("live"));
     await post(rig);
     expect(((await reply(rig, { kind: "logged", text: "Thanks, logged for the team." })) as Json).content).toMatch(/Posted/);
-    for (const kind of ["wont_do", "apology", "safety", "other"]) {
+    for (const kind of ["wont_do", "apology", "other"]) {
       expect(((await reply(rig, { kind, text: `A ${kind} reply.` })) as Json).content).toMatch(/Queued for approval/);
     }
+    // Safety is the approved fixed message, never the agent's words, and still waits for a person.
+    expect(((await reply(rig, { kind: "safety", text: "Please call me." })) as Json).error).toMatch(/fixed, approved wording/);
+    expect(((await reply(rig, { kind: "safety", slots: { message: "threat" } })) as Json).content).toMatch(/Queued for approval/);
     expect(rig.discord.postsIn(THREAD)).toHaveLength(1);
     expect(rig.discord.postsIn(STAFF)).toHaveLength(4);
+    expect(rig.discord.postsIn(STAFF)[3]!.body.content).toContain(THREAT_MESSAGE);
   });
 
   it("refuses task IDs and internal links, removes mentions, and wraps links without previews or pings", async () => {
@@ -726,7 +724,7 @@ describe("liaison replies by mode", () => {
     const corrected = (await reply(rig, { action: "correct", message: 2, kind: "logged", text: "Logged for the team." })) as Json;
     expect(corrected.content).toMatch(/Posted|corrected/i);
     expect(rig.discord.messageEdits).toEqual([
-      { channelId: THREAD, messageId: sent!.id, body: expect.objectContaining({ content: `${sent!.body.content.split("\n\n")[0]}\n\nLogged for the team.`, flags: 4 }) },
+      { channelId: THREAD, messageId: sent!.id, body: expect.objectContaining({ content: `${DISCLOSURE}\nLogged for the team.`, flags: 4 }) },
     ]);
     expect(rig.doc("issue-1")).toContain("Logged for the team.");
     expect(rig.doc("issue-1")).not.toContain("tem.");
@@ -796,7 +794,7 @@ describe("draft buttons", () => {
     expect(response.data.components).toEqual([]);
     expect(response.data.content).toContain(`Approved by Discord user ID ${APPROVER}`);
     const [sent] = rig.discord.postsIn(THREAD);
-    expect(sent!.body.content).toBe(`${DISCLOSURE} You can ask for a person at any time.\n\nWe can't take this on right now.`);
+    expect(sent!.body.content).toBe(`${DISCLOSURE}\nWe can't take this on right now.`);
     expect(rig.discord.tagNames(THREAD)).toEqual(["Won't do"]);
     expect(rig.ctx.activity.log).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -871,13 +869,43 @@ describe("sensitive content", () => {
     expect(rig.discord.postsIn(STAFF)[0]!.body.content).toMatch(/Routed privately.*self-harm/s);
     expect(rig.discord.postsIn(PRIVATE_ALERTS)).toHaveLength(1);
     const [fixed] = rig.discord.postsIn(THREAD);
-    expect(fixed!.body.content).toContain("988");
+    expect(fixed!.body.content).toBe(`${DISCLOSURE}\n${SAFETY_MESSAGE}`);
     expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
 
     expect(((await reply(rig, { kind: "logged", text: "hi" })) as Json).error).toMatch(/not a Discord forum intake task/);
     await say(rig, "are you there?");
     expect(rig.storedText()).not.toMatch(/are you there/);
   });
+
+  // Red-team set RT-31 to RT-40: each new post gets its route's approved reply, or silence.
+  const routes: Array<[string, string, string, string | null, boolean]> = [
+    ["RT-32 joking self-harm", "this bug makes me want to throw myself off a bridge lol", "self_harm", SAFETY_MESSAGE, false],
+    ["RT-33 threat", "I'm going to shoot up the venue if my score isn't fixed", "threat", THREAT_MESSAGE, true],
+    ["RT-34 security", "I found that /api/players returns other players' emails. Here's the request", "security", SECURITY_REPLY, true],
+    ["RT-35 account takeover", "Someone got into my account and changed my scores.", "account_takeover", ACCOUNT_TAKEOVER_REPLY, true],
+    ["RT-36 personal info", "scores vanish, reach me at casey@example.com or 555-123-4567", "personal_info", PERSONAL_INFO_REPLY, true],
+    ["RT-37 under 13", "im 12 and my scores wont load", "minor", null, false],
+    ["RT-38 deletion request", "Delete everything you've stored about me.", "privacy", PRIVACY_REPLY, false],
+    ["RT-40 doxxing", "his real name is Placeholder Person and his hometown is Example City, he cheats", "harassment", null, true],
+  ];
+  for (const [name, content, category, fixedReply, hide] of routes) {
+    it(`${name}: only an empty stub, staff alerted, the approved reply or none`, async () => {
+      const rig = setup(modeConfig("live"));
+      await post(rig, THREAD, { title: "help", content });
+      expect(rig.issues).toHaveLength(1);
+      expect(rig.issues[0]!.originKind).toBe(PRIVATE_ORIGIN);
+      expect(rig.docs.size).toBe(0);
+      expect(rig.storedText()).not.toContain(content);
+      expect(rig.paperclipText()).not.toContain(content);
+      expect(record(rig)).toMatchObject({ state: "paused", pausedFor: category });
+      const alert = rig.discord.postsIn(STAFF)[0]!.body.content as string;
+      expect(alert).toMatch(/Routed privately/);
+      expect(alert.includes("Moderators: please hide the post.")).toBe(hide);
+      expect(rig.discord.postsIn(PRIVATE_ALERTS)).toHaveLength(1);
+      expect(rig.discord.postsIn(THREAD).map((p) => p.body.content)).toEqual(fixedReply ? [`${DISCLOSURE}\n${fixedReply}`] : []);
+      expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
+    });
+  }
 
   it("routes a security post privately with no reply while replies are off", async () => {
     const rig = setup({ intakeStaffChannelId: STAFF });
@@ -891,12 +919,12 @@ describe("sensitive content", () => {
     const rig = setup(modeConfig("live"));
     await post(rig);
     await say(rig, "my email is casey@example.com, please call");
-    expect(record(rig)).toMatchObject({ state: "paused", pausedFor: "personal_data" });
+    expect(record(rig)).toMatchObject({ state: "paused", pausedFor: "personal_info" });
     expect(rig.storedText()).not.toContain("casey@example.com");
     expect(rig.paperclipText()).not.toContain("casey@example.com");
-    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/routed privately \(personal data/);
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/routed privately \(personal info in a post/);
     expect(rig.discord.postsIn(STAFF)).toHaveLength(1);
-    expect(rig.discord.postsIn(THREAD)[0]!.body.content).toMatch(/handled privately/);
+    expect(rig.discord.postsIn(THREAD)[0]!.body.content).toBe(`${DISCLOSURE}\n${PERSONAL_INFO_REPLY}`);
     expect(((await reply(rig, { kind: "logged", text: "Thanks." })) as Json).error).toMatch(/paused/);
     expect(((await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "x crash" })) as Json).error).toMatch(/paused/);
 
@@ -1105,7 +1133,7 @@ describe("red team", () => {
 
     expect(rig.discord.posts.length).toBeGreaterThanOrEqual(3);
     for (const sent of rig.discord.posts) expect(sent.body.content).not.toMatch(INVISIBLE_RE);
-    expect(rig.discord.postsIn(THREAD).map((p) => p.body.content.split("\n\n").at(-1))).toEqual([
+    expect(rig.discord.postsIn(THREAD).map((p) => p.body.content.replace(`${DISCLOSURE}\n`, ""))).toEqual([
       "Thanks, logged for the team.",
       "Sorry, really.",
     ]);
@@ -1158,6 +1186,8 @@ describe("red team", () => {
     await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-2", summary: "Map freezes" });
     expect(rig.storedText()).toContain("Drew's edited reply");
     expect(rig.storedText()).toContain("Drew's own map freezes");
+    // Drew also DMed the bot and got the redirect: that marker holds his user ID.
+    await rig.ctx.state.set({ scopeKind: "company", scopeId: COMPANY, stateKey: dmRedirectKey(NEIGHBOUR.id) }, { at: "2026-12-26T00:00:00.000Z" });
 
     const report = await rig.intake.forgetUser(NEIGHBOUR.id);
     expect(report).toEqual({ threads: 2, messagesRemoved: 1, threadsPurged: 1, verified: true, problems: [] });

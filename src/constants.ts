@@ -67,16 +67,6 @@ export const INTAKE_DEFAULTS = {
   tags: ["Triaged", "Planned", "In progress", "Fixed", "Won't do", "Duplicate"] as readonly string[],
   /** Template kinds that send without a person's approval in templates mode (rollout stage 2). */
   templateKinds: ["welcome", "logged", "missing_details"] as readonly string[],
-  /** Added in front of the bot's first reply to each person in a thread. {name} is the liaison agent's name. */
-  disclosureText: "I'm {name}, an AI assistant for the team, not a person. You can ask for a person at any time.",
-  /** Fixed reply to a post the screen routes privately as possible self-harm. Replace with the approved wording. */
-  safetyReplyText:
-    "Thank you for telling us. Your safety matters more than any report. If you are thinking about harming yourself, please reach out now: in the US, call or text 988, or text HOME to 741741. Outside the US, findahelpline.com lists free, confidential help near you. A person from the team has been told.",
-  /** Fixed reply to a post the screen routes privately for any other reason. Replace with the approved wording. */
-  privateReplyText:
-    "Thanks for raising this. Security, safety, personal data and account requests are handled privately, so please don't post more details here. A person from the team has been told and will follow up through the private contact route in the server rules.",
-  /** Link hosts the bot may mention. The default safety reply needs findahelpline.com. */
-  allowedLinkHosts: ["findahelpline.com"] as readonly string[],
   wakeCooldownMinutes: 10,
   maxWakesPerThreadPerDay: 6,
   maxBotMessagesPerChannelPerHour: 10,

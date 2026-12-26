@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { cleanOutboundText, OutboundLimiter, type OutboundPolicy } from "../src/outbound-safety.js";
-import { renderTemplate, MISSING_FIELDS, STATUS_VALUES, SURFACES, type ReportKind } from "../src/community-templates.js";
+import { DISCLOSURE_LINE } from "../src/approved-texts.js";
+import { renderTemplate, MISSING_FIELDS, STATUS_VALUES, type ReportKind } from "../src/community-templates.js";
+import { SENSITIVE_ROUTES } from "../src/sensitive-screen.js";
 import { textHash } from "../src/text-safety.js";
 
 const GUILD = "100000000000000001";
@@ -50,6 +52,24 @@ describe("cleanOutboundText: mentions", () => {
 
   it("removes mentions rebuilt by removing another", () => {
     expect(clean("x <@<@1>2> @every<@3>one")).toBe("x everyone");
+  });
+
+  it("keeps only the channel mentions the policy lists", () => {
+    const policy: OutboundPolicy = { ...POLICY, channelMentions: ["111", "222"] };
+    expect(clean("post in **<#111>** or **<#222>**", policy)).toBe("post in **<#111>** or **<#222>**");
+    expect(clean("<#111> <#333> <@111> <@&222> <@!111> hi", policy)).toBe("<#111> hi");
+    // Removing a mention that is not kept cannot smuggle one in.
+    expect(clean("a <@<@1>2> b <#3<@4>33>", policy)).toBe("a b");
+    // Without the option every channel mention still goes.
+    expect(clean("post in <#111>")).toBe("post in");
+  });
+
+  it("is idempotent with kept channel mentions", () => {
+    const policy: OutboundPolicy = { ...POLICY, channelMentions: ["111"] };
+    for (const text of ["<#111>  <@2>  <#111>", " x<#111><#333>y ", "<#1<@2>11> and @everyone <#111>"]) {
+      const once = clean(text, policy);
+      expect(clean(once, policy)).toBe(once);
+    }
   });
 });
 
@@ -152,7 +172,7 @@ describe("cleanOutboundText: whitespace and idempotence", () => {
     }
   });
 
-  it("passes every rendered community template", () => {
+  it("passes every rendered community template, and sends the approved fixed texts unchanged", () => {
     const policy: OutboundPolicy = { allowedLinkHosts: [], taskPrefixes: ["FOG"], internalHosts: [], guildId: GUILD };
     const duplicateUrl = `https://discord.com/channels/${GUILD}/300000000000000001`;
     const texts: string[] = [];
@@ -161,16 +181,12 @@ describe("cleanOutboundText: whitespace and idempotence", () => {
       const slotSets: [Parameters<typeof renderTemplate>[0], unknown][] = [
         ["welcome", {}],
         ["logged", {}],
-        ...Object.keys(SURFACES).flatMap((surface) => [
-          ["welcome", { surface }] as [Parameters<typeof renderTemplate>[0], unknown],
-          ["logged", { surface }] as [Parameters<typeof renderTemplate>[0], unknown],
-        ]),
         ...Object.keys(MISSING_FIELDS).map(
           (field) => ["missing_details", { fields: [field] }] as [Parameters<typeof renderTemplate>[0], unknown],
         ),
-        ["missing_details", { fields: Object.keys(MISSING_FIELDS).slice(0, 5) }],
         ...Object.keys(STATUS_VALUES).map((status) => ["status", { status }] as [Parameters<typeof renderTemplate>[0], unknown]),
-        ["duplicate", { duplicateOf: "the earlier thread" }],
+        ["safety", { message: "self_harm" }],
+        ["safety", { message: "threat" }],
       ];
       for (const [kind, slots] of slotSets) {
         const rendered = renderTemplate(kind, slots, ctx);
@@ -178,10 +194,20 @@ describe("cleanOutboundText: whitespace and idempotence", () => {
         texts.push(rendered.text);
       }
     }
-    for (const text of texts) {
-      const result = cleanOutboundText(text, policy);
-      expect(result, text).toMatchObject({ ok: true });
-    }
+    // Approved wording must reach Discord exactly: cleaning may not change a character.
+    const fixed = [
+      ...texts,
+      ...Object.values(SENSITIVE_ROUTES).flatMap((route) => (route.reply ? [route.reply, `${DISCLOSURE_LINE}\n${route.reply}`] : [])),
+    ];
+    for (const text of fixed) expect(cleanOutboundText(text, policy), text).toEqual({ ok: true, text });
+
+    const duplicate = renderTemplate("duplicate", { duplicateOf: "FOG-9" }, { reportKind: "bug", duplicateUrl });
+    if (!duplicate.ok) throw new Error(duplicate.reason);
+    // The thread link is wrapped so it shows no preview.
+    expect(cleanOutboundText(duplicate.text, policy)).toEqual({
+      ok: true,
+      text: `Thanks! This one's already being tracked here: <${duplicateUrl}>. Anything you add there helps.`,
+    });
   });
 });
 

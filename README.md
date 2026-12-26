@@ -312,14 +312,11 @@ Forum intake is designed for a **separate, community-facing bot**: install this 
      "intakeStaffChannelId": "<private staff channel ID>",
      "intakeDraftApproverIds": ["<Discord user ID>", "<Discord user ID>"],
      "moderatorUserIds": ["<Discord user ID>"],
-     "intakeStaffNames": ["<names members must not imitate>"],
-     "intakeAllowedLinkHosts": ["findahelpline.com", "<your site>"],
-     "intakeSafetyReplyText": "<approved safety reply>",
-     "intakePrivateReplyText": "<approved private-route reply>"
+     "intakeStaffNames": ["<names members must not imitate>"]
    }
    ```
 
-   Set `defaultGuildId` to the community server so `/community` is registered there. Replace the default fixed replies with your approved wording; any link or email domain they mention must be in `intakeAllowedLinkHosts`, or the settings save is refused.
+   Set `defaultGuildId` to the community server so `/community` is registered there. The fixed replies, the disclosure line and the templates are the approved wording, written into the plugin (`src/approved-texts.ts`, `src/community-templates.ts`): changing a word is a code change that needs Brendan's approval.
 6. **Upgrading** adds plugin capabilities: `issues.update`, `issue.documents.read`, `issue.documents.write`, `agents.pause` (the kill switch) and `activity.log.write` (the audit log). Approve them when Paperclip asks.
 
 Forum tags never follow the task's status: closing a task changes nothing in Discord, because a task can close before its fix is live. The liaison sets the thread's tag with `discord_intake_reply` (see below) when the outcome is real for the community. The tags it may set are `intakeTags` (default: Triaged, Planned, In progress, Fixed, Won't do, Duplicate). The plugin creates any of them the forum lacks (Discord allows 20 tags per forum) and only ever swaps these tags on a thread: tags the reporter picked stay. The intake task is the tracking task for the post, so leave it open while work happens (for example in subtasks) and close it when the fix or feature ships or won't be done.
@@ -329,7 +326,8 @@ Forum tags never follow the task's status: closing a task changes nothing in Dis
 Triage and the public voice are separate. The **owner agent** triages the task; the **liaison agent** is the only one that can speak in the thread or change its tag. Task comments and status changes never reach Discord, whoever makes them.
 
 - **Replies and tags go through the `discord_intake_reply` tool**, called with the task (`ABC-123` or its ID), a `kind` (welcome, logged, missing_details, status, duplicate, wont_do, apology, safety, other) and `text` or template `slots`, plus an optional `tag`. The tag must be one of `intakeTags` (any letter case); it replaces the thread's previous intake tag. With `action: "correct"` or `"delete"` and a `message` number it corrects or deletes one of the bot's own posts. Only the forum's liaison agent can call it, and only for that forum's tasks; the caller is taken from the agent's run, never from the arguments. Each reply and tag change is recorded on the task.
-- **Templates** (welcome, logged, missing_details, status, duplicate) are written in the plugin and take fixed slots only: a surface, missing fields from a fixed list, a status value, or the task that this one duplicates (the plugin looks up its thread link). Free text in a slot is refused.
+- **Templates** (welcome, logged, missing_details, status, duplicate) are written in the plugin and take fixed slots only: up to 3 questions from a fixed list, a status (triaged, planned, in_progress, fixed), or the task that this one duplicates (the plugin looks up its thread link). Free text in a slot is refused. Templates never restate the problem.
+- **Safety replies** are never written by the agent: `kind: "safety"` with slot `message` (`self_harm` or `threat`) drafts the approved safety message or its companion for threats and child safety, for an approver to send.
 - **`publicReplyMode` decides what the tool does:**
 
   | Mode | Template kinds | wont_do, apology, safety, other | Rate-limit note |
@@ -341,18 +339,32 @@ Triage and the public voice are separate. The **owner agent** triages the task; 
 
 - **Drafts** go to the staff channel with **Send**, **Edit** and **Reject** buttons. Only the Discord user IDs in `intakeDraftApproverIds` can press them. Send posts exactly the text shown (the button carries its hash); Edit changes the text and needs a fresh Send.
 - **Outbound safety, on every message** (threads and staff channels): invisible, bidirectional and look-alike characters are stripped; mentions are removed and never ping; link previews are off; task IDs, Paperclip and internal links, masked links and links to hosts outside `intakeAllowedLinkHosts` are refused; and per-channel, per-hour, in-a-row and repeat caps stop floods and loops (`intakeMaxBotMessages…`).
-- **AI disclosure:** the bot's first reply to each person in a thread starts with `intakeDisclosureText`.
+- **AI disclosure:** the bot's first reply to each person in a thread starts with the small-print line "Apron Card is an AI assistant for the Flippd team. People on the team make the decisions."
+- **Direct messages:** the community bot answers a person's first DM, once ever, with the approved pointer to the bug and feature forums (as channel links) and admin@flippd.gg. It needs both a bug and a feature forum configured, and never reads or stores the DM.
 - **Wakes:** only the reporter's and moderators' messages wake the liaison, at most once per thread every `intakeWakeCooldownMinutes` (10) and `intakeMaxWakesPerThreadPerDay` (6) times a day. Other members' messages are recorded for its next look.
 - **Triage form:** the liaison calls `discord_intake_triage` with a one-line summary, surface, severity and short details in its own words. The plugin files the owner's triage task under the intake task, quotes the reporter's exact messages (the numbers the liaison picks) in a labelled **Reporter's words** document, and leaves attachments in Discord for people to open.
 - **Audit log:** every message the bot sends, edits or deletes is written to Paperclip's activity log with its channel, thread, kind, text hash, approver and time (never the text).
 
 #### The private route
 
-Each new post, reply and edit is screened before anything is stored. A match for possible self-harm, an under-13 poster, a security report or a personal-data or account request:
+Each new post, reply and edit is screened before anything is stored. A match:
 - creates an empty stub task (no content, unassigned) instead of a real task, or adds a content-free note to the existing one;
-- alerts the staff channel and `intakePrivateAlertChannelId`, with the thread link;
+- alerts the staff channel and `intakePrivateAlertChannelId`, with the thread link, and asks the moderators to hide the post where the route says so;
 - pauses the thread: nothing more is recorded and the liaison can't reply there;
-- posts the fixed reply (`intakeSafetyReplyText` for self-harm, `intakePrivateReplyText` otherwise) unless public replies are off.
+- posts the route's approved fixed reply, unless public replies are off:
+
+  | Route | Reply | Moderators hide the post |
+  |---|---|---|
+  | Self-harm (leans toward false positives) | The safety message: 988, Crisis Text Line, findahelpline.com | No |
+  | Threats of violence, child safety | The short companion message | Yes |
+  | Security hole or exposed data | Security reply, pointing to admin@flippd.gg | Yes |
+  | Account takeover | Account reply, pointing to admin@flippd.gg | Yes |
+  | Personal info in a post | Personal-info reply | Yes |
+  | Privacy, deletion and legal requests | Privacy reply, pointing to admin@flippd.gg | No |
+  | Harassment, hate, raids, doxxing | None: nothing is repeated in the thread | Yes |
+  | Someone who says they're under 13 | None; what they wrote here is purged | No |
+
+  A request only to delete a Flippd account isn't routed: the liaison points to Settings → Delete account.
 
 If it was a false alarm, a moderator runs `/community release thread:<thread>` to file it as a normal report.
 

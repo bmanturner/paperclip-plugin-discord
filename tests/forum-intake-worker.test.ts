@@ -382,7 +382,7 @@ describe("forum intake in the worker", () => {
     expect(posted).toHaveLength(1);
     // The first post to the reporter carries the AI disclosure line.
     expect(posted[0].body?.content).toBe(
-      "I'm Apron Card, an AI assistant for the team, not a person. You can ask for a person at any time.\n\nFixed in 1.5",
+      "-# Apron Card is an AI assistant for the Flippd team. People on the team make the decisions.\nFixed in 1.5",
     );
     expect(posted[0].body).toMatchObject({ allowed_mentions: { parse: [] }, flags: 4 });
   });
@@ -672,7 +672,7 @@ describe("red team", () => {
     expect(sent.type).toBe(7);
     const posted = host.discord.posts(THREAD);
     expect(posted).toHaveLength(1);
-    expect(String(posted[0].body?.content)).toMatch(/\n\nWe found the cause\.$/);
+    expect(String(posted[0].body?.content)).toMatch(/\nWe found the cause\.$/);
     // A replayed click after the decision sends nothing more.
     const replay = (await gw.onInteraction(click(buttons.send))) as InteractionReply;
     expect(replay.data?.content).toMatch(/already sent/);

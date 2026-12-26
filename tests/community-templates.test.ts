@@ -1,22 +1,22 @@
 import { describe, expect, it } from "vitest";
+import { SAFETY_MESSAGE, THREAT_MESSAGE } from "../src/approved-texts.js";
 import {
   ALWAYS_DRAFT_KINDS,
   MISSING_FIELDS,
   REPLY_KINDS,
   STATUS_VALUES,
-  SURFACES,
   TEMPLATE_KINDS,
   describeTemplates,
   isReplyKind,
   isTemplateKind,
   renderTemplate,
   type RenderResult,
-  type ReportKind,
-  type TemplateKind,
+  type SlottedKind,
 } from "../src/community-templates.js";
 
 const DUP_URL = "https://discord.com/channels/111/222";
-const REPORT_KINDS: ReportKind[] = ["bug", "feature"];
+const bug = { reportKind: "bug" as const, duplicateUrl: DUP_URL };
+const feature = { reportKind: "feature" as const, duplicateUrl: DUP_URL };
 
 function ok(result: RenderResult): string {
   if (!result.ok) throw new Error(`expected ok, got: ${result.reason}`);
@@ -24,147 +24,135 @@ function ok(result: RenderResult): string {
 }
 
 function refused(result: RenderResult): string {
-  if (result.ok) throw new Error(`expected refusal, got: ${result.text}`);
+  if (result.ok) throw new Error(`expected a refusal, got: ${result.text}`);
   return result.reason;
 }
 
-/** Every valid rendering we can produce, for the content checks below. */
-function allRenderings(): string[] {
-  const out: string[] = [];
-  for (const reportKind of REPORT_KINDS) {
-    const ctx = { reportKind, duplicateUrl: DUP_URL };
-    for (const kind of ["welcome", "logged"] as const) {
-      out.push(ok(renderTemplate(kind, {}, ctx)));
-      for (const surface of Object.keys(SURFACES)) out.push(ok(renderTemplate(kind, { surface }, ctx)));
-    }
-    const fieldKeys = Object.keys(MISSING_FIELDS);
-    for (let i = 0; i < fieldKeys.length; i += 5) {
-      out.push(ok(renderTemplate("missing_details", { fields: fieldKeys.slice(i, i + 5) }, ctx)));
-    }
-    for (const status of Object.keys(STATUS_VALUES)) out.push(ok(renderTemplate("status", { status }, ctx)));
-    out.push(ok(renderTemplate("duplicate", { duplicateOf: "thread-abc" }, ctx)));
-  }
-  return out;
-}
-
-describe("kind lists", () => {
-  it("templates are reply kinds and always-draft kinds have no template", () => {
-    for (const kind of TEMPLATE_KINDS) expect(isReplyKind(kind)).toBe(true);
-    for (const kind of ALWAYS_DRAFT_KINDS) expect(isTemplateKind(kind)).toBe(false);
-    expect([...ALWAYS_DRAFT_KINDS].sort()).toEqual(["apology", "other", "safety", "wont_do"]);
-    expect(REPLY_KINDS.filter((k) => !isTemplateKind(k) && !ALWAYS_DRAFT_KINDS.has(k))).toEqual([]);
-  });
-
-  it("guards reject junk", () => {
-    for (const v of ["Welcome", "", null, undefined, 3, ["welcome"], { kind: "welcome" }, "toString"]) {
-      expect(isReplyKind(v)).toBe(false);
-      expect(isTemplateKind(v)).toBe(false);
-    }
-  });
-});
-
-describe("renderTemplate: valid slots", () => {
-  it("renders every kind", () => {
-    const ctx = { reportKind: "bug" as const, duplicateUrl: DUP_URL };
-    expect(ok(renderTemplate("welcome", undefined, ctx))).toContain("person");
-    expect(ok(renderTemplate("logged", { surface: "iphone" }, ctx))).toContain("bug report about the iPhone app is logged");
-    expect(ok(renderTemplate("logged", { surface: "tv_board" }, ctx))).toContain("bug report about the TV Board is logged");
-    expect(ok(renderTemplate("logged", {}, { reportKind: "feature" }))).toContain("feature request is logged");
-    expect(ok(renderTemplate("missing_details", { fields: ["steps", "page_url"] }, ctx))).toContain(
-      "\n- the steps that lead to it\n- the page address (URL)\n",
+// The approved golden-example text (FOG-125, Dec 26, 2026), word for word.
+describe("renderTemplate: the approved wording", () => {
+  it("welcome", () => {
+    expect(ok(renderTemplate("welcome", {}, bug))).toBe(
+      "Thanks for the report. I'm getting it ready for the team and may ask a couple of quick questions first.",
     );
-    expect(ok(renderTemplate("status", { status: "triaged" }, ctx))).toContain("queue");
-    expect(ok(renderTemplate("duplicate", { duplicateOf: "x" }, ctx)).split("\n")).toContain(DUP_URL);
+    expect(ok(renderTemplate("welcome", undefined, feature))).toBe(
+      "Thanks for the idea. I'm getting it ready for the team and may ask a couple of quick questions first.",
+    );
   });
 
-  it("treats null optional slots as not given", () => {
-    const ctx = { reportKind: "bug" as const };
-    expect(ok(renderTemplate("welcome", { surface: null }, ctx))).toBe(ok(renderTemplate("welcome", {}, ctx)));
+  it("logged", () => {
+    expect(ok(renderTemplate("logged", {}, bug))).toBe(
+      "Logged. The team will look at it, and I'll post here when there's an update.",
+    );
+    expect(ok(renderTemplate("logged", {}, feature))).toBe(
+      "Logged. The team reviews feature requests and decides which ones to take on. I'll post the decision here.",
+    );
   });
 
-  it("planned and in_progress promise no date or shipping", () => {
-    for (const reportKind of REPORT_KINDS) {
-      for (const status of ["planned", "in_progress"]) {
-        const text = ok(renderTemplate("status", { status }, { reportKind }));
-        expect(text).toMatch(/no date yet/);
-        expect(text).not.toMatch(/\b(will (ship|be (released|fixed|available))|soon|next (week|month|release)|fixed)\b/i);
-      }
+  it("missing_details: the filled example", () => {
+    expect(ok(renderTemplate("missing_details", { fields: ["surface", "steps", "screenshot"] }, bug))).toBe(
+      [
+        "Thanks, that helps. A few more details for the team:",
+        "- Was this on the website, the TV Board or a phone app?",
+        "- What steps lead to it, starting from opening Flippd?",
+        "- Could you add a screenshot? Please crop out any personal info first.",
+      ].join("\n"),
+    );
+  });
+
+  it("missing_details: every question", () => {
+    expect(MISSING_FIELDS).toEqual({
+      surface: "Was this on the website, the TV Board or a phone app?",
+      browser_os: "Which browser and operating system were you using?",
+      page_url: "Which page were you on? The address from the top of the browser is perfect.",
+      app_version: "Which app version is it? It's under More options → About.",
+      device: "Which phone or tablet was it?",
+      steps: "What steps lead to it, starting from opening Flippd?",
+      expected_actual: "What did you expect to happen, and what happened instead?",
+      when: "Roughly when did it happen?",
+      where: "Which venue or event was it?",
+      game: "Which game was it on?",
+      screenshot: "Could you add a screenshot? Please crop out any personal info first.",
+    });
+  });
+
+  it("status, the same for bugs and feature requests", () => {
+    const expected: Record<string, string> = {
+      triaged: "Update: the team has reviewed this and it's on their list. There's no date yet; I'll post here when that changes.",
+      planned: "Update: this is now marked *Planned*. That isn't a date, but I'll post here when there's more to share.",
+      in_progress: "Update: the team is working on this now. I'll post here once it's live.",
+      fixed: "This is fixed and live now. If you still see it after refreshing the page or restarting the app, reply here.",
+    };
+    expect(Object.keys(STATUS_VALUES)).toEqual(Object.keys(expected));
+    for (const [status, text] of Object.entries(expected)) {
+      expect(ok(renderTemplate("status", { status }, bug))).toBe(text);
+      expect(ok(renderTemplate("status", { status }, feature))).toBe(text);
     }
   });
 
-  it("says fixed/live only for fixed_live, and asks to report if it still happens", () => {
-    const text = ok(renderTemplate("status", { status: "fixed_live" }, { reportKind: "bug" }));
-    expect(text).toMatch(/live for users/);
-    expect(text).toMatch(/still happens/);
-    for (const reportKind of REPORT_KINDS) {
-      for (const status of Object.keys(STATUS_VALUES).filter((s) => s !== "fixed_live")) {
-        expect(ok(renderTemplate("status", { status }, { reportKind }))).not.toMatch(/\b(fix|fixed|live)\b/i);
-      }
-    }
+  it("duplicate", () => {
+    expect(ok(renderTemplate("duplicate", { duplicateOf: "FOG-9" }, bug))).toBe(
+      `Thanks! This one's already being tracked here: ${DUP_URL}. Anything you add there helps.`,
+    );
   });
 
-  it("rendered texts carry no mentions, task ids, URLs (other than duplicateUrl), emoji or exclamation marks", () => {
-    for (const text of allRenderings()) {
-      expect(text).not.toContain("@");
-      expect(text).not.toContain("!");
-      expect(text).not.toMatch(/\b[A-Za-z]+-\d+\b/);
-      expect(text).not.toMatch(/\p{Extended_Pictographic}/u);
-      const withoutDup = text.replace(DUP_URL, "");
-      expect(withoutDup).not.toMatch(/https?:|www\.|\b[a-z0-9-]+\.(com|net|org|io|app|dev|ai|co)\b/i);
-      expect(text).not.toMatch(/\b(AI|bot)\b/);
-    }
+  it("safety: the approved safety message and its companion", () => {
+    expect(ok(renderTemplate("safety", { message: "self_harm" }, bug))).toBe(SAFETY_MESSAGE);
+    expect(ok(renderTemplate("safety", { message: "threat" }, bug))).toBe(THREAT_MESSAGE);
   });
 });
 
 describe("renderTemplate: refusals", () => {
-  const ctx = { reportKind: "bug" as const, duplicateUrl: DUP_URL };
-  const cases: [string, TemplateKind, unknown, RegExp][] = [
-    ["unknown slot name", "welcome", { surface: "web", note: "hi" }, /no slot "note".*Allowed slots: surface/],
-    ["wrong-case slot name", "status", { Status: "triaged" }, /no slot "Status".*Allowed slots: status/],
-    ["free text status", "status", { status: "fixed tomorrow, promise" }, /free text.*triaged, planned, in_progress/],
-    ["wrong-case value", "logged", { surface: "Web" }, /free text.*web, tv_board, iphone, android/],
-    ["prototype key", "logged", { surface: "toString" }, /web, tv_board, iphone, android/],
-    ["number value", "status", { status: 1 }, /a number.*triaged/],
-    ["object value", "logged", { surface: { web: true } }, /an? object.*web, tv_board, iphone/],
-    ["array value", "status", { status: ["triaged"] }, /a list.*triaged/],
-    ["missing status", "status", {}, /"status" slot is required.*triaged/],
-    ["missing fields", "missing_details", {}, /"fields" slot is required.*app_version/],
-    ["fields not a list", "missing_details", { fields: "steps" }, /list of 1 to 5.*app_version/],
-    ["empty fields", "missing_details", { fields: [] }, /list of 1 to 5.*steps/],
-    ["duplicate fields", "missing_details", { fields: ["steps", "steps"] }, /twice.*app_version/],
-    ["six fields", "missing_details", { fields: ["app_version", "browser", "os", "device", "steps", "time"] }, /1 to 5/],
-    ["free text field", "missing_details", { fields: ["steps", "your password"] }, /free text.*screenshot/],
-    ["junk in fields", "missing_details", { fields: ["steps", 7] }, /a number.*steps/],
-    ["missing duplicateOf", "duplicate", {}, /"duplicateOf" slot is required/],
-    ["non-string duplicateOf", "duplicate", { duplicateOf: 12 }, /duplicateOf/],
-    ["slots as array", "welcome", ["web"], /must be an object with: surface/],
-    ["slots as string", "status", "triaged", /must be an object with: status/],
+  const cases: Array<[string, SlottedKind, unknown, RegExp]> = [
+    ["a slot on welcome", "welcome", { surface: "web" }, /no slot "surface"\. Allowed slots: none/],
+    ["free text in a slot", "status", { status: "shipping Friday" }, /got free text; it must be one of: triaged, planned, in_progress, fixed/],
+    ["the retired fixed_live status", "status", { status: "fixed_live" }, /got free text/],
+    ["a wrong-case value", "status", { status: "Triaged" }, /got free text/],
+    ["a prototype key", "status", { status: "constructor" }, /got free text/],
+    ["an object value", "status", { status: { x: 1 } }, /got a object/],
+    ["fields not a list", "missing_details", { fields: "steps" }, /must be a list of 1 to 3/],
+    ["empty fields", "missing_details", { fields: [] }, /must be a list of 1 to 3/],
+    ["four fields", "missing_details", { fields: ["surface", "steps", "game", "when"] }, /must be a list of 1 to 3/],
+    ["a repeated field", "missing_details", { fields: ["steps", "steps"] }, /lists "steps" twice/],
+    ["a field not on the list", "missing_details", { fields: ["your password"] }, /got free text/],
+    ["missing status", "status", {}, /"status" slot is required/],
+    ["slots as an array", "status", ["triaged"], /must be an object with: status/],
+    ["a safety message not on the list", "safety", { message: "Please call me" }, /one of: self_harm, threat/],
+    ["safety without its slot", "safety", {}, /"message" slot is required/],
   ];
   for (const [name, kind, slots, reason] of cases) {
     it(`refuses ${name}`, () => {
-      expect(refused(renderTemplate(kind, slots, ctx))).toMatch(reason);
+      expect(refused(renderTemplate(kind, slots, bug))).toMatch(reason);
     });
   }
 
-  it("refuses duplicate without a resolved link", () => {
-    for (const duplicateUrl of [undefined, null, "", "  ", "not a url", "https://a.b/x y"]) {
-      expect(refused(renderTemplate("duplicate", { duplicateOf: "x" }, { reportKind: "bug", duplicateUrl }))).toMatch(
+  it("refuses a duplicate without a resolved https link", () => {
+    for (const duplicateUrl of [null, "", "http://discord.com/x", "https://a b"]) {
+      expect(refused(renderTemplate("duplicate", { duplicateOf: "FOG-9" }, { reportKind: "bug", duplicateUrl }))).toMatch(
         /could not be turned into a thread link/,
       );
     }
   });
 
-  it("refuses an unknown template kind", () => {
-    expect(refused(renderTemplate("apology" as TemplateKind, {}, ctx))).toMatch(/welcome, logged, missing_details/);
+  it("refuses a kind with no template", () => {
+    expect(refused(renderTemplate("apology" as SlottedKind, {}, bug))).toMatch(/welcome, logged, missing_details/);
+  });
+});
+
+describe("kinds", () => {
+  it("wont_do, apology, safety and other always go to a person", () => {
+    expect([...ALWAYS_DRAFT_KINDS].sort()).toEqual(["apology", "other", "safety", "wont_do"]);
+    expect(REPLY_KINDS.filter((k) => !ALWAYS_DRAFT_KINDS.has(k))).toEqual([...TEMPLATE_KINDS]);
+    expect(isReplyKind("safety")).toBe(true);
+    expect(isTemplateKind("safety")).toBe(false);
   });
 });
 
 describe("describeTemplates", () => {
-  it("has one line per template kind naming its allowed values", () => {
+  it("has one line per slotted kind naming its allowed values", () => {
     const lines = describeTemplates().split("\n");
-    expect(lines.map((l) => l.split(":")[0])).toEqual([...TEMPLATE_KINDS]);
+    expect(lines.map((l) => l.split(":")[0])).toEqual([...TEMPLATE_KINDS, "safety"]);
     const text = lines.join("\n");
-    for (const key of [...Object.keys(SURFACES), ...Object.keys(MISSING_FIELDS), ...Object.keys(STATUS_VALUES)]) {
+    for (const key of [...Object.keys(MISSING_FIELDS), ...Object.keys(STATUS_VALUES), "self_harm", "threat"]) {
       expect(text).toContain(key);
     }
   });

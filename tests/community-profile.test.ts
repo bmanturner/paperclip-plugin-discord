@@ -153,10 +153,10 @@ describe("community install", () => {
     expect(ctx.events.on.mock.calls.map((call: any[]) => call[0])).toEqual(["plugin.stopping"]);
   });
 
-  it("connects without the direct-message intent or voice, and registers exactly the moderators' /community command", async () => {
+  it("connects with the direct-message intent (for the one-time redirect) but no voice, and registers exactly the moderators' /community command", async () => {
     const { ctx, gateway } = await start("community", everythingOn());
     expect(gateway.options.listenForMessages).toBe(true);
-    expect(gateway.options.listenForDirectMessages).toBe(false);
+    expect(gateway.options.listenForDirectMessages).toBe(true);
     expect(gateway.options.enableVoice).toBe(false);
     expect(commandRegistrations(ctx)).toEqual([[COMMUNITY_COMMAND]]);
     const [[registered]] = commandRegistrations(ctx) as Array<Array<typeof COMMUNITY_COMMAND>>;
@@ -203,7 +203,7 @@ describe("community install", () => {
     expect(ctx.http.fetch).not.toHaveBeenCalled();
   });
 
-  it("ignores a direct message that reaches it anyway", async () => {
+  it("does not answer a direct message while no feature forum is configured", async () => {
     const { ctx, gateway } = await start("community", everythingOn());
     ctx.http.fetch.mockClear();
     await gateway.onMessage({

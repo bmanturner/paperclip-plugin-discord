@@ -411,32 +411,13 @@ const manifest: PaperclipPluginManifestV1 = {
         items: { type: "string", enum: [...TEMPLATE_KINDS] },
         default: [...INTAKE_DEFAULTS.templateKinds],
       },
-      intakeDisclosureText: {
-        type: "string",
-        title: "Forum intake: AI disclosure line",
-        description: "Added in front of the bot's first reply to each person in a thread. {name} becomes the liaison agent's name.",
-        default: INTAKE_DEFAULTS.disclosureText,
-      },
-      intakeSafetyReplyText: {
-        type: "string",
-        title: "Forum intake: fixed safety reply",
-        description: "Posted (unless public replies are off) when a post is routed privately as possible self-harm. Use the approved wording.",
-        default: INTAKE_DEFAULTS.safetyReplyText,
-      },
-      intakePrivateReplyText: {
-        type: "string",
-        title: "Forum intake: fixed private-route reply",
-        description:
-          "Posted (unless public replies are off) when a post is routed privately as a security, personal-data or under-13 report. Use the approved wording.",
-        default: INTAKE_DEFAULTS.privateReplyText,
-      },
       intakeAllowedLinkHosts: {
         type: "array",
-        title: "Forum intake: link hosts the bot may mention",
+        title: "Forum intake: link hosts the bot may link to",
         description:
-          "Every other link in anything the bot sends is refused, as are task IDs and internal links. Links to threads on this server are always allowed. Add the hosts your fixed replies use (and email domains).",
+          "Sites the liaison's replies may link to (https only). Every other link in anything the bot sends is refused, as are task IDs and internal links. Links to threads on this server are always allowed. The approved fixed replies need nothing here.",
         items: { type: "string" },
-        default: [...INTAKE_DEFAULTS.allowedLinkHosts],
+        default: [],
       },
       intakeStaffNames: {
         type: "array",
