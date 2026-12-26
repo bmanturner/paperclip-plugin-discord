@@ -66,18 +66,44 @@ interface InteractionCreateEvent {
   channel_id?: string;
 }
 
+export interface DiscordAttachment {
+  id: string;
+  filename: string;
+  url: string;
+  size?: number;
+  content_type?: string;
+}
+
 export interface MessageCreateEvent {
   id: string;
   channel_id: string;
   /** Absent for a direct message. */
   guild_id?: string;
+  /** Discord message type: 0 is an ordinary message, 19 a reply. */
+  type?: number;
+  /** Set when a webhook, not a user, posted the message. */
+  webhook_id?: string;
   content: string;
-  author: { id: string; username: string; bot?: boolean };
+  author: { id: string; username: string; global_name?: string | null; bot?: boolean };
+  attachments?: DiscordAttachment[];
   message_reference?: {
     message_id: string;
     channel_id: string;
     guild_id?: string;
   };
+}
+
+/** THREAD_CREATE dispatch payload. A forum post arrives as one of these. */
+export interface ThreadCreateEvent {
+  id: string;
+  guild_id?: string;
+  /** The forum or text channel the thread belongs to. */
+  parent_id?: string | null;
+  name: string;
+  owner_id?: string;
+  /** Present and true only when the thread was just created. */
+  newly_created?: boolean;
+  applied_tags?: string[];
 }
 
 /** VOICE_STATE_UPDATE dispatch payload (op 0, t = VOICE_STATE_UPDATE). */
@@ -106,6 +132,7 @@ export interface GatewaySendPayload {
 
 type InteractionHandler = (interaction: InteractionCreateEvent) => Promise<unknown>;
 type MessageHandler = (message: MessageCreateEvent) => Promise<void>;
+type ThreadCreateHandler = (thread: ThreadCreateEvent) => Promise<void>;
 type VoiceStateUpdateHandler = (event: VoiceStateUpdateEvent) => void;
 type VoiceServerUpdateHandler = (event: VoiceServerUpdateEvent) => void;
 type GatewayReadyHandler = () => void;
@@ -163,6 +190,11 @@ export interface GatewayOptions {
    * Defaults to false — existing callers see no behaviour change.
    */
   enableVoice?: boolean;
+  /**
+   * Receives THREAD_CREATE dispatches. Needs no extra intent: threads arrive
+   * with GUILDS, which is always requested.
+   */
+  onThreadCreate?: ThreadCreateHandler;
   /**
    * Called when the gateway gives up permanently (fatal close code or identify
    * budget exhausted). The worker uses this to surface plugin health instead of
@@ -642,6 +674,16 @@ export async function connectGateway(
               payload.d as VoiceServerUpdateEvent,
               "Voice server update",
             );
+          }
+
+          if (payload.t === "THREAD_CREATE" && options.onThreadCreate) {
+            try {
+              await options.onThreadCreate(payload.d as ThreadCreateEvent);
+            } catch (error) {
+              ctx.logger.error("Gateway thread handler error", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            }
           }
 
           if (payload.t === "MESSAGE_CREATE" && onMessage) {

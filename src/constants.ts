@@ -51,6 +51,26 @@ export const DEFAULT_CONFIG = {
   approvalsChannels: {} as Record<string, string>,
 } as const;
 
+/** Forum intake defaults (src/forum-intake.ts). Intake itself is off by default. */
+export const INTAKE_DEFAULTS = {
+  ownerAgent: "Skillshot",
+  /** Nothing but forum tags reaches Discord until a liaison agent is set and this is turned up. */
+  publicReplyMode: "off",
+  duplicateTag: "Duplicate",
+  maxPostsPerUserPerHour: 3,
+  maxRepliesPerUserPerHour: 30,
+  /** Paperclip task status → forum tag name. An empty name clears the status tag. */
+  statusTags: {
+    backlog: "Planned",
+    todo: "Triaged",
+    in_progress: "In progress",
+    in_review: "In progress",
+    blocked: "In progress",
+    done: "Fixed",
+    cancelled: "Won't do",
+  } as Readonly<Record<string, string>>,
+} as const;
+
 export const DISCORD_API_BASE = "https://discord.com/api/v10";
 
 export const COLORS = {

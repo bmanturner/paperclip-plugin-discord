@@ -111,6 +111,16 @@ This is that plugin.
 - A direct message to the bot gets a reply listing the `/clip` and `/acp` commands. DMs are not routed to Paperclip and do not create issues
 - Enable/disable with `enableInbound` config toggle (default: true)
 
+### Forum intake (community bug reports and feature requests)
+- Each configured Discord **forum channel** is an intake queue. Every new post files one Paperclip triage task, assigned to the forum's owner agent (Skillshot by default)
+- The task carries the post's title and body, attachment links, the author's Discord name, the kind (bug or feature) and a link back to the thread
+- Later messages in the thread become comments on that task, attributed to their Discord name. A reply from the original reporter also wakes the owner agent
+- Task comments never reach Discord. Only the forum's **liaison agent**, a separate setting from the owner, can answer in the thread, with the `discord_intake_reply` tool. Public replies are **off by default** (see [the public-reply rule](#the-public-reply-rule))
+- The thread's forum tag follows the task's status: Triaged, Planned, In progress, Fixed, Won't do (configurable)
+- A `[duplicate of ABC-123]` comment from the triage side tags the thread Duplicate and, when public replies are live, links the thread to the original post
+- Community members never get Paperclip access. Bot and webhook messages are ignored, and posts and replies are rate-limited per user
+- Off unless `intakeForums` lists at least one forum. Setup: [Forum intake setup](#forum-intake-setup)
+
 ### Daily digest
 - Configurable digest summaries posted to your Discord channels
 - Modes: `daily` (once), `bidaily` (twice), `tridaily` (three times per day)
@@ -232,6 +242,82 @@ Before filing a bug, confirm which Paperclip host this plugin is actually talkin
 | `enableProactiveSuggestions` | No | Allow agents to register watch conditions (default: false) |
 | `proactiveScanIntervalMinutes` | No | How often to check watches (default: 15, min: 5, max: 60) |
 | `paperclipBaseUrl` | No | Base URL for Paperclip API calls (default: http://localhost:3100) |
+| `intakeForums` | No | Forum channels whose posts become triage tasks: a list of `{ channelId, kind, ownerAgent?, projectId?, liaisonAgent?, publicReplyMode? }`, where `kind` is `bug` or `feature`. The optional fields override the settings below for one forum. Empty = forum intake off |
+| `intakeProjectId` | No | Project ID for intake tasks, unless a forum names its own (default: none) |
+| `intakeOwnerAgent` | No | Agent ID, name or URL key that intake tasks are assigned to, unless a forum names its own (default: `Skillshot`) |
+| `intakeLiaisonAgent` | No | Agent ID, name or URL key of the only agent that may reply in intake threads, unless a forum names its own (default: none, so no agent can reply) |
+| `intakePublicReplyMode` | No | `off`, `draft` or `live`: what may reach the threads besides tags, unless a forum sets its own. Needs a liaison agent for anything but `off` (default: `off`) |
+| `intakeStatusTags` | No | Task status → forum tag name. Keys: `backlog`, `todo`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled`; an empty value removes the status tag (defaults below) |
+| `intakeDuplicateTag` | No | Forum tag for posts closed as duplicates (default: `Duplicate`) |
+| `intakeCreateMissingTags` | No | Create status tags the forum lacks; needs Manage Channels (default: true) |
+| `intakeMaxPostsPerUserPerHour` | No | New posts per person per hour that become tasks; 0 = no limit (default: 3) |
+| `intakeMaxRepliesPerUserPerHour` | No | Thread replies per person per hour recorded as comments; 0 = no limit (default: 30) |
+
+### Forum intake setup
+
+Forum intake is designed for a **separate, community-facing bot**: install this plugin with that bot's token, not the token of a bot your team or agents already use. Community members only ever talk to this bot, and it only ever writes to the tasks it filed.
+
+1. **Create the forum channels.** In Discord, create (or convert) `#bug-reports` and `#feature-requests` as **Forum** channels. Copy each channel's ID (Developer Mode → right-click → Copy Channel ID).
+2. **Create the community bot.** Create a new application at https://discord.com/developers/applications, add a bot, and store its token as a Paperclip company secret (see [Setup](#setup)). On the bot page, turn on the **Message Content** privileged intent. The plugin identifies with the **Guilds**, **Guild Messages** and **Message Content** intents (plus **Direct Messages**, which it uses only to answer DMs with command help); Guilds delivers new forum posts.
+3. **Invite the bot** with the `bot` scope and these permissions on the two forums: View Channel, Send Messages, Send Messages in Threads, Read Message History, **Manage Threads** (to set tags on other people's posts) and **Manage Channels** (only if the plugin should create missing tags; otherwise create them yourself and set `intakeCreateMissingTags` to false).
+4. **Configure the plugin:**
+
+   ```json
+   {
+     "intakeForums": [
+       { "channelId": "<#bug-reports ID>", "kind": "bug" },
+       { "channelId": "<#feature-requests ID>", "kind": "feature" }
+     ],
+     "intakeProjectId": "<project for triage tasks>",
+     "intakeOwnerAgent": "Skillshot"
+   }
+   ```
+
+   This keeps public replies off: posts become tasks and replies become comments, and the only thing the bot changes in Discord is the forum tags. To let an agent answer in the threads, add `"intakeLiaisonAgent": "<agent>"` and set `"intakePublicReplyMode"` to `"draft"` (replies are saved on the task, not posted) or `"live"`.
+
+   `defaultChannelId` is still required; point it at a private moderator channel and turn off the notification types (`notifyOn…`) you don't want there.
+
+   **Leave `defaultGuildId` empty on the community bot.** That is what registers the `/clip` and `/acp` slash commands, and they have no per-user permission checks: on a community server everyone could use them. With it empty, community members can only post and reply in the forums.
+5. **Upgrading** from an earlier version adds two plugin capabilities: `issue.comments.create` (to record thread replies) and `issues.wakeup` (to wake the owner agent). Approve them when Paperclip asks.
+
+Default status tags:
+
+| Task status | Forum tag |
+|---|---|
+| `todo` (just filed) | Triaged |
+| `backlog` | Planned |
+| `in_progress`, `in_review`, `blocked` | In progress |
+| `done` | Fixed |
+| `cancelled` | Won't do |
+| closed as a duplicate | Duplicate |
+
+The plugin creates any of these tags the forum lacks (Discord allows 20 tags per forum) and only ever swaps its own tags on a thread: tags the reporter picked stay. The intake task is the tracking task for the post, so leave it open while work happens (for example in subtasks) and close it `done` when the fix or feature ships, or `cancelled` if it won't be done.
+
+#### The public-reply rule
+
+Triage and the public voice are separate. The **owner agent** triages the task; the **liaison agent** is the only one that can speak in the thread. Task comments never reach Discord, whoever writes them.
+
+- **Replies go through the `discord_intake_reply` tool**, called with the task (`ABC-123` or its ID) and the text. Only the forum's liaison agent can call it for that forum's tasks. Long replies are split into several messages, and `@everyone`, role and user mentions never ping. Each reply is also recorded on the task.
+- **`publicReplyMode` decides what the tool does:**
+
+  | Mode | Liaison reply | Duplicate and rate-limit notes | Forum tags |
+  |---|---|---|---|
+  | `off` (default) | Refused | Not posted | Updated |
+  | `draft` | Saved on the task as a draft, not posted | Not posted | Updated |
+  | `live` | Posted in the thread | Posted in the thread | Updated |
+
+- **`[duplicate of ABC-123]` at the very start of a comment** (a linked identifier works too) tags the post Duplicate. In `live` mode the bot also posts a fixed note pointing to ABC-123's thread. Anything after the marker stays internal. Only board users, the task's assignee and the forum's owner agent can use the marker.
+
+#### What the bot ignores
+
+- Messages from bots and webhooks, Discord system messages, and empty messages
+- Threads created outside the configured forums, or before intake was turned on
+- A person's posts past `intakeMaxPostsPerUserPerHour`: the bot replies once in that thread to say it wasn't filed, and ignores the thread afterwards
+- A person's replies past `intakeMaxRepliesPerUserPerHour` (dropped silently)
+
+Rate limits are kept in memory, so a worker restart resets them. Discord's own forum slowmode is a useful second layer.
+
+Each post maps to exactly one task. The mapping is stored in plugin state and the task records the thread ID as its origin, so a restart, gateway resume or redelivered event never files a second task.
 
 ### Voice transcription setup
 
@@ -333,6 +419,7 @@ Not in this phase: text-to-speech output, per-agent voices, cost guards.
 | `discuss_with_agent` | 2 | Start a multi-turn agent-to-agent discussion |
 | `register_custom_command` | 4 | Register a !command for Discord users |
 | `register_watch` | 5 | Register a watch condition for proactive suggestions |
+| `discord_intake_reply` | - | Reply in a forum intake thread; only the forum's liaison agent, and only when public replies are on |
 
 ## Credits
 
