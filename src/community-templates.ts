@@ -52,6 +52,7 @@ export function isTemplateKind(v: unknown): v is TemplateKind {
 /** Where the member hit the problem. */
 export const SURFACES: Record<string, string> = {
   web: "the web app",
+  tv_board: "the TV Board",
   iphone: "the iPhone app",
   android: "the Android app",
 };
