@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SAFETY_MESSAGE, THREAT_MESSAGE } from "../src/approved-texts.js";
 import {
-  ALWAYS_DRAFT_KINDS,
+  SENSITIVE_KINDS,
   MISSING_FIELDS,
   REPLY_KINDS,
   STATUS_VALUES,
@@ -139,9 +139,9 @@ describe("renderTemplate: refusals", () => {
 });
 
 describe("kinds", () => {
-  it("wont_do, apology, safety and other always go to a person", () => {
-    expect([...ALWAYS_DRAFT_KINDS].sort()).toEqual(["apology", "other", "safety", "wont_do"]);
-    expect(REPLY_KINDS.filter((k) => !ALWAYS_DRAFT_KINDS.has(k))).toEqual([...TEMPLATE_KINDS]);
+  it("wont_do, apology, safety and other are the sensitive kinds", () => {
+    expect([...SENSITIVE_KINDS].sort()).toEqual(["apology", "other", "safety", "wont_do"]);
+    expect(REPLY_KINDS.filter((k) => !SENSITIVE_KINDS.has(k))).toEqual([...TEMPLATE_KINDS]);
     expect(isReplyKind("safety")).toBe(true);
     expect(isTemplateKind("safety")).toBe(false);
   });

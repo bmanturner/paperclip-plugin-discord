@@ -39,10 +39,11 @@ export type TemplateKind = (typeof TEMPLATE_KINDS)[number];
 export type SlottedKind = TemplateKind | "safety";
 
 /**
- * Kinds a person always approves, whatever the mode: saying no, apologising,
- * safety and free text are sensitive ground.
+ * Saying no, apologising, safety and free text are sensitive ground: in every
+ * mode a person approves these kinds, unless intakeApproveSensitiveReplies is
+ * turned off, which lets them send on their own in live mode.
  */
-export const ALWAYS_DRAFT_KINDS: ReadonlySet<ReplyKind> = new Set<ReplyKind>([
+export const SENSITIVE_KINDS: ReadonlySet<ReplyKind> = new Set<ReplyKind>([
   "wont_do",
   "apology",
   "safety",
@@ -261,6 +262,6 @@ export function describeTemplates(): string {
       .map(([key, meaning]) => `${key} (${meaning})`)
       .join("; ")}. "Won't do" is not a status: use wont_do.`,
     "duplicate: points to the existing thread. Required duplicateOf: the thread or issue this duplicates; the plugin turns it into the link.",
-    `safety: the fixed safety message, always approved by a person; never write your own. Required message: self_harm | threat (threats of violence or child safety).`,
+    `safety: the fixed safety message; never write your own. Required message: self_harm | threat (threats of violence or child safety).`,
   ].join("\n");
 }

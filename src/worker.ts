@@ -162,6 +162,7 @@ type DiscordConfig = {
   intakeOwnerAgent?: string;
   intakeLiaisonAgent?: string;
   intakePublicReplyMode?: "off" | "draft" | "templates" | "live";
+  intakeApproveSensitiveReplies?: boolean;
   intakeTags?: string[];
   intakeCreateMissingTags?: boolean;
   intakeMaxPostsPerUserPerHour?: number;

@@ -397,6 +397,17 @@ describe("parseIntakeSettings", () => {
     );
   });
 
+  it("needs no approvers in live mode with sensitive-reply approval off, but still does in draft mode", () => {
+    const noApproval = { intakeDraftApproverIds: [], intakeApproveSensitiveReplies: false };
+    expect(parseIntakeSettings({ intakeForums: forums, ...modeConfig("live", noApproval) }).errors).toEqual([]);
+    expect(parseIntakeSettings({ intakeForums: forums, ...modeConfig("draft", noApproval) }).errors.join("\n")).toMatch(
+      /intakeDraftApproverIds is empty/,
+    );
+    expect(
+      parseIntakeSettings({ intakeForums: forums, ...modeConfig("live", { intakeDraftApproverIds: [] }) }).errors.join("\n"),
+    ).toMatch(/intakeDraftApproverIds is empty/);
+  });
+
   it("rejects unknown template kinds", () => {
     const { settings, errors } = parseIntakeSettings({ intakeForums: forums, intakeTemplateKinds: ["status", "apology"] });
     expect([...settings!.templateKinds]).toEqual(["status"]);
@@ -672,6 +683,29 @@ describe("liaison replies by mode", () => {
     expect(rig.discord.postsIn(THREAD)).toHaveLength(1);
     expect(rig.discord.postsIn(STAFF)).toHaveLength(4);
     expect(rig.discord.postsIn(STAFF)[3]!.body.content).toContain(THREAT_MESSAGE);
+  });
+
+  it("live with sensitive-reply approval off: every kind posts on its own, with no approvers", async () => {
+    const rig = setup(modeConfig("live", { intakeApproveSensitiveReplies: false, intakeDraftApproverIds: [] }));
+    await post(rig);
+    for (const kind of ["wont_do", "apology", "other"]) {
+      expect(((await reply(rig, { kind, text: `A ${kind} reply.` })) as Json).content).toMatch(/Posted/);
+    }
+    // Safety is still only the approved fixed message.
+    await say(rig, "Thanks");
+    expect(((await reply(rig, { kind: "safety", text: "Please call me." })) as Json).error).toMatch(/fixed, approved wording/);
+    expect(((await reply(rig, { kind: "safety", slots: { message: "threat" } })) as Json).content).toMatch(/Posted/);
+    const thread = rig.discord.postsIn(THREAD);
+    expect(thread).toHaveLength(4);
+    expect(thread[3]!.body.content).toContain(THREAT_MESSAGE);
+    expect(rig.discord.postsIn(STAFF)).toEqual([]);
+  });
+
+  it("templates mode still drafts free text when sensitive-reply approval is off", async () => {
+    const rig = setup(modeConfig("templates", { intakeApproveSensitiveReplies: false }));
+    await post(rig);
+    expect(((await reply(rig, { kind: "other", text: "A free-text reply." })) as Json).content).toMatch(/Queued for approval/);
+    expect(rig.discord.postsIn(THREAD)).toEqual([]);
   });
 
   it("refuses task IDs and internal links, removes mentions, and wraps links without previews or pings", async () => {

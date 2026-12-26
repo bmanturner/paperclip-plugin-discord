@@ -381,8 +381,15 @@ const manifest: PaperclipPluginManifestV1 = {
         enum: ["off", "draft", "templates", "live"],
         title: "Forum intake: public replies",
         description:
-          "off: nothing reaches Discord. draft: every liaison reply and tag change waits for an approver in the staff channel. templates: the template kinds listed below send on their own from fixed slots; everything else is a draft. live: routine replies send on their own. Won't-do, apology, safety and other replies always need an approver. Anything but off needs a staff channel and approvers.",
+          "off: nothing reaches Discord. draft: every liaison reply and tag change waits for an approver in the staff channel. templates: the template kinds listed below send on their own from fixed slots; everything else is a draft. live: routine replies send on their own. Won't-do, apology, safety and other replies need an approver unless the setting below is off. Anything but off needs a staff channel (for drafts and sensitive-content alerts) and, if drafts can happen, approvers.",
         default: INTAKE_DEFAULTS.publicReplyMode,
+      },
+      intakeApproveSensitiveReplies: {
+        type: "boolean",
+        title: "Forum intake: approve won't-do, apology, safety and free-text replies",
+        description:
+          "On: these replies wait for an approver in the staff channel, whatever the mode. Off: in live mode they post on their own like every other reply, after the same outbound safety checks, so nobody approves anything and no approvers are needed. Draft and templates modes still make drafts.",
+        default: INTAKE_DEFAULTS.approveSensitiveReplies,
       },
       intakeStaffChannelId: {
         type: "string",
@@ -400,7 +407,8 @@ const manifest: PaperclipPluginManifestV1 = {
       intakeDraftApproverIds: {
         type: "array",
         title: "Forum intake: draft approver Discord user IDs",
-        description: "The only Discord user IDs whose Send, Edit and Reject clicks count on drafts. Empty = nobody can approve.",
+        description:
+          "The only Discord user IDs whose Send, Edit and Reject clicks count on drafts. Empty = nobody can approve. Not needed in live mode with sensitive-reply approval off.",
         items: { type: "string" },
         default: [],
       },

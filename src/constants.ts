@@ -67,6 +67,8 @@ export const INTAKE_DEFAULTS = {
   tags: ["Triaged", "Planned", "In progress", "Fixed", "Won't do", "Duplicate"] as readonly string[],
   /** Template kinds that send without a person's approval in templates mode (rollout stage 2). */
   templateKinds: ["welcome", "logged", "missing_details"] as readonly string[],
+  /** wont_do, apology, safety and other wait for an approver even in live mode. */
+  approveSensitiveReplies: true,
   wakeCooldownMinutes: 10,
   maxWakesPerThreadPerDay: 6,
   maxBotMessagesPerChannelPerHour: 10,

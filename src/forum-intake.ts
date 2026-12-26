@@ -21,7 +21,7 @@
  * - templates: the enabled template kinds send on their own from fixed slots;
  *   everything else is a draft;
  * - live: routine kinds send on their own; wont_do, apology, safety and other
- *   are always drafts.
+ *   are drafts unless intakeApproveSensitiveReplies is off.
  * Everything goes out through one door (src/community-outbox.ts): kill
  * switch, outbound safety, send caps and the audit log.
  *
@@ -35,7 +35,7 @@ import { DISCLOSURE_LINE } from "./approved-texts.js";
 import { INTAKE_DEFAULTS } from "./constants.js";
 import { CommunityOutbox, discordRequest, type DiscordResult } from "./community-outbox.js";
 import {
-  ALWAYS_DRAFT_KINDS,
+  SENSITIVE_KINDS,
   isReplyKind,
   isSlottedKind,
   isTemplateKind,
@@ -157,6 +157,8 @@ export interface IntakeSettings {
   privateAlertChannelId: string | null;
   /** Discord user IDs that may Send, Edit or Reject drafts. */
   approverIds: ReadonlySet<string>;
+  /** wont_do, apology, safety and other wait for an approver even in live mode. */
+  approveSensitiveReplies: boolean;
   /** Discord user IDs of moderators: verified in transcripts, may wake the liaison and run /community. */
   moderatorIds: ReadonlySet<string>;
   /** Template kinds that send on their own in templates mode. */
@@ -321,7 +323,15 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
   if (forums.size === 0) return { settings: null, errors };
 
   const approverIds = snowflakeList(config.intakeDraftApproverIds, "intakeDraftApproverIds", errors);
-  if (approverIds.size === 0 && [...forums.values()].some((forum) => forum.publicReplyMode !== "off")) {
+  const approveSensitiveReplies = config.intakeApproveSensitiveReplies !== false;
+  // Live mode with sensitive approval off never makes a draft, so it needs no approvers.
+  const draftsPossible = [...forums.values()].some(
+    (forum) =>
+      forum.publicReplyMode === "draft" ||
+      forum.publicReplyMode === "templates" ||
+      (forum.publicReplyMode === "live" && approveSensitiveReplies),
+  );
+  if (approverIds.size === 0 && draftsPossible) {
     errors.push("Public replies are on but intakeDraftApproverIds is empty, so nobody can approve a draft");
   }
   return {
@@ -337,6 +347,7 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
       staffChannelId,
       privateAlertChannelId: snowflake(config.intakePrivateAlertChannelId, "intakePrivateAlertChannelId", errors),
       approverIds,
+      approveSensitiveReplies,
       moderatorIds: snowflakeList(config.moderatorUserIds, "moderatorUserIds", errors),
       templateKinds: templateKinds(config.intakeTemplateKinds, errors),
       allowedLinkHosts: stringList(config.intakeAllowedLinkHosts, "intakeAllowedLinkHosts", [], errors).map((host) =>
@@ -1220,7 +1231,7 @@ export class ForumIntake {
       approverId: null,
     };
     const sendsOnItsOwn =
-      !ALWAYS_DRAFT_KINDS.has(kind) &&
+      !(SENSITIVE_KINDS.has(kind) && this.settings.approveSensitiveReplies) &&
       (forum.publicReplyMode === "live" ||
         (forum.publicReplyMode === "templates" && body.fromTemplate && isTemplateKind(kind) && this.settings.templateKinds.has(kind)));
     if (!sendsOnItsOwn) return this.createDraft(record, delivery);
@@ -1279,7 +1290,7 @@ export class ForumIntake {
     }
     if (hasSlots || kind === "safety" || (forum.publicReplyMode === "templates" && isTemplateKind(kind) && action === "post")) {
       if (!isSlottedKind(kind)) {
-        return { error: `"${kind}" has no template: write it as text (a person approves it). Template kinds: ${TEMPLATE_KINDS.join(", ")}.` };
+        return { error: `"${kind}" has no template: write it as text instead. Template kinds: ${TEMPLATE_KINDS.join(", ")}.` };
       }
       if (freeText) {
         return { error: `In templates mode, ${kind} replies use the server-side template: pass slots, not text. Nothing changed in Discord.` };
