@@ -313,6 +313,18 @@ const manifest: PaperclipPluginManifestV1 = {
               title: "Project ID",
               description: "Project for this forum's tasks. Defaults to the intake project below.",
             },
+            liaisonAgent: {
+              type: "string",
+              title: "Liaison agent",
+              description:
+                "Agent ID, name or URL key of the only agent that may reply in this forum's threads. Defaults to the intake liaison agent below.",
+            },
+            publicReplyMode: {
+              type: "string",
+              enum: ["off", "draft", "live"],
+              title: "Public replies",
+              description: "Overrides the intake public-reply mode below for this forum.",
+            },
           },
           required: ["channelId", "kind"],
         },
@@ -329,6 +341,21 @@ const manifest: PaperclipPluginManifestV1 = {
         title: "Forum intake: owner agent",
         description: "Agent ID, name or URL key that intake tasks are assigned to unless a forum names its own.",
         default: INTAKE_DEFAULTS.ownerAgent,
+      },
+      intakeLiaisonAgent: {
+        type: "string",
+        title: "Forum intake: liaison agent",
+        description:
+          "Agent ID, name or URL key of the only agent that may reply in intake threads (with the discord_intake_reply tool), unless a forum names its own. Separate from the owner, who triages. Empty = no agent can reply.",
+        default: "",
+      },
+      intakePublicReplyMode: {
+        type: "string",
+        enum: ["off", "draft", "live"],
+        title: "Forum intake: public replies",
+        description:
+          "off: nothing but forum tags reaches Discord. draft: the liaison's replies are saved on the task, not posted. live: the liaison's replies, the duplicate note and the rate-limit note are posted in the thread.",
+        default: INTAKE_DEFAULTS.publicReplyMode,
       },
       intakeStatusTags: {
         type: "object",
@@ -514,6 +541,20 @@ const manifest: PaperclipPluginManifestV1 = {
           cooldownMinutes: { type: "number", description: "Min minutes between triggers (default 60)" },
         },
         required: ["companyId", "watchName", "patterns", "responseTemplate"],
+      },
+    },
+    {
+      name: "discord_intake_reply",
+      displayName: "Reply in Discord Intake Thread",
+      description:
+        "Reply publicly in the Discord forum thread of a community intake task. Only the forum's community liaison agent can use it, and only when public replies are on.",
+      parametersSchema: {
+        type: "object",
+        properties: {
+          task: { type: "string", description: "The intake task's identifier (e.g. FOG-123) or ID" },
+          text: { type: "string", description: "The reply, written for the community member who posted" },
+        },
+        required: ["task", "text"],
       },
     },
   ],

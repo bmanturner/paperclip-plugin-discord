@@ -4,16 +4,23 @@
  *
  * Each configured forum channel is an intake queue. A new post (a forum thread)
  * files one task assigned to the forum's owner agent; later messages in the
- * thread become comments on that task; owner comments that start with
- * `[public]` go back into the thread; the thread's forum tag follows the task's
- * status; and `[duplicate of ABC-123]` points the reporter at the original post.
+ * thread become comments on that task; the thread's forum tag follows the
+ * task's status; and `[duplicate of ABC-123]` from the triage side tags the
+ * post Duplicate.
+ *
+ * Who speaks: triage (the owner) and the public voice (the liaison) are
+ * separate. Task comments never reach Discord. Only the forum's liaison agent
+ * can post into a thread, through the `discord_intake_reply` tool, and only
+ * when the forum's public-reply mode is live; in draft mode the reply is kept
+ * on the task instead. The bot's own notices (duplicate, rate limit) also go
+ * out only in live mode, so with the default mode (off) Discord sees nothing
+ * from this feature but forum tags.
  *
  * Trust boundary: community members never act in Paperclip. Their words only
- * ever become quoted comments on their own thread's task, and only comments
- * that carry an explicit marker from the owner side ever reach Discord.
+ * ever become quoted comments on their own thread's task.
  */
 import { setTimeout as delay } from "node:timers/promises";
-import type { Issue, IssueComment, PluginContext, PluginEvent } from "@paperclipai/plugin-sdk";
+import type { Issue, IssueComment, PluginContext, PluginEvent, ToolResult } from "@paperclipai/plugin-sdk";
 import { INTAKE_DEFAULTS, PLUGIN_ID } from "./constants.js";
 import { discordFetch } from "./discord-api.js";
 import { throwOnRetryableStatus, withRetry } from "./retry.js";
@@ -32,6 +39,7 @@ const KIND_LABELS: Record<IntakeKind, { title: string; noun: string }> = {
 const SNOWFLAKE = /^\d{17,20}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISSUE_IDENTIFIER = /\b([A-Z][A-Z0-9]*-\d+)\b/;
+const WHOLE_ISSUE_IDENTIFIER = /^[A-Z][A-Z0-9]*-\d+$/i;
 const DISCORD_MESSAGE_LIMIT = 2000;
 const DISCORD_MAX_APPLIED_TAGS = 5;
 const DISCORD_MAX_FORUM_TAGS = 20;
@@ -45,12 +53,20 @@ const TITLE_LIMIT = 200;
 // Settings
 // ---------------------------------------------------------------------------
 
+/** What may reach a forum's threads besides tags: nothing, drafts kept on the task, or live posts. */
+export type PublicReplyMode = "off" | "draft" | "live";
+const PUBLIC_REPLY_MODES: readonly PublicReplyMode[] = ["off", "draft", "live"];
+
 export interface IntakeForum {
   channelId: string;
   kind: IntakeKind;
-  /** Agent id, name, or URL key. */
+  /** Agent id, name, or URL key that triages the forum's posts. */
   ownerAgent: string;
   projectId: string | null;
+  /** Agent id, name, or URL key of the only agent that may reply in the forum's threads. */
+  liaisonAgent: string | null;
+  /** Always "off" when no liaison agent is set. */
+  publicReplyMode: PublicReplyMode;
 }
 
 export interface IntakeSettings {
@@ -74,6 +90,14 @@ function limitValue(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
 }
 
+/** An unset mode is null; an invalid one is reported and treated as unset. */
+function replyMode(value: unknown, field: string, errors: string[]): PublicReplyMode | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (PUBLIC_REPLY_MODES.includes(value as PublicReplyMode)) return value as PublicReplyMode;
+  errors.push(`${field} must be "off", "draft" or "live"`);
+  return null;
+}
+
 /**
  * Read the intake settings out of the plugin config.
  *
@@ -92,6 +116,9 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
   }
   const defaultOwner = trimmedString(config.intakeOwnerAgent) ?? INTAKE_DEFAULTS.ownerAgent;
   const defaultProject = trimmedString(config.intakeProjectId);
+  const defaultLiaison = trimmedString(config.intakeLiaisonAgent);
+  const defaultMode =
+    replyMode(config.intakePublicReplyMode, "intakePublicReplyMode", errors) ?? INTAKE_DEFAULTS.publicReplyMode;
 
   const forums = new Map<string, IntakeForum>();
   (rawForums ?? []).forEach((entry: unknown, index: number) => {
@@ -109,11 +136,22 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
       errors.push(`intakeForums[${index}] repeats channel ${channelId}`);
       return;
     }
+    const liaisonAgent = trimmedString(raw.liaisonAgent) ?? defaultLiaison;
+    let publicReplyMode =
+      replyMode(raw.publicReplyMode, `intakeForums[${index}].publicReplyMode`, errors) ?? defaultMode;
+    if (publicReplyMode !== "off" && !liaisonAgent) {
+      errors.push(
+        `intakeForums[${index}] sets public replies to ${publicReplyMode} but names no liaison agent; set liaisonAgent or intakeLiaisonAgent`,
+      );
+      publicReplyMode = "off";
+    }
     forums.set(channelId, {
       channelId,
       kind: raw.kind,
       ownerAgent: trimmedString(raw.ownerAgent) ?? defaultOwner,
       projectId: trimmedString(raw.projectId) ?? defaultProject,
+      liaisonAgent,
+      publicReplyMode,
     });
   });
   if (forums.size === 0) return { settings: null, errors };
@@ -146,36 +184,20 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
 }
 
 // ---------------------------------------------------------------------------
-// Owner-side comment markers
+// Triage-side comment marker
 // ---------------------------------------------------------------------------
 
-export type IntakeDirective =
-  | { kind: "public"; text: string }
-  | { kind: "duplicate"; identifier: string };
-
-const MARKER_PREFIX = /^\s*\[(public|duplicate)\b/i;
+const DUPLICATE_MARKER = /^\s*\[duplicate\b/i;
 
 /**
- * Parse an owner-side comment.
- *
- * - `[public] text` posts `text` to the thread.
- * - `[duplicate of ABC-123]` (any first line starting `[duplicate`, naming a
- *   task identifier, including a linked one) closes the post as a duplicate.
- *
- * Anything else is internal and returns null.
+ * The original task's identifier when a comment closes the post as a
+ * duplicate: a first line starting `[duplicate` that names a task identifier,
+ * linked or not (`[duplicate of ABC-123]`). Null for every other comment.
  */
-export function parseIntakeDirective(body: string): IntakeDirective | null {
-  const match = MARKER_PREFIX.exec(body);
-  if (!match) return null;
-  if (match[1]!.toLowerCase() === "public") {
-    const publicMatch = /^\s*\[public\]/i.exec(body);
-    if (!publicMatch) return null;
-    const text = body.slice(publicMatch[0].length).trim();
-    return text ? { kind: "public", text } : null;
-  }
+export function parseDuplicateMarker(body: string): string | null {
+  if (!DUPLICATE_MARKER.test(body)) return null;
   const firstLine = body.trimStart().split("\n", 1)[0]!;
-  const identifier = ISSUE_IDENTIFIER.exec(firstLine)?.[1];
-  return identifier ? { kind: "duplicate", identifier } : null;
+  return ISSUE_IDENTIFIER.exec(firstLine)?.[1] ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -238,12 +260,27 @@ export function buildTaskDescription(input: {
       "---",
       "**How this task talks to Discord**",
       "- New messages in the thread arrive here as comments.",
-      "- To answer in the thread, start a comment with `[public]`. Only those comments are posted; everything else stays internal.",
-      "- To close the post as a duplicate, comment `[duplicate of ABC-123]` with the original task's identifier.",
+      "- Comments on this task never reach Discord. Only the forum's community liaison agent can answer in the thread, with the `discord_intake_reply` tool.",
+      "- To close the post as a duplicate, comment `[duplicate of ABC-123]` with the original task's identifier. The thread gets the Duplicate tag.",
       "- The thread's forum tag follows this task's status.",
     ].join("\n"),
   );
   return sections.join("\n\n");
+}
+
+/** The task's record of a liaison reply: what went to the thread, or the draft that did not. */
+export function buildLiaisonComment(input: {
+  agentName: string;
+  text: string;
+  mode: "draft" | "live";
+  link: string;
+}): string {
+  const who = `**${escapeMarkdown(input.agentName)}**`;
+  const head =
+    input.mode === "live"
+      ? `${who} replied in the [Discord thread](${input.link}):`
+      : `Draft reply from ${who} for the [Discord thread](${input.link}). Not posted: public replies for this forum are in draft mode.`;
+  return `${head}\n\n${quote(input.text)}`;
 }
 
 export function buildReplyComment(message: MessageCreateEvent, isReporter: boolean): string {
@@ -395,8 +432,8 @@ export class ForumIntake {
   private readonly filing = new Map<string, Promise<void>>();
   /** Per-thread queue for Discord-side writes, so tags land in event order. */
   private readonly threadQueues = new Map<string, Promise<void>>();
-  /** Comments being relayed right now; the state marker covers later replays. */
-  private readonly relaying = new Set<string>();
+  /** Duplicate markers being applied right now; the state marker covers later replays. */
+  private readonly applying = new Set<string>();
   private readonly threadCache = new BoundedCache<string, IntakeThreadRecord | null>(CACHE_LIMIT);
   private readonly issueCache = new BoundedCache<string, string | null>(CACHE_LIMIT);
   private readonly forumTags = new Map<string, DiscordForumTag[]>();
@@ -504,11 +541,13 @@ export class ForumIntake {
         threadId: thread.id,
         userId: reporterId,
       });
-      await this.post(
-        thread.id,
-        `You've opened ${this.settings.maxPostsPerUserPerHour} posts in the last hour, so this one wasn't sent to the team. ` +
-          "Please add anything new to one of your existing posts, or try again later.",
-      );
+      if (forum.publicReplyMode === "live") {
+        await this.post(
+          thread.id,
+          `You've opened ${this.settings.maxPostsPerUserPerHour} posts in the last hour, so this one wasn't sent to the team. ` +
+            "Please add anything new to one of your existing posts, or try again later.",
+        );
+      }
       return;
     }
 
@@ -516,6 +555,11 @@ export class ForumIntake {
     let issue: Issue;
     try {
       const ownerAgentId = await this.resolveAgentId(forum.ownerAgent);
+      if (!ownerAgentId) {
+        this.ctx.logger.warn("Discord intake: owner agent not found; filing the task unassigned", {
+          ownerAgent: forum.ownerAgent,
+        });
+      }
       issue = await this.ctx.issues.create({
         companyId: this.companyId,
         ...(forum.projectId ? { projectId: forum.projectId } : {}),
@@ -616,11 +660,7 @@ export class ForumIntake {
         agent.status !== "terminated" &&
         (agent.name.toLowerCase() === needle || agent.urlKey?.toLowerCase() === needle),
     );
-    if (!match) {
-      this.ctx.logger.warn("Discord intake: owner agent not found; filing the task unassigned", { ownerAgent: ref });
-      return null;
-    }
-    return match.id;
+    return match?.id ?? null;
   }
 
   private async wake(issueId: string, idempotencyKey: string): Promise<void> {
@@ -639,53 +679,104 @@ export class ForumIntake {
 
   // --- Paperclip → Discord ------------------------------------------------
 
-  /** Relay `[public]` and `[duplicate …]` comments from the owner side. */
+  /**
+   * The liaison's public reply in an intake thread (the `discord_intake_reply`
+   * tool). The only way words from Paperclip reach a thread: the caller must be
+   * the forum's liaison agent, and the forum's mode decides whether the reply
+   * is posted (live), kept on the task as a draft (draft), or refused (off).
+   */
+  async publicReply(input: { agentId: string; task: string; text: string }): Promise<ToolResult> {
+    const text = input.text.trim();
+    if (!text) return { error: "The reply is empty." };
+    const ref = input.task.trim();
+    const record = ref ? await this.recordForTask(ref) : null;
+    if (!record?.issueId || record.state !== "filed") {
+      return { error: `${ref || "That task"} is not a Discord forum intake task.` };
+    }
+    const forum = this.settings.forums.get(record.forumId);
+    if (!forum || forum.publicReplyMode === "off" || !forum.liaisonAgent) {
+      return { error: "Public replies are off for this forum. Nothing was posted." };
+    }
+    const liaisonId = await this.resolveAgentId(forum.liaisonAgent).catch(() => null);
+    if (!liaisonId || liaisonId !== input.agentId) {
+      return { error: "Only this forum's community liaison agent can reply in its Discord threads. Nothing was posted." };
+    }
+
+    const link = threadUrl(record.guildId, record.threadId);
+    const agentName = await this.agentName(input.agentId);
+    if (forum.publicReplyMode === "draft") {
+      await this.ctx.issues.createComment(
+        record.issueId,
+        buildLiaisonComment({ agentName, text, mode: "draft", link }),
+        this.companyId,
+      );
+      return {
+        content: `Saved as a draft on ${record.identifier ?? "the task"}. Public replies for this forum are in draft mode, so nothing was posted to Discord.`,
+      };
+    }
+
+    const chunks = chunkForDiscord(text);
+    let sent = 0;
+    for (const chunk of chunks) {
+      if (!(await this.post(record.threadId, chunk))) break;
+      sent += 1;
+    }
+    if (sent > 0) {
+      const posted = sent === chunks.length ? text : chunks.slice(0, sent).join("\n\n");
+      await this.ctx.issues.createComment(
+        record.issueId,
+        buildLiaisonComment({ agentName, text: posted, mode: "live", link }),
+        this.companyId,
+      );
+    }
+    if (sent < chunks.length) {
+      return {
+        error: `Discord did not accept the reply: ${sent} of ${chunks.length} parts were posted to ${link}. Check the plugin logs before retrying.`,
+      };
+    }
+    return { content: `Posted to the Discord thread: ${link}` };
+  }
+
+  /** Apply a `[duplicate of …]` comment from the triage side. */
   async handleCommentCreated(event: PluginEvent): Promise<void> {
     if (event.companyId !== this.companyId || !event.entityId) return;
     const payload = (event.payload ?? {}) as { commentId?: unknown; bodySnippet?: unknown };
     const commentId = typeof payload.commentId === "string" ? payload.commentId : null;
     if (!commentId) return;
-    // Cheap pre-filter: most comments are internal and never need a lookup.
-    if (typeof payload.bodySnippet === "string" && !MARKER_PREFIX.test(payload.bodySnippet)) return;
+    // Cheap pre-filter: almost no comment is a duplicate marker.
+    if (typeof payload.bodySnippet === "string" && !DUPLICATE_MARKER.test(payload.bodySnippet)) return;
 
     const record = await this.issueRecord(event.entityId);
-    if (!record?.issueId || this.relaying.has(commentId)) return;
-    this.relaying.add(commentId);
+    if (!record?.issueId || this.applying.has(commentId)) return;
+    this.applying.add(commentId);
     try {
-      const relayedKey = `intake_relayed_${commentId}`;
-      if (await this.ctx.state.get(this.scope(relayedKey))) return;
+      const appliedKey = `intake_relayed_${commentId}`;
+      if (await this.ctx.state.get(this.scope(appliedKey))) return;
 
       const comments = await this.ctx.issues.listComments(record.issueId, this.companyId);
       const comment = comments.find((c) => c.id === commentId);
       if (!comment) return;
-      const directive = parseIntakeDirective(comment.body);
-      if (!directive) return;
-      if (!(await this.mayPublish(comment, record))) {
-        this.ctx.logger.warn("Discord intake: ignored a marked comment from an author who may not post publicly", {
+      const identifier = parseDuplicateMarker(comment.body);
+      if (!identifier) return;
+      if (!(await this.mayTriage(comment, record))) {
+        this.ctx.logger.warn("Discord intake: ignored a duplicate marker from an author who does not triage this post", {
           issueId: record.issueId,
           commentId,
         });
         return;
       }
-
-      if (directive.kind === "public") {
-        for (const chunk of chunkForDiscord(directive.text)) {
-          if (!(await this.post(record.threadId, chunk))) return;
-        }
-      } else {
-        await this.markDuplicate(record, directive.identifier);
-      }
-      await this.ctx.state.set(this.scope(relayedKey), true);
+      await this.markDuplicate(record, identifier);
+      await this.ctx.state.set(this.scope(appliedKey), true);
     } finally {
-      this.relaying.delete(commentId);
+      this.applying.delete(commentId);
     }
   }
 
   /**
-   * Board users may always post publicly. Agents only when they own the post:
-   * the task's assignee or the forum's configured owner.
+   * Board users may always triage. Agents only when they own the post: the
+   * task's assignee or the forum's configured owner.
    */
-  private async mayPublish(comment: IssueComment, record: IntakeThreadRecord): Promise<boolean> {
+  private async mayTriage(comment: IssueComment, record: IntakeThreadRecord): Promise<boolean> {
     if (comment.authorUserId) return true;
     if (!comment.authorAgentId) return false;
     const issue = await this.ctx.issues.get(record.issueId!, this.companyId);
@@ -696,14 +787,16 @@ export class ForumIntake {
     return ownerId === comment.authorAgentId;
   }
 
+  /** Tag the post Duplicate; in live mode also point the thread at the original post. */
   private async markDuplicate(record: IntakeThreadRecord, identifier: string): Promise<void> {
-    const originalThreadId = (await this.ctx.state.get(this.scope(identifierKey(identifier)))) as string | null;
-    const original = originalThreadId ? await this.threadRecord(originalThreadId) : null;
-    const where =
-      original && original.threadId !== record.threadId
-        ? `this existing post: ${threadUrl(original.guildId, original.threadId)}. Follow that thread for updates.`
-        : "something the team is already tracking. Updates will be posted there.";
-    await this.post(record.threadId, `Thanks for posting! This looks like a duplicate of ${where}`);
+    if (this.settings.forums.get(record.forumId)?.publicReplyMode === "live") {
+      const original = await this.recordForTask(identifier);
+      const where =
+        original && original.threadId !== record.threadId
+          ? `this existing post: ${threadUrl(original.guildId, original.threadId)}. Follow that thread for updates.`
+          : "something the team is already tracking. Updates will be posted there.";
+      await this.post(record.threadId, `Thanks for posting! This looks like a duplicate of ${where}`);
+    }
     record.duplicateOf = identifier;
     await this.saveRecord(record);
     await this.syncTag(record, null);
@@ -876,6 +969,20 @@ export class ForumIntake {
     const record = ((await this.ctx.state.get(this.scope(threadKey(threadId)))) as IntakeThreadRecord | null) ?? null;
     this.threadCache.set(threadId, record);
     return record;
+  }
+
+  /** The record for a task named by identifier (`ABC-123`) or id. */
+  private async recordForTask(ref: string): Promise<IntakeThreadRecord | null> {
+    if (WHOLE_ISSUE_IDENTIFIER.test(ref)) {
+      const threadId = await this.ctx.state.get(this.scope(identifierKey(ref)));
+      if (typeof threadId === "string") return this.threadRecord(threadId);
+    }
+    return this.issueRecord(ref);
+  }
+
+  private async agentName(agentId: string): Promise<string> {
+    const agents = await this.ctx.agents.list({ companyId: this.companyId }).catch(() => []);
+    return agents.find((agent) => agent.id === agentId)?.name ?? "The community liaison";
   }
 
   private async issueRecord(issueId: string): Promise<IntakeThreadRecord | null> {

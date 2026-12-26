@@ -115,9 +115,9 @@ This is that plugin.
 - Each configured Discord **forum channel** is an intake queue. Every new post files one Paperclip triage task, assigned to the forum's owner agent (Skillshot by default)
 - The task carries the post's title and body, attachment links, the author's Discord name, the kind (bug or feature) and a link back to the thread
 - Later messages in the thread become comments on that task, attributed to their Discord name. A reply from the original reporter also wakes the owner agent
-- Owner comments that start with `[public]` are posted back into the thread. Every other comment stays internal (see [the public-reply rule](#the-public-reply-rule))
+- Task comments never reach Discord. Only the forum's **liaison agent**, a separate setting from the owner, can answer in the thread, with the `discord_intake_reply` tool. Public replies are **off by default** (see [the public-reply rule](#the-public-reply-rule))
 - The thread's forum tag follows the task's status: Triaged, Planned, In progress, Fixed, Won't do (configurable)
-- A `[duplicate of ABC-123]` comment tells the thread it duplicates the original post, links to it, and tags the thread Duplicate
+- A `[duplicate of ABC-123]` comment from the triage side tags the thread Duplicate and, when public replies are live, links the thread to the original post
 - Community members never get Paperclip access. Bot and webhook messages are ignored, and posts and replies are rate-limited per user
 - Off unless `intakeForums` lists at least one forum. Setup: [Forum intake setup](#forum-intake-setup)
 
@@ -242,9 +242,11 @@ Before filing a bug, confirm which Paperclip host this plugin is actually talkin
 | `enableProactiveSuggestions` | No | Allow agents to register watch conditions (default: false) |
 | `proactiveScanIntervalMinutes` | No | How often to check watches (default: 15, min: 5, max: 60) |
 | `paperclipBaseUrl` | No | Base URL for Paperclip API calls (default: http://localhost:3100) |
-| `intakeForums` | No | Forum channels whose posts become triage tasks: a list of `{ channelId, kind, ownerAgent?, projectId? }`, where `kind` is `bug` or `feature`. Empty = forum intake off |
+| `intakeForums` | No | Forum channels whose posts become triage tasks: a list of `{ channelId, kind, ownerAgent?, projectId?, liaisonAgent?, publicReplyMode? }`, where `kind` is `bug` or `feature`. The optional fields override the settings below for one forum. Empty = forum intake off |
 | `intakeProjectId` | No | Project ID for intake tasks, unless a forum names its own (default: none) |
 | `intakeOwnerAgent` | No | Agent ID, name or URL key that intake tasks are assigned to, unless a forum names its own (default: `Skillshot`) |
+| `intakeLiaisonAgent` | No | Agent ID, name or URL key of the only agent that may reply in intake threads, unless a forum names its own (default: none, so no agent can reply) |
+| `intakePublicReplyMode` | No | `off`, `draft` or `live`: what may reach the threads besides tags, unless a forum sets its own. Needs a liaison agent for anything but `off` (default: `off`) |
 | `intakeStatusTags` | No | Task status → forum tag name. Keys: `backlog`, `todo`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled`; an empty value removes the status tag (defaults below) |
 | `intakeDuplicateTag` | No | Forum tag for posts closed as duplicates (default: `Duplicate`) |
 | `intakeCreateMissingTags` | No | Create status tags the forum lacks; needs Manage Channels (default: true) |
@@ -271,6 +273,8 @@ Forum intake is designed for a **separate, community-facing bot**: install this 
    }
    ```
 
+   This keeps public replies off: posts become tasks and replies become comments, and the only thing the bot changes in Discord is the forum tags. To let an agent answer in the threads, add `"intakeLiaisonAgent": "<agent>"` and set `"intakePublicReplyMode"` to `"draft"` (replies are saved on the task, not posted) or `"live"`.
+
    `defaultChannelId` is still required; point it at a private moderator channel and turn off the notification types (`notifyOn…`) you don't want there.
 
    **Leave `defaultGuildId` empty on the community bot.** That is what registers the `/clip` and `/acp` slash commands, and they have no per-user permission checks: on a community server everyone could use them. With it empty, community members can only post and reply in the forums.
@@ -291,11 +295,18 @@ The plugin creates any of these tags the forum lacks (Discord allows 20 tags per
 
 #### The public-reply rule
 
-Nothing in a task reaches Discord unless it is explicitly marked:
+Triage and the public voice are separate. The **owner agent** triages the task; the **liaison agent** is the only one that can speak in the thread. Task comments never reach Discord, whoever writes them.
 
-- **`[public]` at the very start of a comment** posts the rest of that comment into the thread as the bot. Long replies are split into several messages, and `@everyone`, role and user mentions never ping.
-- **`[duplicate of ABC-123]` at the very start of a comment** (a linked identifier works too) posts a fixed note pointing to ABC-123's thread and tags the post Duplicate. Anything after the marker stays internal.
-- Only board users, the task's assignee, and the forum's owner agent can use these markers. Every other comment, including triage notes, other agents' comments and the relayed community replies, stays in Paperclip.
+- **Replies go through the `discord_intake_reply` tool**, called with the task (`ABC-123` or its ID) and the text. Only the forum's liaison agent can call it for that forum's tasks. Long replies are split into several messages, and `@everyone`, role and user mentions never ping. Each reply is also recorded on the task.
+- **`publicReplyMode` decides what the tool does:**
+
+  | Mode | Liaison reply | Duplicate and rate-limit notes | Forum tags |
+  |---|---|---|---|
+  | `off` (default) | Refused | Not posted | Updated |
+  | `draft` | Saved on the task as a draft, not posted | Not posted | Updated |
+  | `live` | Posted in the thread | Posted in the thread | Updated |
+
+- **`[duplicate of ABC-123]` at the very start of a comment** (a linked identifier works too) tags the post Duplicate. In `live` mode the bot also posts a fixed note pointing to ABC-123's thread. Anything after the marker stays internal. Only board users, the task's assignee and the forum's owner agent can use the marker.
 
 #### What the bot ignores
 
@@ -408,6 +419,7 @@ Not in this phase: text-to-speech output, per-agent voices, cost guards.
 | `discuss_with_agent` | 2 | Start a multi-turn agent-to-agent discussion |
 | `register_custom_command` | 4 | Register a !command for Discord users |
 | `register_watch` | 5 | Register a watch condition for proactive suggestions |
+| `discord_intake_reply` | - | Reply in a forum intake thread; only the forum's liaison agent, and only when public replies are on |
 
 ## Credits
 

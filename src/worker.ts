@@ -129,9 +129,18 @@ type DiscordConfig = {
    * Forum intake (see src/forum-intake.ts). Off unless `intakeForums` lists at
    * least one forum channel.
    */
-  intakeForums?: Array<{ channelId: string; kind: "bug" | "feature"; ownerAgent?: string; projectId?: string }>;
+  intakeForums?: Array<{
+    channelId: string;
+    kind: "bug" | "feature";
+    ownerAgent?: string;
+    projectId?: string;
+    liaisonAgent?: string;
+    publicReplyMode?: "off" | "draft" | "live";
+  }>;
   intakeProjectId?: string;
   intakeOwnerAgent?: string;
+  intakeLiaisonAgent?: string;
+  intakePublicReplyMode?: "off" | "draft" | "live";
   intakeStatusTags?: Record<string, string>;
   intakeDuplicateTag?: string;
   intakeCreateMissingTags?: boolean;
@@ -2749,6 +2758,38 @@ const plugin = definePlugin({
           String(p.agentName ?? runCtx.agentId),
         );
         return { content: JSON.stringify(result) };
+      },
+    );
+
+    // ===================================================================
+    // Forum intake: the liaison's public reply path (see src/forum-intake.ts)
+    // ===================================================================
+
+    ctx.tools.register(
+      "discord_intake_reply",
+      {
+        displayName: "Reply in Discord Intake Thread",
+        description:
+          "Reply publicly in the Discord forum thread of a community intake task. Only the forum's community liaison agent can use it. The forum's public-reply mode decides whether the reply is posted (live), saved on the task as a draft (draft), or refused (off). Everyone in the server can read a posted reply; mentions never ping.",
+        parametersSchema: {
+          type: "object",
+          properties: {
+            task: { type: "string", description: "The intake task's identifier (e.g. FOG-123) or ID" },
+            text: { type: "string", description: "The reply, written for the community member who posted" },
+          },
+          required: ["task", "text"],
+        },
+      },
+      async (params, runCtx) => {
+        const rt = await ensureRuntime(ctx, runCtx.companyId);
+        if (!rt) return { error: RUNTIME_NOT_READY_MESSAGE };
+        if (!rt.intake) return { error: "Forum intake is off in this plugin configuration." };
+        const p = params as Record<string, unknown>;
+        return rt.intake.publicReply({
+          agentId: runCtx.agentId,
+          task: typeof p.task === "string" ? p.task : "",
+          text: typeof p.text === "string" ? p.text : "",
+        });
       },
     );
 

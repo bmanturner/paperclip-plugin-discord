@@ -4,7 +4,7 @@ import {
   INTAKE_ORIGIN_KIND,
   SlidingWindowLimiter,
   chunkForDiscord,
-  parseIntakeDirective,
+  parseDuplicateMarker,
   parseIntakeSettings,
   type IntakeSettings,
 } from "../src/forum-intake.js";
@@ -12,6 +12,9 @@ import {
 const COMPANY = "11111111-1111-1111-1111-111111111111";
 const SKILLSHOT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const ENGINEER = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const LIAISON = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+/** Public replies on, voiced by the liaison. */
+const LIVE = { intakeLiaisonAgent: "Apron Card", intakePublicReplyMode: "live" };
 const PROJECT = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const GUILD = "100000000000000001";
 const BUG_FORUM = "200000000000000001";
@@ -129,6 +132,7 @@ function buildHost(discord = new FakeDiscord(), state = new Map<string, unknown>
       list: vi.fn(async () => [
         { id: SKILLSHOT, name: "Skillshot", urlKey: "skillshot", status: "idle" },
         { id: ENGINEER, name: "Engineer", urlKey: "engineer", status: "idle" },
+        { id: LIAISON, name: "Apron Card", urlKey: "apron-card", status: "idle" },
       ]),
     },
     issues: {
@@ -257,21 +261,36 @@ describe("forum intake settings", () => {
     expect(settings.statusTags.todo).toBe("");
     expect(settings.statusTags.cancelled).toBe("Won't do");
   });
+
+  it("keeps public replies off by default, and on only with a liaison agent", () => {
+    expect(settingsFrom().forums.get(BUG_FORUM)).toMatchObject({ liaisonAgent: null, publicReplyMode: "off" });
+
+    const { settings, errors } = parseIntakeSettings({
+      intakeForums: [
+        { channelId: BUG_FORUM, kind: "bug", publicReplyMode: "live" },
+        { channelId: FEATURE_FORUM, kind: "feature", liaisonAgent: "apron-card", publicReplyMode: "draft" },
+      ],
+    });
+    expect(errors).toEqual([expect.stringContaining("names no liaison agent")]);
+    expect(settings!.forums.get(BUG_FORUM)!.publicReplyMode).toBe("off");
+    expect(settings!.forums.get(FEATURE_FORUM)).toMatchObject({ liaisonAgent: "apron-card", publicReplyMode: "draft" });
+
+    const live = settingsFrom({ ...LIVE, intakeForums: [{ channelId: BUG_FORUM, kind: "bug", publicReplyMode: "off" }] });
+    expect(live.forums.get(BUG_FORUM)).toMatchObject({ liaisonAgent: "Apron Card", publicReplyMode: "off" });
+
+    const bad = parseIntakeSettings({ ...LIVE, intakePublicReplyMode: "loud", intakeForums: [{ channelId: BUG_FORUM, kind: "bug" }] });
+    expect(bad.errors).toEqual([expect.stringContaining("intakePublicReplyMode")]);
+    expect(bad.settings!.forums.get(BUG_FORUM)!.publicReplyMode).toBe("off");
+  });
 });
 
-describe("owner comment markers", () => {
-  it("recognizes [public] and [duplicate of …], and nothing else", () => {
-    expect(parseIntakeDirective("[public] Thanks, fixed in 1.5")).toEqual({ kind: "public", text: "Thanks, fixed in 1.5" });
-    expect(parseIntakeDirective("  [PUBLIC]\nMulti\nline")).toEqual({ kind: "public", text: "Multi\nline" });
-    expect(parseIntakeDirective("[duplicate of FOG-12]")).toEqual({ kind: "duplicate", identifier: "FOG-12" });
-    expect(parseIntakeDirective("[duplicate of [FOG-12](/FOG/issues/FOG-12)]")).toEqual({
-      kind: "duplicate",
-      identifier: "FOG-12",
-    });
-    expect(parseIntakeDirective("[public]")).toBeNull();
-    expect(parseIntakeDirective("Internal: [public] later")).toBeNull();
-    expect(parseIntakeDirective("[duplicate] no identifier")).toBeNull();
-    expect(parseIntakeDirective("Triage notes for the team")).toBeNull();
+describe("triage comment marker", () => {
+  it("recognizes [duplicate of …], and nothing else", () => {
+    expect(parseDuplicateMarker("[duplicate of FOG-12]")).toBe("FOG-12");
+    expect(parseDuplicateMarker("  [Duplicate of [FOG-12](/FOG/issues/FOG-12)] same crash")).toBe("FOG-12");
+    expect(parseDuplicateMarker("[duplicate] no identifier")).toBeNull();
+    expect(parseDuplicateMarker("Looks like a [duplicate of FOG-12]")).toBeNull();
+    expect(parseDuplicateMarker("[public] Thanks, fixed in 1.5")).toBeNull();
   });
 
   it("splits long replies at line breaks within Discord's limit", () => {
@@ -367,9 +386,9 @@ describe("new forum post → triage task", () => {
     expect(host.ctx.issues.create).not.toHaveBeenCalled();
   });
 
-  it("refuses a user's posts past the hourly limit and tells them in the thread", async () => {
+  it("refuses a user's posts past the hourly limit and, in live mode, tells them in the thread", async () => {
     let now = 1_000_000;
-    const intake = makeIntake(host, { intakeMaxPostsPerUserPerHour: 2 }, () => now);
+    const intake = makeIntake(host, { ...LIVE, intakeMaxPostsPerUserPerHour: 2 }, () => now);
     for (const id of ["500000000000000011", "500000000000000012", "500000000000000013"]) {
       await intake.handleThreadCreate(host.discord.newPost(id));
     }
@@ -385,6 +404,14 @@ describe("new forum post → triage task", () => {
     now += 60 * 60 * 1000 + 1;
     await intake.handleThreadCreate(host.discord.newPost("500000000000000015"));
     expect(host.ctx.issues.create).toHaveBeenCalledTimes(4);
+  });
+
+  it("refuses silently while public replies are off", async () => {
+    const intake = makeIntake(host, { intakeMaxPostsPerUserPerHour: 1 });
+    await intake.handleThreadCreate(host.discord.newPost("500000000000000011"));
+    await intake.handleThreadCreate(host.discord.newPost("500000000000000012"));
+    expect(host.ctx.issues.create).toHaveBeenCalledTimes(1);
+    expect(host.discord.posts).toHaveLength(0);
   });
 });
 
@@ -444,42 +471,75 @@ describe("thread replies → task comments", () => {
   });
 });
 
-describe("owner comments → thread", () => {
+describe("liaison replies → thread", () => {
   let host: ReturnType<typeof buildHost>;
-  let intake: ForumIntake;
-  beforeEach(async () => {
-    host = buildHost();
-    intake = makeIntake(host);
+  async function intakeWith(config: Json) {
+    const intake = makeIntake(host, config);
     await intake.handleThreadCreate(host.discord.newPost(THREAD));
+    host.ctx.issues.createComment.mockClear();
+    return intake;
+  }
+  beforeEach(() => {
+    host = buildHost();
   });
 
-  it("posts a [public] comment from the assignee into the thread without pings, once", async () => {
-    const event = host.comment("issue-1", "[public] Thanks! @everyone we found it.", { agentId: SKILLSHOT });
-    await intake.handleCommentCreated(event);
-    await intake.handleCommentCreated(event);
+  it("posts the liaison's reply in live mode without pings, and records it on the task", async () => {
+    const intake = await intakeWith(LIVE);
+    const result = await intake.publicReply({ agentId: LIAISON, task: "FOG-1", text: "Thanks! @everyone we found it." });
+    expect(result.error).toBeUndefined();
     expect(host.discord.posts).toEqual([
       {
         channelId: THREAD,
         body: { content: "Thanks! @everyone we found it.", allowed_mentions: { parse: [] } },
       },
     ]);
+    const [issueId, body] = host.ctx.issues.createComment.mock.calls[0];
+    expect(issueId).toBe("issue-1");
+    expect(body).toContain("**Apron Card** replied in the [Discord thread]");
+    expect(body).toContain("> Thanks! @everyone we found it.");
   });
 
-  it("lets board users post publicly too", async () => {
-    await intake.handleCommentCreated(host.comment("issue-1", "[public] Hello from the team", { userId: "user-1" }));
+  it("accepts the task's id as well as its identifier", async () => {
+    const intake = await intakeWith(LIVE);
+    expect((await intake.publicReply({ agentId: LIAISON, task: "issue-1", text: "Hi" })).error).toBeUndefined();
     expect(host.discord.posts).toHaveLength(1);
   });
 
-  it("keeps internal comments, other agents' comments and relayed community text out of Discord", async () => {
-    await intake.handleCommentCreated(host.comment("issue-1", "Repro confirmed, internal only", { agentId: SKILLSHOT }));
-    await intake.handleCommentCreated(host.comment("issue-1", "[public] not mine to say", { agentId: ENGINEER }));
-    // A relayed community reply has no Paperclip author.
-    await intake.handleCommentCreated(host.comment("issue-1", "[public] echo me"));
+  it("keeps the reply on the task as a draft in draft mode", async () => {
+    const intake = await intakeWith({ ...LIVE, intakePublicReplyMode: "draft" });
+    const result = await intake.publicReply({ agentId: LIAISON, task: "FOG-1", text: "We're on it" });
+    expect(result.content).toContain("draft");
+    expect(host.discord.posts).toHaveLength(0);
+    expect(host.ctx.issues.createComment.mock.calls[0][1]).toContain("Draft reply from **Apron Card**");
+  });
+
+  it("refuses every reply while public replies are off, the default", async () => {
+    const intake = await intakeWith({ intakeLiaisonAgent: "Apron Card" });
+    expect((await intake.publicReply({ agentId: LIAISON, task: "FOG-1", text: "Hi" })).error).toContain("off");
+    expect(host.discord.posts).toHaveLength(0);
+    expect(host.ctx.issues.createComment).not.toHaveBeenCalled();
+  });
+
+  it("lets no agent but the liaison speak, not even the owner", async () => {
+    const intake = await intakeWith(LIVE);
+    for (const agentId of [SKILLSHOT, ENGINEER]) {
+      expect((await intake.publicReply({ agentId, task: "FOG-1", text: "Hi" })).error).toContain("liaison");
+    }
     expect(host.discord.posts).toHaveLength(0);
   });
 
-  it("ignores comments on tasks that did not come from a forum post", async () => {
-    await intake.handleCommentCreated(host.comment("issue-404", "[public] hi", { agentId: SKILLSHOT }));
+  it("never relays task comments, whoever writes them", async () => {
+    const intake = await intakeWith(LIVE);
+    await intake.handleCommentCreated(host.comment("issue-1", "Repro confirmed, internal only", { agentId: SKILLSHOT }));
+    await intake.handleCommentCreated(host.comment("issue-1", "[public] Fixed in 1.5", { agentId: LIAISON }));
+    await intake.handleCommentCreated(host.comment("issue-1", "[public] Hello from the team", { userId: "user-1" }));
+    expect(host.discord.posts).toHaveLength(0);
+  });
+
+  it("refuses tasks that did not come from a forum post, and empty replies", async () => {
+    const intake = await intakeWith(LIVE);
+    expect((await intake.publicReply({ agentId: LIAISON, task: "FOG-404", text: "Hi" })).error).toContain("FOG-404");
+    expect((await intake.publicReply({ agentId: LIAISON, task: "FOG-1", text: "  " })).error).toContain("empty");
     expect(host.discord.posts).toHaveLength(0);
   });
 });
@@ -542,9 +602,9 @@ describe("status → forum tag", () => {
 });
 
 describe("duplicates", () => {
-  it("points the reporter at the original thread and tags the post Duplicate for good", async () => {
+  it("points the reporter at the original thread in live mode and tags the post Duplicate for good", async () => {
     const host = buildHost();
-    const intake = makeIntake(host);
+    const intake = makeIntake(host, LIVE);
     const ORIGINAL = "500000000000000007";
     await intake.handleThreadCreate(host.discord.newPost(ORIGINAL));
     await intake.handleThreadCreate(host.discord.newPost(THREAD, { author: NEIGHBOUR }));
@@ -561,6 +621,19 @@ describe("duplicates", () => {
 
     await intake.handleIssueChanged(host.statusEvent("issue-2", "cancelled"));
     expect(host.discord.tagNames(THREAD)).toEqual(["Duplicate"]);
+  });
+
+  it("only tags the post while public replies are off, and ignores agents that do not triage it", async () => {
+    const host = buildHost();
+    const intake = makeIntake(host);
+    await intake.handleThreadCreate(host.discord.newPost("500000000000000007"));
+    await intake.handleThreadCreate(host.discord.newPost(THREAD, { author: NEIGHBOUR }));
+
+    await intake.handleCommentCreated(host.comment("issue-2", "[duplicate of FOG-1]", { agentId: ENGINEER }));
+    expect(host.discord.tagNames(THREAD)).toEqual(["Triaged"]);
+    await intake.handleCommentCreated(host.comment("issue-2", "[duplicate of FOG-1]", { agentId: SKILLSHOT }));
+    expect(host.discord.tagNames(THREAD)).toEqual(["Duplicate"]);
+    expect(host.discord.posts).toHaveLength(0);
   });
 });
 

@@ -72,14 +72,17 @@ function buildHost() {
       emit: vi.fn(),
     },
     companies: { get: vi.fn(async () => ({ id: COMPANY, issuePrefix: "FOG" })) },
-    agents: { list: vi.fn(async () => [{ id: "agent-1", name: "Skillshot", urlKey: "skillshot", status: "idle" }]) },
+    agents: {
+      list: vi.fn(async () => [
+        { id: "agent-1", name: "Skillshot", urlKey: "skillshot", status: "idle" },
+        { id: "agent-2", name: "Apron Card", urlKey: "apron-card", status: "idle" },
+      ]),
+    },
     issues: {
       list: vi.fn(async () => []),
       get: vi.fn(async () => ({ id: "issue-1", status: "todo", assigneeAgentId: "agent-1" })),
       create: vi.fn(async (input: any) => ({ ...input, id: "issue-1", identifier: "FOG-1" })),
-      listComments: vi.fn(async () => [
-        { id: "comment-1", body: "[public] Fixed in 1.5", authorAgentId: "agent-1", authorUserId: null },
-      ]),
+      listComments: vi.fn(async () => []),
       createComment: vi.fn(async () => ({ id: "c" })),
       requestWakeup: vi.fn(async () => ({ queued: true })),
     },
@@ -130,11 +133,15 @@ describe("forum intake in the worker", () => {
     expect(gatewayConnects[0].options.listenForMessages).toBe(false);
   });
 
-  it("listens for messages, files posts, routes thread replies and relays public comments", async () => {
+  it("listens for messages, files posts, routes thread replies and posts the liaison's replies", async () => {
     const host = buildHost();
     await definition().setup(host.ctx);
     await definition().onConfigChanged(
-      storedConfig({ intakeForums: [{ channelId: FORUM, kind: "bug" }] }),
+      storedConfig({
+        intakeForums: [{ channelId: FORUM, kind: "bug" }],
+        intakeLiaisonAgent: "Apron Card",
+        intakePublicReplyMode: "live",
+      }),
       { companyId: COMPANY },
     );
     const gateway = gatewayConnects[0];
@@ -162,9 +169,10 @@ describe("forum intake in the worker", () => {
     });
     expect(host.ctx.issues.createComment).toHaveBeenCalledWith("issue-1", expect.stringContaining("more detail"), COMPANY);
 
-    await host.emit("issue.comment.created", {
-      entityId: "issue-1",
-      payload: { commentId: "comment-1", bodySnippet: "[public] Fixed in 1.5" },
+    const reply = host.ctx.tools.register.mock.calls.find((call: any[]) => call[0] === "discord_intake_reply")![2];
+    const runCtx = { agentId: "agent-2", runId: "run-1", companyId: COMPANY, projectId: "p" };
+    expect(await reply({ task: "FOG-1", text: "Fixed in 1.5" }, runCtx)).toEqual({
+      content: expect.stringContaining("Posted"),
     });
     const posted = host.ctx.http.fetch.mock.calls.find(
       ([url, init]: any[]) => String(url).endsWith(`/channels/${THREAD}/messages`) && init?.method === "POST",
