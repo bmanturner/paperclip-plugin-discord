@@ -54,8 +54,6 @@ export interface CommunityCommandDeps {
   killSwitch: KillSwitch;
   intake: ForumIntake | null;
   moderatorIds: ReadonlySet<string>;
-  /** Called after a resume is saved, without waiting: the worker re-runs setup it could not finish while stopped. */
-  onResumed?: () => void;
 }
 
 export interface CommunityInteraction {
@@ -89,7 +87,6 @@ export async function handleCommunityCommand(deps: CommunityCommandDeps, interac
     case "resume": {
       const saved = await deps.killSwitch.resume(deps.ctx, deps.companyId, userId);
       if (!saved) return reply("Could not save the resume, so the bot stays stopped. Try again, and check the plugin logs.");
-      deps.onResumed?.();
       return reply(
         "The community bot can send again. The liaison agent stays paused: resume it in Paperclip when you're ready, ideally one stage lower.",
       );

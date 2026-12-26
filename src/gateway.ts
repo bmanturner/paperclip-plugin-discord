@@ -239,13 +239,6 @@ export interface GatewayOptions {
    * silently running without a gateway connection.
    */
   onPermanentFailure?: (message: string, details?: Record<string, unknown>) => void;
-  /**
-   * Called on every READY (a fresh identify, at startup or after a session
-   * could not be resumed), not on RESUMED. Not awaited: dispatch goes on.
-   */
-  onReady?: () => Promise<void>;
-  /** Called on every GUILD_CREATE (GUILDS carries it), not awaited. */
-  onGuildCreate?: () => Promise<void>;
   /** Test seam — production callers omit this. */
   reconnectPolicy?: ReconnectPolicy;
 }
@@ -696,11 +689,6 @@ export async function connectGateway(
             ctx.logger.info("Gateway ready", { sessionId, generation: gen });
             gatewayReady = true;
             if (enableVoice) dispatchVoice(gatewayReadyHandlers, undefined, "Gateway ready");
-            if (options.onReady) void runDispatch("ready", options.onReady);
-          }
-
-          if (payload.t === "GUILD_CREATE" && options.onGuildCreate) {
-            void runDispatch("guild create", options.onGuildCreate);
           }
 
           if (payload.t === "RESUMED") {
