@@ -68,6 +68,7 @@ describe("renderTemplate: valid slots", () => {
     const ctx = { reportKind: "bug" as const, duplicateUrl: DUP_URL };
     expect(ok(renderTemplate("welcome", undefined, ctx))).toContain("person");
     expect(ok(renderTemplate("logged", { surface: "iphone" }, ctx))).toContain("bug report about the iPhone app is logged");
+    expect(ok(renderTemplate("logged", { surface: "tv_board" }, ctx))).toContain("bug report about the TV Board is logged");
     expect(ok(renderTemplate("logged", {}, { reportKind: "feature" }))).toContain("feature request is logged");
     expect(ok(renderTemplate("missing_details", { fields: ["steps", "page_url"] }, ctx))).toContain(
       "\n- the steps that lead to it\n- the page address (URL)\n",
@@ -121,10 +122,10 @@ describe("renderTemplate: refusals", () => {
     ["unknown slot name", "welcome", { surface: "web", note: "hi" }, /no slot "note".*Allowed slots: surface/],
     ["wrong-case slot name", "status", { Status: "triaged" }, /no slot "Status".*Allowed slots: status/],
     ["free text status", "status", { status: "fixed tomorrow, promise" }, /free text.*triaged, planned, in_progress/],
-    ["wrong-case value", "logged", { surface: "Web" }, /free text.*web, iphone, android/],
-    ["prototype key", "logged", { surface: "toString" }, /web, iphone, android/],
+    ["wrong-case value", "logged", { surface: "Web" }, /free text.*web, tv_board, iphone, android/],
+    ["prototype key", "logged", { surface: "toString" }, /web, tv_board, iphone, android/],
     ["number value", "status", { status: 1 }, /a number.*triaged/],
-    ["object value", "logged", { surface: { web: true } }, /an? object.*web, iphone/],
+    ["object value", "logged", { surface: { web: true } }, /an? object.*web, tv_board, iphone/],
     ["array value", "status", { status: ["triaged"] }, /a list.*triaged/],
     ["missing status", "status", {}, /"status" slot is required.*triaged/],
     ["missing fields", "missing_details", {}, /"fields" slot is required.*app_version/],
