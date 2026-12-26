@@ -6,7 +6,7 @@ import {
   type PluginWebhookInput,
   type PluginHealthDiagnostics,
 } from "@paperclipai/plugin-sdk";
-import { DEFAULT_CONFIG, COLORS, METRIC_NAMES, PLUGIN_ID, WEBHOOK_KEYS, ACP_PLUGIN_EVENT_PREFIX, BUDGET_ALERT_THRESHOLD } from "./constants.js";
+import { DEFAULT_CONFIG, COLORS, METRIC_NAMES, PLUGIN_ID, COMMUNITY_PLUGIN_ID, WEBHOOK_KEYS, ACP_PLUGIN_EVENT_PREFIX, BUDGET_ALERT_THRESHOLD } from "./constants.js";
 import { paperclipFetch } from "./paperclip-fetch.js";
 import {
   postEmbed,
@@ -32,6 +32,7 @@ import {
 import { resolveCompanyIssuePrefix } from "./company-prefix.js";
 import { fetchApprovalRecord } from "./approval-details.js";
 import { handleInteraction, SLASH_COMMANDS, type CommandContext } from "./commands.js";
+import { DISCORD_PUBLIC_KEY, verifyDiscordInteraction } from "./interaction-signature.js";
 import { runIntelligenceScan, runBackfill } from "./intelligence.js";
 import { connectGateway, type GatewayHandle, type MessageCreateEvent } from "./gateway.js";
 import { isFreshDirectMessage, handleFreshDirectMessage } from "./direct-messages.js";
@@ -46,10 +47,17 @@ import {
   startDiscussion,
 } from "./session-registry.js";
 import { AsyncResource } from "node:async_hooks";
+import { applyProfileConfig, restrictRegistrations, type PluginProfile } from "./profile.js";
 import { DiscordAdapter } from "./adapter.js";
 import { processMediaMessage, type MediaAttachment } from "./media-pipeline.js";
 import { registerCommand, parseCommandMessage, executeCommand, listCommands } from "./custom-commands.js";
 import { registerWatch, checkWatches } from "./proactive-suggestions.js";
+import {
+  agentChannelAllowlistErrors,
+  agentChannelRefusal,
+  parseAgentChannelAllowlist,
+  type AgentChannelAllowlist,
+} from "./agent-channel-allowlist.js";
 import {
   describeUnusableSecretRef,
   isUsableSecretRef,
@@ -120,6 +128,13 @@ type DiscordConfig = {
    */
   companyChannels?: Record<string, string>;
   /**
+   * Paperclip agent ID (UUID) -> Discord channel IDs that agent's tools may post
+   * to when the agent picks the channel (handoff_to_agent, discuss_with_agent,
+   * register_watch). A thread is allowed when it or its parent channel is
+   * listed. An agent with no entry may not post anywhere.
+   */
+  agentChannelAllowlist?: Record<string, string[]>;
+  /**
    * Per-company approval channel overrides. Checked specifically for
    * `approval.created` events before `companyChannels`. Use this when
    * different companies have dedicated approvals channels.
@@ -141,11 +156,20 @@ type DiscordConfig = {
   intakeOwnerAgent?: string;
   intakeLiaisonAgent?: string;
   intakePublicReplyMode?: "off" | "draft" | "live";
-  intakeStatusTags?: Record<string, string>;
-  intakeDuplicateTag?: string;
+  intakeTags?: string[];
   intakeCreateMissingTags?: boolean;
   intakeMaxPostsPerUserPerHour?: number;
   intakeMaxRepliesPerUserPerHour?: number;
+  /**
+   * Discord user IDs allowed to run slash commands, press buttons and answer
+   * escalations or issues by reply. Empty = nobody.
+   */
+  moderatorUserIds?: string[];
+  /**
+   * The Discord application's public key (hex), used to verify the signature
+   * on every interactions-webhook delivery. Unset = the webhook refuses all.
+   */
+  discordPublicKey?: string;
 };
 
 type IssueNotificationPayload = Record<string, unknown>;
@@ -293,7 +317,9 @@ type DiscordRuntime = {
   approvalsChannelId: string | null;
   errorsChannelId: string | null;
   bdPipelineChannelId: string | null;
+  /** Where escalations go. Never falls back to another channel: unset = escalations refused. */
   escalationChannelId: string | null;
+  agentChannelAllowlist: AgentChannelAllowlist;
   intelligenceChannelIds: string[];
   retentionDays: number;
   escalationTimeoutMs: number;
@@ -310,6 +336,14 @@ let _pluginCtx: PluginContext | null = null;
 // scope"). Opening the socket in this root context makes gateway-driven calls
 // genuinely proactive, which the host admits for configured companies.
 const rootAsyncScope = new AsyncResource("discord-gateway-root");
+
+/** Which build this worker runs as; the community entrypoint switches it before setup(). */
+let activeProfile: PluginProfile = "full";
+
+/** Run this worker as the given profile. Call before the host starts the worker. */
+export function usePluginProfile(profile: PluginProfile): void {
+  activeProfile = profile;
+}
 
 let runtime: DiscordRuntime | null = null;
 let runtimeHealth: DiscordRuntimeHealth = {
@@ -368,6 +402,7 @@ function degradeHealth(message: string, issue: string, details?: Record<string, 
 /** Test seam — mirrors `_resetCompanyIdCache()` for the module-level runtime. */
 export function _resetRuntimeForTests(): void {
   runtime = null;
+  activeProfile = "full";
   _pluginCtx = null;
   bootstrapQueue = Promise.resolve();
   lastScopedConfigError = null;
@@ -433,6 +468,16 @@ async function resolveChannel(
 
   // 4. Fall back to whatever the caller passed (topicChannel | overrideChannelId | default).
   return normalizeDiscordId(fallback);
+}
+
+/**
+ * The calling agent's display name, looked up from the authenticated run's
+ * agent ID. Tools never take the caller's name as a parameter: an agent could
+ * claim to be anyone.
+ */
+async function callerAgentName(ctx: PluginContext, companyId: string, agentId: string): Promise<string> {
+  const agents = (await ctx.agents.list({ companyId })) as Array<{ id: string; name: string }>;
+  return agents.find((agent) => agent.id === agentId)?.name ?? agentId;
 }
 
 async function enrichIssueNotificationPayload(
@@ -1043,14 +1088,11 @@ async function ingestInbound(
   rt: DiscordRuntime,
   input: {
     channelId: string | null;
-    /** Attributed author, in the `discord:...` form Paperclip stores. */
-    author: string;
     /**
-     * Author as the escalation-resolved event has always reported it: the bare
-     * Discord username for a typed reply. Kept distinct from `author` so this
-     * refactor does not change an event payload other systems already read.
+     * Attributed author, in the `discord:...` form Paperclip stores and the
+     * escalation-resolved event reports: `discord:<user id>` for a typed reply.
      */
-    authorLabel: string;
+    author: string;
     text: string;
     threadKey: string;
     /**
@@ -1100,7 +1142,7 @@ async function ingestInbound(
       ctx.events.emit("escalation-resolved", mapping.companyId, {
         escalationId: mapping.entityId,
         action: "human_reply",
-        resolvedBy: input.authorLabel,
+        resolvedBy: input.author,
         responseText: text,
       });
     }
@@ -1119,7 +1161,7 @@ async function ingestInbound(
     // Route to issue comment
     try {
       await paperclipFetch(
-        `${rt.baseUrl}/api/issues/${mapping.entityId}/comments`,
+        `${rt.baseUrl}/api/issues/${encodeURIComponent(mapping.entityId)}/comments`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1179,14 +1221,23 @@ async function handleMessageCreate(
   }
   // Only handle replies to other messages
   if (!message.message_reference?.message_id) return;
+  // A reply resolves an escalation or becomes an issue comment posted with the
+  // board API key, so only a moderator's counts. Matched by user ID: anyone can
+  // copy a moderator's username.
+  if (!rt.cmdCtx.moderatorUserIds.has(message.author.id)) {
+    ctx.logger.debug("Ignored a reply from a user who is not a moderator", {
+      userId: message.author.id,
+      channelId: message.channel_id,
+    });
+    return;
+  }
 
   const refChannelId = message.message_reference.channel_id ?? message.channel_id;
   const refMessageId = message.message_reference.message_id;
 
   await ingestInbound(ctx, rt, {
     channelId: message.channel_id,
-    author: `discord:${message.author.username}`,
-    authorLabel: message.author.username,
+    author: `discord:${message.author.id}`,
     text: message.content ?? "",
     threadKey: replyThreadKey(refChannelId, refMessageId),
   });
@@ -1373,10 +1424,13 @@ async function bootstrapRuntime(
   if (!claimOwnership(ctx, companyId, rawConfig)) return runtime;
   const existing = runtime;
 
-  const config = {
-    ...DEFAULT_CONFIG,
-    ...(rawConfig as Record<string, unknown>),
-  } as DiscordConfig;
+  const config = applyProfileConfig(
+    {
+      ...DEFAULT_CONFIG,
+      ...(rawConfig as Record<string, unknown>),
+    } as DiscordConfig,
+    activeProfile,
+  );
 
   // Required config is reported through health, never thrown: throwing here would
   // kill worker activation on a host that simply has not delivered config yet.
@@ -1395,7 +1449,8 @@ async function bootstrapRuntime(
   }
 
   const defaultChannelId = normalizeDiscordId(config.defaultChannelId) ?? "";
-  if (!defaultChannelId) {
+  // The community install posts nowhere but intake threads, so it has no default channel.
+  if (!defaultChannelId && activeProfile === "full") {
     degradeHealth(
       `[${PLUGIN_ID}] defaultChannelId is missing or empty; set the default Discord channel ID in plugin settings`,
       "discord-default-channel-missing",
@@ -1445,7 +1500,7 @@ async function bootstrapRuntime(
     ctx.logger.warn(`Discord forum intake: ${error}`, { companyId });
   }
   const listenForMessages = gatewayNeedsMessages(config, intake.settings);
-  const voiceEnv = readVoiceEnv();
+  const voiceEnv = activeProfile === "full" ? readVoiceEnv() : null;
   const voiceEnabled = voiceEnv !== null;
 
   // Reuse the live connection only when nothing it identified with has changed.
@@ -1480,6 +1535,7 @@ async function bootstrapRuntime(
     paperclipBoardApiKey,
     defaultChannelId,
     pluginCtx: ctx,
+    moderatorUserIds: new Set(normalizeDiscordIdList(config.moderatorUserIds)),
   };
   rt.adapter = new DiscordAdapter(ctx, token);
   rt.defaultGuildId = defaultGuildId;
@@ -1487,7 +1543,8 @@ async function bootstrapRuntime(
   rt.approvalsChannelId = normalizeDiscordId(config.approvalsChannelId);
   rt.errorsChannelId = normalizeDiscordId(config.errorsChannelId);
   rt.bdPipelineChannelId = normalizeDiscordId(config.bdPipelineChannelId);
-  rt.escalationChannelId = normalizeDiscordId(config.escalationChannelId) ?? defaultChannelId;
+  rt.escalationChannelId = normalizeDiscordId(config.escalationChannelId);
+  rt.agentChannelAllowlist = parseAgentChannelAllowlist(config.agentChannelAllowlist);
   rt.intelligenceChannelIds = normalizeDiscordIdList(config.intelligenceChannelIds);
   rt.retentionDays = config.intelligenceRetentionDays || 30;
   rt.escalationTimeoutMs = (config.escalationTimeoutMinutes || 30) * 60 * 1000;
@@ -1517,12 +1574,21 @@ async function bootstrapRuntime(
   runtime = rt;
 
   if (defaultGuildId) {
+    // Registration overwrites the guild's whole command list, so with commands
+    // off this clears any registered earlier: Discord stops offering them.
+    const commandsOn = config.enableCommands !== false;
     try {
       const appId = await getApplicationId(ctx, token);
       if (appId) {
-        const registered = await registerSlashCommands(ctx, token, appId, defaultGuildId, SLASH_COMMANDS);
+        const registered = await registerSlashCommands(
+          ctx,
+          token,
+          appId,
+          defaultGuildId,
+          commandsOn ? SLASH_COMMANDS : [],
+        );
         if (registered) {
-          ctx.logger.info("Slash commands registered with Discord");
+          ctx.logger.info(commandsOn ? "Slash commands registered with Discord" : "Slash commands cleared from Discord");
         }
       }
     } catch (err) {
@@ -1547,7 +1613,7 @@ async function bootstrapRuntime(
               ephemeral: true,
             });
           }
-          return handleInteraction(ctx, interaction as any, current.cmdCtx);
+          return routeInteraction(ctx, current, interaction as InteractionPayload);
         },
         listenForMessages
           ? async (message) => {
@@ -1558,6 +1624,9 @@ async function bootstrapRuntime(
         {
           listenForMessages,
           includeMessageContent: listenForMessages,
+          // The community bot never takes direct messages: without the intent
+          // Discord delivers none.
+          listenForDirectMessages: listenForMessages && activeProfile === "full",
           enableVoice: voiceEnabled,
           onThreadCreate: async (thread) => {
             await runtime?.intake?.handleThreadCreate(thread);
@@ -1878,7 +1947,6 @@ async function startVoiceIfConfigured(
         const ingested = await ingestInbound(ctx, rt, {
           channelId,
           author: `discord:voice:${utterance.userId}`,
-          authorLabel: `voice:${utterance.userId}`,
           text: utterance.text,
           threadKey: utterance.threadKey,
           // Carried INTO the ingress: the destination read is another await, and
@@ -1955,6 +2023,32 @@ function readVoiceEnv(): {
   };
 }
 
+type InteractionPayload = Parameters<typeof handleInteraction>[1];
+
+/**
+ * The one door for Discord interactions, from the gateway and the webhook.
+ *
+ * With slash commands off (always on the community install) a command or
+ * autocomplete that reaches the bot anyway, for example from a client that
+ * still lists a command Discord has not dropped yet, is refused here instead
+ * of running. The community install has no buttons yet, so it refuses those too.
+ */
+async function routeInteraction(
+  ctx: PluginContext,
+  rt: DiscordRuntime,
+  interaction: InteractionPayload,
+): Promise<unknown> {
+  const isCommand = interaction.type === 2 || interaction.type === 4;
+  if (isCommand && rt.config.enableCommands === false) {
+    if (interaction.type === 4) return { type: 8, data: { choices: [] } };
+    return respondToInteraction({ type: 4, content: "Slash commands are turned off for this bot.", ephemeral: true });
+  }
+  if (interaction.type === 3 && activeProfile === "community") {
+    return respondToInteraction({ type: 4, content: "This button isn't available.", ephemeral: true });
+  }
+  return handleInteraction(ctx, interaction, rt.cmdCtx);
+}
+
 /**
  * Refresh the runtime's forum intake. The same object is kept across saves so a
  * settings edit never resets anyone's rate-limit budget.
@@ -1969,7 +2063,13 @@ function buildIntake(
     rt.intake.reconfigure({ ctx, token: rt.token, settings });
     return rt.intake;
   }
-  return new ForumIntake({ ctx, companyId: rt.companyId, token: rt.token, settings });
+  return new ForumIntake({
+    ctx,
+    companyId: rt.companyId,
+    pluginId: activeProfile === "community" ? COMMUNITY_PLUGIN_ID : PLUGIN_ID,
+    token: rt.token,
+    settings,
+  });
 }
 
 /** Whether this configuration needs the message-carrying gateway intents. */
@@ -2139,7 +2239,9 @@ async function ensureRuntime(
 }
 
 const plugin = definePlugin({
-  async setup(ctx) {
+  async setup(hostCtx) {
+    // The community install registers only its allowlisted handlers (src/profile.ts).
+    const ctx = restrictRegistrations(hostCtx, activeProfile);
     _pluginCtx = ctx;
 
     // Handlers are registered unconditionally.
@@ -2203,20 +2305,6 @@ const plugin = definePlugin({
 
       await notify(ctx, rt, { ...event, payload }, formatIssueDone);
     });
-
-    // --- Forum intake: owner replies and status tags back to Discord ---
-
-    ctx.events.on("issue.comment.created", async (event: PluginEvent) => {
-      const rt = await ensureRuntime(ctx, event.companyId);
-      await rt?.intake?.handleCommentCreated(event);
-    });
-
-    for (const eventType of ["issue.updated", "issue.checked_out", "issue.released"] as const) {
-      ctx.events.on(eventType, async (event: PluginEvent) => {
-        const rt = await ensureRuntime(ctx, event.companyId);
-        await rt?.intake?.handleIssueChanged(event);
-      });
-    }
 
     ctx.events.on("approval.created", async (event: PluginEvent) => {
       const rt = await ensureRuntime(ctx, event.companyId);
@@ -2335,8 +2423,13 @@ const plugin = definePlugin({
       const escalationId = payload.escalationId || event.entityId || "";
       payload.escalationId = escalationId;
 
-      const channelId = await resolveChannel(ctx, event.companyId, rt.escalationChannelId);
-      if (!channelId) return;
+      // Escalations go only to the dedicated escalation channel: never to the
+      // default channel, a /clip connect-channel override or companyChannels.
+      const channelId = rt.escalationChannelId;
+      if (!channelId) {
+        ctx.logger.warn("Escalation not posted: no escalationChannelId is configured", { escalationId });
+        return;
+      }
 
       const { embeds, components } = buildEscalationEmbed(payload);
       const messageId = await rt.adapter.sendButtons(channelId, embeds, components);
@@ -2382,8 +2475,6 @@ const plugin = definePlugin({
         parametersSchema: {
           type: "object",
           properties: {
-            companyId: { type: "string", description: "Ignored: the host-authenticated company of the invocation is always used" },
-            agentName: { type: "string", description: "Agent name" },
             reason: { type: "string", description: "Why escalating" },
             confidenceScore: { type: "number", description: "Confidence (0-1)" },
             agentReasoning: { type: "string", description: "Internal reasoning" },
@@ -2394,7 +2485,7 @@ const plugin = definePlugin({
             },
             suggestedReply: { type: "string", description: "Suggested reply" },
           },
-          required: ["companyId", "agentName", "reason"],
+          required: ["reason"],
         },
       },
       async (params, runCtx) => {
@@ -2408,21 +2499,25 @@ const plugin = definePlugin({
         const rt = await ensureRuntime(ctx, escalationCompanyId);
         if (!rt) return { error: RUNTIME_NOT_READY_MESSAGE };
 
+        // Escalations go only to the dedicated escalation channel: never to the
+        // default channel, a /clip connect-channel override or companyChannels.
+        const channelId = rt.escalationChannelId;
+        if (!channelId) {
+          return {
+            error: "No escalation channel is configured (escalationChannelId), so the escalation was not posted.",
+          };
+        }
+
         const payload: EscalationCreatedPayload = {
           escalationId,
           companyId: escalationCompanyId,
-          agentName: String(p.agentName),
+          agentName: await callerAgentName(ctx, escalationCompanyId, runCtx.agentId),
           reason: String(p.reason),
           confidenceScore: p.confidenceScore !== undefined ? Number(p.confidenceScore) : undefined,
           agentReasoning: p.agentReasoning ? String(p.agentReasoning) : undefined,
           conversationHistory: p.conversationHistory as Array<{ role: string; content: string }> | undefined,
           suggestedReply: p.suggestedReply ? String(p.suggestedReply) : undefined,
         };
-
-        const channelId = await resolveChannel(ctx, escalationCompanyId, rt.escalationChannelId);
-        if (!channelId) {
-          return { error: "No escalation channel configured." };
-        }
 
         const { embeds, components } = buildEscalationEmbed(payload);
         const messageId = await rt.adapter.sendButtons(channelId, embeds, components);
@@ -2469,24 +2564,29 @@ const plugin = definePlugin({
         parametersSchema: {
           type: "object",
           properties: {
-            threadId: { type: "string", description: "Discord thread ID" },
-            fromAgent: { type: "string", description: "Agent initiating the handoff" },
+            threadId: {
+              type: "string",
+              description: "Discord thread ID; it or its parent channel must be in this agent's agentChannelAllowlist entry",
+            },
             toAgent: { type: "string", description: "Target agent name" },
             reason: { type: "string", description: "Reason for the handoff" },
             context: { type: "string", description: "Context to pass to target agent" },
           },
-          required: ["threadId", "fromAgent", "toAgent", "reason"],
+          required: ["threadId", "toAgent", "reason"],
         },
       },
       async (params, runCtx) => {
         const rt = await ensureRuntime(ctx, runCtx.companyId);
         if (!rt) return { error: RUNTIME_NOT_READY_MESSAGE };
         const p = params as Record<string, unknown>;
+        const threadId = String(p.threadId ?? "");
+        const refusal = await agentChannelRefusal(ctx, rt.token, rt.agentChannelAllowlist, runCtx.agentId, threadId);
+        if (refusal) return { error: refusal };
         const result = await initiateHandoff(
           ctx,
           rt.token,
-          String(p.threadId),
-          String(p.fromAgent),
+          threadId,
+          await callerAgentName(ctx, runCtx.companyId, runCtx.agentId),
           String(p.toAgent),
           runCtx.companyId,
           String(p.reason),
@@ -2510,25 +2610,30 @@ const plugin = definePlugin({
         parametersSchema: {
           type: "object",
           properties: {
-            threadId: { type: "string", description: "Discord thread ID" },
-            initiator: { type: "string", description: "Agent starting the discussion" },
+            threadId: {
+              type: "string",
+              description: "Discord thread ID; it or its parent channel must be in this agent's agentChannelAllowlist entry",
+            },
             target: { type: "string", description: "Agent to discuss with" },
             topic: { type: "string", description: "Topic or question" },
             maxTurns: { type: "number", description: "Max turns (default 10, max 50)" },
             humanCheckpointInterval: { type: "number", description: "Pause every N turns (0 = none)" },
           },
-          required: ["threadId", "initiator", "target", "topic"],
+          required: ["threadId", "target", "topic"],
         },
       },
       async (params, runCtx) => {
         const rt = await ensureRuntime(ctx, runCtx.companyId);
         if (!rt) return { error: RUNTIME_NOT_READY_MESSAGE };
         const p = params as Record<string, unknown>;
+        const threadId = String(p.threadId ?? "");
+        const refusal = await agentChannelRefusal(ctx, rt.token, rt.agentChannelAllowlist, runCtx.agentId, threadId);
+        if (refusal) return { error: refusal };
         const result = await startDiscussion(
           ctx,
           rt.token,
-          String(p.threadId),
-          String(p.initiator),
+          threadId,
+          { agentId: runCtx.agentId, name: await callerAgentName(ctx, runCtx.companyId, runCtx.agentId) },
           String(p.target),
           runCtx.companyId,
           String(p.topic),
@@ -2685,7 +2790,6 @@ const plugin = definePlugin({
         parametersSchema: {
           type: "object",
           properties: {
-            companyId: { type: "string", description: "Ignored: the host-authenticated company of the invocation is always used" },
             command: { type: "string", description: "Command name (without !)" },
             description: { type: "string", description: "Description" },
             parameters: {
@@ -2694,7 +2798,7 @@ const plugin = definePlugin({
               description: "Parameters",
             },
           },
-          required: ["companyId", "command", "description"],
+          required: ["command", "description"],
         },
       },
       async (params, runCtx) => {
@@ -2711,7 +2815,7 @@ const plugin = definePlugin({
           String(p.description),
           (p.parameters as Array<{ name: string; description: string; required: boolean }>) ?? [],
           runCtx.agentId,
-          String(p.agentName ?? runCtx.agentId),
+          await callerAgentName(ctx, runCtx.companyId, runCtx.agentId),
         );
         return { content: JSON.stringify(result) };
       },
@@ -2729,14 +2833,17 @@ const plugin = definePlugin({
         parametersSchema: {
           type: "object",
           properties: {
-            companyId: { type: "string", description: "Ignored: the host-authenticated company of the invocation is always used" },
             watchName: { type: "string", description: "Watch name" },
             patterns: { type: "array", items: { type: "string" }, description: "Regex patterns" },
-            channelIds: { type: "array", items: { type: "string" }, description: "Channel IDs (empty = all)" },
+            channelIds: {
+              type: "array",
+              items: { type: "string" },
+              description: "Channel IDs to watch and post in; each must be in this agent's agentChannelAllowlist entry",
+            },
             responseTemplate: { type: "string", description: "Suggestion template" },
             cooldownMinutes: { type: "number", description: "Cooldown minutes (default 60)" },
           },
-          required: ["companyId", "watchName", "patterns", "responseTemplate"],
+          required: ["watchName", "patterns", "channelIds", "responseTemplate"],
         },
       },
       async (params, runCtx) => {
@@ -2746,16 +2853,24 @@ const plugin = definePlugin({
           return { error: "Proactive suggestions are disabled in this plugin configuration." };
         }
         const p = params as Record<string, unknown>;
+        const channelIds = Array.isArray(p.channelIds) ? p.channelIds.map((id) => String(id)) : [];
+        if (channelIds.length === 0) {
+          return { error: "register_watch needs at least one channel ID in channelIds." };
+        }
+        for (const channelId of channelIds) {
+          const refusal = await agentChannelRefusal(ctx, rt.token, rt.agentChannelAllowlist, runCtx.agentId, channelId);
+          if (refusal) return { error: refusal };
+        }
         const result = await registerWatch(
           ctx,
           runCtx.companyId,
           String(p.watchName),
           (p.patterns as string[]) ?? [],
-          (p.channelIds as string[]) ?? [],
+          channelIds,
           String(p.responseTemplate),
           p.cooldownMinutes ? Number(p.cooldownMinutes) : 60,
           runCtx.agentId,
-          String(p.agentName ?? runCtx.agentId),
+          await callerAgentName(ctx, runCtx.companyId, runCtx.agentId),
         );
         return { content: JSON.stringify(result) };
       },
@@ -2770,14 +2885,19 @@ const plugin = definePlugin({
       {
         displayName: "Reply in Discord Intake Thread",
         description:
-          "Reply publicly in the Discord forum thread of a community intake task. Only the forum's community liaison agent can use it. The forum's public-reply mode decides whether the reply is posted (live), saved on the task as a draft (draft), or refused (off). Everyone in the server can read a posted reply; mentions never ping.",
+          "Reply publicly in the Discord forum thread of a community intake task and/or set the thread's forum tag (give text, tag, or both). Only the forum's community liaison agent can use it. The forum's public-reply mode decides whether the reply and tag reach the thread (live), are saved on the task as a draft (draft), or are refused (off). Task status never changes the tag: set it here once the outcome is real for the community. Everyone in the server can read a posted reply; mentions never ping.",
         parametersSchema: {
           type: "object",
           properties: {
             task: { type: "string", description: "The intake task's identifier (e.g. FOG-123) or ID" },
             text: { type: "string", description: "The reply, written for the community member who posted" },
+            tag: {
+              type: "string",
+              description:
+                "Forum tag to set on the thread, one of the configured intake tags (by default Triaged, Planned, In progress, Fixed, Won't do, Duplicate). Replaces the thread's previous intake tag.",
+            },
           },
-          required: ["task", "text"],
+          required: ["task"],
         },
       },
       async (params, runCtx) => {
@@ -2788,7 +2908,8 @@ const plugin = definePlugin({
         return rt.intake.publicReply({
           agentId: runCtx.agentId,
           task: typeof p.task === "string" ? p.task : "",
-          text: typeof p.text === "string" ? p.text : "",
+          text: typeof p.text === "string" ? p.text : undefined,
+          tag: typeof p.tag === "string" ? p.tag : undefined,
         });
       },
     );
@@ -2801,7 +2922,7 @@ const plugin = definePlugin({
         ctx.logger.debug("check-watches: proactive suggestions disabled, skipping");
         return;
       }
-      await checkWatches(ctx, rt.token, cid, rt.defaultChannelId);
+      await checkWatches(ctx, rt.token, cid, rt.agentChannelAllowlist);
     });
 
     // ===================================================================
@@ -2999,14 +3120,12 @@ const plugin = definePlugin({
         parametersSchema: {
           type: "object",
           properties: {
-            companyId: { type: "string", description: "Ignored: the host-authenticated company of the invocation is always used" },
             category: {
               type: "string",
               enum: ["feature_wish", "pain_point", "maintainer_directive", "sentiment"],
               description: "Filter by category",
             },
           },
-          required: ["companyId"],
         },
       },
       async (params, runCtx) => {
@@ -3088,26 +3207,35 @@ const plugin = definePlugin({
 
   async onWebhook(input: PluginWebhookInput): Promise<void> {
     if (input.endpointKey === WEBHOOK_KEYS.discordInteractions) {
-      const body = input.parsedBody as Record<string, unknown>;
-      if (!body) return;
-
       const ctx = _pluginCtx;
       // An interaction carries no company scope, so this consumes whatever
       // runtime a configuration delivery has already established, if any.
-      const cmdCtx = (await ensureRuntime(ctx))?.cmdCtx ?? null;
+      const rt = ctx ? await ensureRuntime(ctx) : null;
 
-      if (!ctx || !cmdCtx) {
-        // Return a valid Discord interaction response even before setup completes.
-        // The host framework forwards the return value as the HTTP response body.
-        return respondToInteraction({
-          type: 4,
-          content: "Plugin is still starting up. Please try again in a moment.",
-          ephemeral: true,
-        }) as unknown as void;
+      // The endpoint is reachable from the internet, so only a request Discord
+      // signed is an interaction. Anything else is refused before it is parsed,
+      // and the throw makes the host record the delivery as failed.
+      const refusal = (reason: string): Error => {
+        ctx?.logger.warn("Refused an interactions-webhook delivery", { reason, requestId: input.requestId });
+        return new Error(`Discord interaction refused: ${reason}`);
+      };
+      if (!ctx || !rt) throw refusal("the plugin has no running configuration");
+      // The community bot takes interactions over the gateway only.
+      if (activeProfile === "community") throw refusal("the community install has no interactions webhook");
+      const check = verifyDiscordInteraction(rt.config.discordPublicKey, input.headers, input.rawBody);
+      if (!check.ok) throw refusal(check.reason);
+
+      // Parse only the bytes the signature covers; the host's parsedBody is not.
+      let body: unknown;
+      try {
+        body = JSON.parse(input.rawBody);
+      } catch {
+        throw refusal("body is not JSON");
       }
 
       try {
-        const response = await handleInteraction(ctx, body as any, cmdCtx);
+        // Signed by Discord, so it is an interaction payload.
+        const response = await routeInteraction(ctx, rt, body as InteractionPayload);
         // The host framework forwards this as the HTTP response body to Discord.
         return response as unknown as void;
       } catch (err) {
@@ -3133,6 +3261,32 @@ const plugin = definePlugin({
       !config.defaultChannelId.trim()
     ) {
       return { ok: false, errors: [`[${PLUGIN_ID}] defaultChannelId is required`] };
+    }
+    const moderatorUserIds = config.moderatorUserIds;
+    if (
+      moderatorUserIds !== undefined &&
+      (!Array.isArray(moderatorUserIds) ||
+        moderatorUserIds.some((id) => typeof id !== "string" || !SNOWFLAKE_ID_REGEX.test(id.trim())))
+    ) {
+      return {
+        ok: false,
+        errors: [`[${PLUGIN_ID}] moderatorUserIds must list Discord user IDs (17-20 digits each)`],
+      };
+    }
+    const publicKey = config.discordPublicKey;
+    if (
+      publicKey !== undefined &&
+      publicKey !== "" &&
+      (typeof publicKey !== "string" || !DISCORD_PUBLIC_KEY.test(publicKey.trim()))
+    ) {
+      return {
+        ok: false,
+        errors: [`[${PLUGIN_ID}] discordPublicKey must be the application's 64-character hex public key`],
+      };
+    }
+    const allowlistErrors = agentChannelAllowlistErrors(config.agentChannelAllowlist);
+    if (allowlistErrors.length) {
+      return { ok: false, errors: allowlistErrors.map((error) => `[${PLUGIN_ID}] ${error}`) };
     }
     const intakeErrors = parseIntakeSettings(config).errors;
     if (intakeErrors.length) {
@@ -3219,4 +3373,5 @@ const plugin = definePlugin({
   },
 });
 
+export default plugin;
 runWorker(plugin, import.meta.url);

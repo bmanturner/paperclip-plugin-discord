@@ -7,6 +7,7 @@ import { paperclipFetch } from "./paperclip-fetch.js";
 import { handleHandoffButton, handleDiscussionButton, handleAcpCommand } from "./session-registry.js";
 import { resolveCompanyId } from "./company-resolver.js";
 import { getEscalation } from "./escalation-state.js";
+import { ESCALATION_BUTTON, PAPERCLIP_UUID, WORKFLOW_APPROVAL_BUTTON } from "./id-formats.js";
 import {
   type Workflow,
   type WorkflowStep,
@@ -31,10 +32,18 @@ interface InteractionData {
   options?: InteractionOption[];
 }
 
+/** Only the ID identifies a user; names are display-only and never read here. */
+interface InteractionUser {
+  id?: string;
+}
+
 interface Interaction {
   type: number;
   data?: InteractionData;
-  member?: { user: { username: string } };
+  /** The invoking user in a guild. */
+  member?: { user?: InteractionUser };
+  /** The invoking user in a DM. */
+  user?: InteractionUser;
   channel_id?: string;
 }
 
@@ -51,6 +60,31 @@ export interface CommandContext {
   defaultChannelId: string;
   /** PluginContext for lazy company-ID resolution at command time. */
   pluginCtx?: PluginContext;
+  /**
+   * Discord user IDs allowed to run slash commands, get autocomplete and press
+   * buttons. Everyone else is refused. Empty = nobody.
+   */
+  moderatorUserIds: ReadonlySet<string>;
+}
+
+/** Slash commands this plugin owns. */
+const PLUGIN_COMMANDS: Record<string, true> = { clip: true, acp: true };
+
+const NOT_A_MODERATOR = "Only this bot's moderators can use its commands and buttons.";
+
+/** How Paperclip records and logs attribute an action to a Discord user. */
+function discordActor(userId: string): string {
+  return `discord:${userId}`;
+}
+
+/** Display form of a Discord user. Mentions in embeds render without pinging. */
+function mention(userId: string): string {
+  return `<@${userId}>`;
+}
+
+function refuseMalformedId(ctx: PluginContext, what: string, value: string): unknown {
+  ctx.logger.warn(`Refused a malformed ${what}`, { value: value.slice(0, 120) });
+  return respondToInteraction({ type: 4, content: `That ${what} is not valid.`, ephemeral: true });
 }
 
 function getOption(
@@ -339,13 +373,38 @@ export async function handleInteraction(
     return { type: 1 };
   }
 
+  // Ignore slash commands (and their autocomplete) not owned by this plugin.
+  // The Discord bot token may be shared with other applications (e.g.
+  // OpenClaw's discord plugin handles /status, /agents, etc.), and Discord
+  // delivers INTERACTION_CREATE to every connected client on the gateway.
+  // Answering them — even with a refusal — would hijack the other plugin's reply.
+  if (
+    (interaction.type === 2 || interaction.type === 4) &&
+    interaction.data &&
+    PLUGIN_COMMANDS[interaction.data.name] !== true
+  ) {
+    return;
+  }
+
+  // Authorization is by Discord user ID only: anyone can copy a moderator's
+  // username or display name. Guild interactions carry `member.user`, DMs `user`.
+  const userId = interaction.member?.user?.id ?? interaction.user?.id;
+  if (!userId || !cmdCtx.moderatorUserIds.has(userId)) {
+    ctx.logger.warn("Refused a Discord interaction from a user who is not a moderator", {
+      userId: userId ?? null,
+      interactionType: interaction.type,
+    });
+    if (interaction.type === 4) return { type: 8, data: { choices: [] } };
+    return respondToInteraction({ type: 4, content: NOT_A_MODERATOR, ephemeral: true });
+  }
+
   if (interaction.type === 2 && interaction.data) {
     await ctx.metrics.write(METRIC_NAMES.commandsHandled, 1);
-    return handleSlashCommand(ctx, interaction.data, interaction.member, cmdCtx, interaction.channel_id);
+    return handleSlashCommand(ctx, interaction.data, userId, cmdCtx, interaction.channel_id);
   }
 
   if (interaction.type === 3 && interaction.data) {
-    return handleButtonClick(ctx, interaction.data, interaction.member?.user.username, cmdCtx);
+    return handleButtonClick(ctx, interaction.data, userId, cmdCtx);
   }
 
   if (interaction.type === 4 && interaction.data) {
@@ -362,7 +421,7 @@ export async function handleInteraction(
 async function handleSlashCommand(
   ctx: PluginContext,
   data: InteractionData,
-  member?: { user: { username: string } },
+  userId: string,
   cmdCtx?: CommandContext,
   interactionChannelId?: string,
 ): Promise<unknown> {
@@ -379,18 +438,6 @@ async function handleSlashCommand(
       companyId,
       cmdCtx?.defaultChannelId ?? "",
     );
-  }
-
-  // Ignore slash commands not owned by this plugin. The Discord bot token may be
-  // shared with other applications (e.g. OpenClaw's discord plugin handles /status,
-  // /agents, etc.), and Discord delivers INTERACTION_CREATE to every connected
-  // client on the gateway. Without this guard, non-/clip commands fall through to
-  // the "Missing subcommand" branch below and respond with a misleading
-  // "Try `/clip status`" message, effectively hijacking the other plugin's reply.
-  // This plugin owns "/clip" (and "/acp", handled above); everything else is
-  // someone else's responsibility.
-  if (data.name !== "clip") {
-    return;
   }
 
   const subcommand = data.options?.[0];
@@ -412,7 +459,7 @@ async function handleSlashCommand(
       return handleApprove(
         ctx,
         getOption(subcommand.options ?? [], "id"),
-        member?.user.username,
+        userId,
         baseUrl,
         cmdCtx?.paperclipBoardApiKey,
       );
@@ -569,7 +616,7 @@ async function handleStatus(ctx: PluginContext, companyId: string): Promise<unkn
 async function handleApprove(
   ctx: PluginContext,
   approvalId: string | undefined,
-  username?: string,
+  userId: string,
   baseUrl?: string,
   apiKey?: string,
 ): Promise<unknown> {
@@ -580,14 +627,17 @@ async function handleApprove(
       ephemeral: true,
     });
   }
+  if (!PAPERCLIP_UUID.test(approvalId)) {
+    return refuseMalformedId(ctx, "approval ID", approvalId);
+  }
 
   try {
-    const url = `${baseUrl ?? "http://localhost:3100"}/api/approvals/${approvalId}/approve`;
+    const url = `${baseUrl ?? "http://localhost:3100"}/api/approvals/${encodeURIComponent(approvalId)}/approve`;
     const resp = await withRetry(async () => {
       const r = await paperclipFetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ decidedByUserId: `discord:${username ?? "unknown"}` }),
+        body: JSON.stringify({ decidedByUserId: discordActor(userId) }),
       }, apiKey);
       throwOnRetryableStatus(r);
       return r;
@@ -598,13 +648,13 @@ async function handleApprove(
     }
 
     await ctx.metrics.write(METRIC_NAMES.approvalsDecided, 1);
-    ctx.logger.info("Approval via Discord", { approvalId, username });
+    ctx.logger.info("Approval via Discord", { approvalId, actor: discordActor(userId) });
 
     return respondToInteraction({
       type: 4,
       embeds: [{
         title: "Approval Resolved",
-        description: `Approved by **${username ?? "Discord user"}**.`,
+        description: `Approved by ${mention(userId)}.`,
         color: COLORS.GREEN,
         footer: { text: "Paperclip" },
         timestamp: new Date().toISOString(),
@@ -1157,25 +1207,27 @@ async function handleDigest(
 async function handleButtonClick(
   ctx: PluginContext,
   data: InteractionData,
-  username?: string,
+  userId: string,
   cmdCtx?: CommandContext,
 ): Promise<unknown> {
   const customId = data.custom_id ?? data.name;
-  const actor = username ?? "Discord user";
+  const actor = discordActor(userId);
+  const shownActor = mention(userId);
   const base = cmdCtx?.baseUrl ?? "http://localhost:3100";
   const token = cmdCtx?.token ?? "";
   const apiKey = cmdCtx?.paperclipBoardApiKey ?? "";
 
   if (customId.startsWith("approval_approve_")) {
-    const approvalId = customId.replace("approval_approve_", "");
+    const approvalId = customId.slice("approval_approve_".length);
+    if (!PAPERCLIP_UUID.test(approvalId)) return refuseMalformedId(ctx, "approval ID", approvalId);
     ctx.logger.info("Approval button clicked", { approvalId, action: "approve", actor });
 
     try {
       const resp = await withRetry(async () => {
-        const r = await paperclipFetch(`${base}/api/approvals/${approvalId}/approve`, {
+        const r = await paperclipFetch(`${base}/api/approvals/${encodeURIComponent(approvalId)}/approve`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ decidedByUserId: `discord:${actor}` }),
+          body: JSON.stringify({ decidedByUserId: actor }),
         }, apiKey);
         throwOnRetryableStatus(r);
         return r;
@@ -1207,7 +1259,7 @@ async function handleButtonClick(
       data: {
         embeds: [{
           title: "Approval Resolved",
-          description: `**Approved** by ${actor}`,
+          description: `**Approved** by ${shownActor}`,
           color: COLORS.GREEN,
           footer: { text: "Paperclip" },
           timestamp: new Date().toISOString(),
@@ -1218,15 +1270,16 @@ async function handleButtonClick(
   }
 
   if (customId.startsWith("approval_reject_")) {
-    const approvalId = customId.replace("approval_reject_", "");
+    const approvalId = customId.slice("approval_reject_".length);
+    if (!PAPERCLIP_UUID.test(approvalId)) return refuseMalformedId(ctx, "approval ID", approvalId);
     ctx.logger.info("Rejection button clicked", { approvalId, action: "reject", actor });
 
     try {
       const resp = await withRetry(async () => {
-        const r = await paperclipFetch(`${base}/api/approvals/${approvalId}/reject`, {
+        const r = await paperclipFetch(`${base}/api/approvals/${encodeURIComponent(approvalId)}/reject`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ decidedByUserId: `discord:${actor}` }),
+          body: JSON.stringify({ decidedByUserId: actor }),
         }, apiKey);
         throwOnRetryableStatus(r);
         return r;
@@ -1258,7 +1311,7 @@ async function handleButtonClick(
       data: {
         embeds: [{
           title: "Approval Resolved",
-          description: `**Rejected** by ${actor}`,
+          description: `**Rejected** by ${shownActor}`,
           color: COLORS.RED,
           footer: { text: "Paperclip" },
           timestamp: new Date().toISOString(),
@@ -1269,23 +1322,24 @@ async function handleButtonClick(
   }
 
   if (customId.startsWith("esc_")) {
-    return handleEscalationButton(ctx, customId, actor, base);
+    return handleEscalationButton(ctx, customId, userId);
   }
 
   if (customId.startsWith("handoff_")) {
-    return handleHandoffButton(ctx, token, customId, actor);
+    return handleHandoffButton(ctx, token, customId, userId);
   }
 
   if (customId.startsWith("disc_")) {
-    return handleDiscussionButton(ctx, token, customId, actor);
+    return handleDiscussionButton(ctx, token, customId, userId);
   }
 
-  if (customId.startsWith("wf_approve_") || customId.startsWith("wf_reject_")) {
-    return handleWorkflowApprovalButton(ctx, customId, actor, cmdCtx);
+  if (customId.startsWith("wf_")) {
+    return handleWorkflowApprovalButton(ctx, customId, userId, cmdCtx);
   }
 
   if (customId.startsWith("issue_reopen_")) {
-    const issueId = customId.replace("issue_reopen_", "");
+    const issueId = customId.slice("issue_reopen_".length);
+    if (!PAPERCLIP_UUID.test(issueId)) return refuseMalformedId(ctx, "issue ID", issueId);
     ctx.logger.info("Reopen button clicked", { issueId, actor });
     try {
       const issueCompanyId = await resolveIssueCompanyId(ctx, issueId);
@@ -1303,14 +1357,15 @@ async function handleButtonClick(
     return {
       type: 7,
       data: {
-        embeds: [{ title: "Issue Reopened", description: `Reopened by **${actor}**`, color: COLORS.YELLOW, footer: { text: "Paperclip" }, timestamp: new Date().toISOString() }],
+        embeds: [{ title: "Issue Reopened", description: `Reopened by ${shownActor}`, color: COLORS.YELLOW, footer: { text: "Paperclip" }, timestamp: new Date().toISOString() }],
         components: [],
       },
     };
   }
 
   if (customId.startsWith("issue_assign_")) {
-    const issueId = customId.replace("issue_assign_", "");
+    const issueId = customId.slice("issue_assign_".length);
+    if (!PAPERCLIP_UUID.test(issueId)) return refuseMalformedId(ctx, "issue ID", issueId);
     ctx.logger.info("Assign to Me button clicked", { issueId, actor });
     try {
       const issueCompanyId = await resolveIssueCompanyId(ctx, issueId);
@@ -1329,7 +1384,7 @@ async function handleButtonClick(
 
       await ctx.issues.update(
         issueId,
-        { assigneeUserId: `discord:${actor}` } as Record<string, unknown>,
+        { assigneeUserId: actor } as Record<string, unknown>,
         issueCompanyId,
       );
     } catch (err) {
@@ -1340,11 +1395,12 @@ async function handleButtonClick(
         : rawMessage;
       return respondToInteraction({ type: 4, content: `Could not assign — ${friendlyMessage}`, ephemeral: true });
     }
-    return respondToInteraction({ type: 4, content: `✅ Assigned to **${actor}**`, ephemeral: true });
+    return respondToInteraction({ type: 4, content: "✅ Assigned to you", ephemeral: true });
   }
 
   if (customId.startsWith("digest_blocked_")) {
-    const companyId = customId.replace("digest_blocked_", "");
+    const companyId = customId.slice("digest_blocked_".length);
+    if (!PAPERCLIP_UUID.test(companyId)) return refuseMalformedId(ctx, "company ID", companyId);
     ctx.logger.info("View Blocked button clicked", { companyId, actor });
     try {
       const issues = await ctx.issues.list({ companyId, status: "blocked", limit: 20 });
@@ -1372,23 +1428,17 @@ async function handleButtonClick(
 async function handleEscalationButton(
   ctx: PluginContext,
   customId: string,
-  actor: string,
-  _baseUrl: string,
+  userId: string,
 ): Promise<unknown> {
   // Button custom_id format: esc_{action}_{companyId}_{escalationId}
   // Legacy format (pre-fix): esc_{action}_{escalationId}
-  // CompanyId is a UUID (contains hyphens), escalationId starts with "esc_".
-  // We split on "_" to get the action, then look for a UUID-shaped segment.
-  const parts = customId.split("_");
-  const action = parts[1];
-  const remaining = parts.slice(2).join("_");
-
-  // Try to extract embedded companyId: UUID pattern before the escalation ID
-  const uuidEscMatch = remaining.match(
-    /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})_(esc_.+)$/i,
-  );
-  const embeddedCompanyId = uuidEscMatch ? uuidEscMatch[1] : null;
-  const escalationId = uuidEscMatch ? uuidEscMatch[2] : remaining;
+  const parsed = ESCALATION_BUTTON.exec(customId);
+  if (!parsed) return refuseMalformedId(ctx, "escalation button", customId);
+  const action = parsed[1]!;
+  const embeddedCompanyId = parsed[2] ?? null;
+  const escalationId = parsed[3]!;
+  const actor = discordActor(userId);
+  const shownActor = mention(userId);
 
   ctx.logger.info("Escalation button clicked", { escalationId, action, actor, embeddedCompanyId });
 
@@ -1415,7 +1465,7 @@ async function handleEscalationButton(
       {
         ...record,
         resolvedAt: new Date().toISOString(),
-        resolvedBy: `discord:${actor}`,
+        resolvedBy: actor,
         resolution,
       },
     );
@@ -1436,7 +1486,7 @@ async function handleEscalationButton(
         data: {
           embeds: [{
             title: `Escalation from ${record.agentName} - RESOLVED`,
-            description: `**Suggested reply accepted** by ${actor}`,
+            description: `**Suggested reply accepted** by ${shownActor}`,
             color: COLORS.GREEN,
             fields: [
               { name: "Reason", value: record.reason.slice(0, 1024) },
@@ -1457,7 +1507,7 @@ async function handleEscalationButton(
         data: {
           embeds: [{
             title: `Escalation from ${record.agentName} - RESOLVED`,
-            description: `**${actor}** is replying to the customer directly.`,
+            description: `${shownActor} is replying to the customer directly.`,
             color: COLORS.GREEN,
             fields: [{ name: "Reason", value: record.reason.slice(0, 1024) }],
             footer: { text: "Paperclip Escalation" },
@@ -1475,7 +1525,7 @@ async function handleEscalationButton(
         data: {
           embeds: [{
             title: `Escalation from ${record.agentName} - OVERRIDDEN`,
-            description: `**${actor}** has overridden the agent.`,
+            description: `${shownActor} has overridden the agent.`,
             color: COLORS.GREEN,
             fields: [{ name: "Reason", value: record.reason.slice(0, 1024) }],
             footer: { text: "Paperclip Escalation" },
@@ -1493,7 +1543,7 @@ async function handleEscalationButton(
         data: {
           embeds: [{
             title: `Escalation from ${record.agentName} - DISMISSED`,
-            description: `Dismissed by ${actor}`,
+            description: `Dismissed by ${shownActor}`,
             color: COLORS.GRAY,
             fields: [{ name: "Reason", value: record.reason.slice(0, 1024) }],
             footer: { text: "Paperclip Escalation" },
@@ -1810,11 +1860,14 @@ async function handleCommandsDelete(
 async function handleWorkflowApprovalButton(
   ctx: PluginContext,
   customId: string,
-  actor: string,
+  userId: string,
   cmdCtx?: CommandContext,
 ): Promise<unknown> {
-  const approved = customId.startsWith("wf_approve_");
-  const approvalId = customId.replace(/^wf_(approve|reject)_/, "");
+  const parsed = WORKFLOW_APPROVAL_BUTTON.exec(customId);
+  if (!parsed) return refuseMalformedId(ctx, "workflow approval button", customId);
+  const approved = parsed[1] === "approve";
+  const approvalId = parsed[2]!;
+  const actor = discordActor(userId);
   const companyId = await resolveCompanyId(ctx, cmdCtx?.companyId);
   const baseUrl = cmdCtx?.baseUrl ?? "http://localhost:3100";
   const token = cmdCtx?.token ?? "";
@@ -1838,7 +1891,7 @@ async function handleWorkflowApprovalButton(
 
   const embeds: DiscordEmbed[] = [{
     title: `Workflow ${statusText}`,
-    description: `**${statusText}** by ${actor}${!approved ? " — workflow stopped." : result.ok ? " — workflow resumed." : ` — resume failed: ${result.error}`}`,
+    description: `**${statusText}** by ${mention(userId)}${!approved ? " — workflow stopped." : result.ok ? " — workflow resumed." : ` — resume failed: ${result.error}`}`,
     color,
     footer: { text: `Approval: ${approvalId}` },
     timestamp: new Date().toISOString(),

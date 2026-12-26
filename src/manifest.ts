@@ -108,6 +108,14 @@ const manifest: PaperclipPluginManifestV1 = {
         additionalProperties: { type: "string" },
         default: DEFAULT_CONFIG.approvalsChannels,
       },
+      agentChannelAllowlist: {
+        type: "object",
+        title: "Agent channel allowlist",
+        description:
+          "Which Discord channels each agent may post to when the agent picks the channel (handoff_to_agent, discuss_with_agent, register_watch). Keys are Paperclip agent IDs (UUIDs), values are lists of Discord channel IDs. A thread counts as allowed when it or its parent channel is listed. An agent with no entry may not post anywhere through these tools.",
+        additionalProperties: { type: "array", items: { type: "string" } },
+        default: DEFAULT_CONFIG.agentChannelAllowlist,
+      },
       errorsChannelId: {
         type: "string",
         title: "Errors Channel ID",
@@ -186,7 +194,7 @@ const manifest: PaperclipPluginManifestV1 = {
         type: "string",
         title: "Escalation Channel ID",
         description:
-          "Channel ID for human-in-the-loop escalation messages. Falls back to default channel.",
+          "Channel ID for human-in-the-loop escalation messages. Escalations go only here; when unset, escalations are refused and nothing is posted.",
         default: "",
       },
       enableEscalations: {
@@ -255,6 +263,21 @@ const manifest: PaperclipPluginManifestV1 = {
         title: "Enable slash commands",
         description: "Allow Discord users to invoke /clip and /acp slash commands.",
         default: DEFAULT_CONFIG.enableCommands,
+      },
+      moderatorUserIds: {
+        type: "array",
+        items: { type: "string" },
+        title: "Moderator Discord user IDs",
+        description:
+          "Discord user IDs (not usernames) allowed to run slash commands, press approval/escalation/workflow buttons, and answer escalations or issues by replying. Everyone else is refused. Empty = nobody.",
+        default: DEFAULT_CONFIG.moderatorUserIds,
+      },
+      discordPublicKey: {
+        type: "string",
+        title: "Discord application public key",
+        description:
+          "The application's public key from the Discord Developer Portal (General Information). Used to verify the signature on every request to the interactions webhook; while it is empty, the webhook refuses everything. Not needed when interactions arrive over the gateway.",
+        default: DEFAULT_CONFIG.discordPublicKey,
       },
       enableInbound: {
         type: "boolean",
@@ -354,28 +377,22 @@ const manifest: PaperclipPluginManifestV1 = {
         enum: ["off", "draft", "live"],
         title: "Forum intake: public replies",
         description:
-          "off: nothing but forum tags reaches Discord. draft: the liaison's replies are saved on the task, not posted. live: the liaison's replies, the duplicate note and the rate-limit note are posted in the thread.",
+          "off: nothing reaches Discord. draft: the liaison's replies and tag changes are saved on the task, not applied. live: the liaison's replies and tag changes, and the rate-limit note, reach the thread.",
         default: INTAKE_DEFAULTS.publicReplyMode,
       },
-      intakeStatusTags: {
-        type: "object",
-        title: "Forum intake: status tags",
+      intakeTags: {
+        type: "array",
+        title: "Forum intake: tags",
         description:
-          "Forum tag applied for each Paperclip task status. Keys are statuses (backlog, todo, in_progress, in_review, blocked, done, cancelled); an empty value removes the status tag.",
-        additionalProperties: { type: "string" },
-        default: INTAKE_DEFAULTS.statusTags,
-      },
-      intakeDuplicateTag: {
-        type: "string",
-        title: "Forum intake: duplicate tag",
-        description: "Forum tag applied when a post is closed as a duplicate.",
-        default: INTAKE_DEFAULTS.duplicateTag,
+          "Forum tag names the liaison agent may set on a thread with discord_intake_reply. Task status never changes tags. The plugin only swaps these tags on a thread; tags the reporter picked stay.",
+        items: { type: "string", maxLength: 20 },
+        default: [...INTAKE_DEFAULTS.tags],
       },
       intakeCreateMissingTags: {
         type: "boolean",
         title: "Forum intake: create missing tags",
         description:
-          "Create any status or duplicate tag the forum lacks. Needs the Manage Channels permission; turn off to manage the tags yourself.",
+          "Create any of the intake tags the forum lacks. Needs the Manage Channels permission; turn off to manage the tags yourself.",
         default: true,
       },
       intakeMaxPostsPerUserPerHour: {
@@ -441,26 +458,22 @@ const manifest: PaperclipPluginManifestV1 = {
       parametersSchema: {
         type: "object",
         properties: {
-          companyId: { type: "string", description: "Company ID to query signals for" },
           category: {
             type: "string",
             enum: ["feature_wish", "pain_point", "maintainer_directive", "sentiment"],
             description: "Filter signals by category (optional)",
           },
         },
-        required: ["companyId"],
       },
     },
     {
       name: "escalate_to_human",
       displayName: "Escalate to Human",
       description:
-        "Escalate a conversation to a human operator via Discord with interactive buttons.",
+        "Escalate a conversation to a human operator in the configured Discord escalation channel, with interactive buttons. Fails when no escalation channel is configured.",
       parametersSchema: {
         type: "object",
         properties: {
-          companyId: { type: "string", description: "Company ID for the escalation" },
-          agentName: { type: "string", description: "Name of the agent requesting escalation" },
           reason: { type: "string", description: "Why the agent is escalating" },
           confidenceScore: { type: "number", description: "Confidence score (0-1)" },
           agentReasoning: { type: "string", description: "Internal reasoning" },
@@ -471,7 +484,7 @@ const manifest: PaperclipPluginManifestV1 = {
           },
           suggestedReply: { type: "string", description: "Optional suggested reply" },
         },
-        required: ["companyId", "agentName", "reason"],
+        required: ["reason"],
       },
     },
     {
@@ -481,13 +494,15 @@ const manifest: PaperclipPluginManifestV1 = {
       parametersSchema: {
         type: "object",
         properties: {
-          threadId: { type: "string", description: "Discord thread ID" },
-          fromAgent: { type: "string", description: "Agent initiating the handoff" },
+          threadId: {
+            type: "string",
+            description: "Discord thread ID; it or its parent channel must be in this agent's agentChannelAllowlist entry",
+          },
           toAgent: { type: "string", description: "Target agent name" },
           reason: { type: "string", description: "Reason for the handoff" },
           context: { type: "string", description: "Context to pass to target agent" },
         },
-        required: ["threadId", "fromAgent", "toAgent", "reason"],
+        required: ["threadId", "toAgent", "reason"],
       },
     },
     {
@@ -497,14 +512,16 @@ const manifest: PaperclipPluginManifestV1 = {
       parametersSchema: {
         type: "object",
         properties: {
-          threadId: { type: "string", description: "Discord thread ID" },
-          initiator: { type: "string", description: "Agent starting the discussion" },
+          threadId: {
+            type: "string",
+            description: "Discord thread ID; it or its parent channel must be in this agent's agentChannelAllowlist entry",
+          },
           target: { type: "string", description: "Agent to discuss with" },
           topic: { type: "string", description: "Topic or question" },
           maxTurns: { type: "number", description: "Max turns (default 10, max 50)" },
           humanCheckpointInterval: { type: "number", description: "Pause every N turns (0 = none)" },
         },
-        required: ["threadId", "initiator", "target", "topic"],
+        required: ["threadId", "target", "topic"],
       },
     },
     {
@@ -514,7 +531,6 @@ const manifest: PaperclipPluginManifestV1 = {
       parametersSchema: {
         type: "object",
         properties: {
-          companyId: { type: "string", description: "Company ID" },
           command: { type: "string", description: "Command name (without leading !)" },
           description: { type: "string", description: "Description of the command" },
           parameters: {
@@ -523,7 +539,7 @@ const manifest: PaperclipPluginManifestV1 = {
             description: "Command parameters",
           },
         },
-        required: ["companyId", "command", "description"],
+        required: ["command", "description"],
       },
     },
     {
@@ -533,28 +549,36 @@ const manifest: PaperclipPluginManifestV1 = {
       parametersSchema: {
         type: "object",
         properties: {
-          companyId: { type: "string", description: "Company ID" },
           watchName: { type: "string", description: "Watch name" },
           patterns: { type: "array", items: { type: "string" }, description: "Regex patterns to match" },
-          channelIds: { type: "array", items: { type: "string" }, description: "Channel IDs to watch (empty = all)" },
+          channelIds: {
+            type: "array",
+            items: { type: "string" },
+            description: "Channel IDs to watch and post suggestions in; each must be in this agent's agentChannelAllowlist entry",
+          },
           responseTemplate: { type: "string", description: "Template for the suggestion message" },
           cooldownMinutes: { type: "number", description: "Min minutes between triggers (default 60)" },
         },
-        required: ["companyId", "watchName", "patterns", "responseTemplate"],
+        required: ["watchName", "patterns", "channelIds", "responseTemplate"],
       },
     },
     {
       name: "discord_intake_reply",
       displayName: "Reply in Discord Intake Thread",
       description:
-        "Reply publicly in the Discord forum thread of a community intake task. Only the forum's community liaison agent can use it, and only when public replies are on.",
+        "Reply publicly in the Discord forum thread of a community intake task and/or set the thread's forum tag. Only the forum's community liaison agent can use it, and only when public replies are on.",
       parametersSchema: {
         type: "object",
         properties: {
           task: { type: "string", description: "The intake task's identifier (e.g. FOG-123) or ID" },
           text: { type: "string", description: "The reply, written for the community member who posted" },
+          tag: {
+            type: "string",
+            description:
+              "Forum tag to set on the thread, one of the configured intake tags (by default Triaged, Planned, In progress, Fixed, Won't do, Duplicate). Replaces the thread's previous intake tag.",
+          },
         },
-        required: ["task", "text"],
+        required: ["task"],
       },
     },
   ],

@@ -86,10 +86,10 @@ describe("runWorkflow — template interpolation", () => {
       createdAt: new Date().toISOString(),
     };
 
-    const result = await runWorkflow({ ...baseOpts, ctx, workflow: wf, args: "my-issue-id extra" });
+    const result = await runWorkflow({ ...baseOpts, ctx, workflow: wf, args: "FOG-122 extra" });
     expect(result.ok).toBe(true);
     expect(mockPaperclipFetch).toHaveBeenCalledWith(
-      expect.stringContaining("/api/issues/my-issue-id"),
+      expect.stringContaining("/api/issues/FOG-122"),
       expect.anything(),
       expect.any(String),
     );
@@ -348,7 +348,7 @@ describe("runWorkflow — multi-step and errors", () => {
     const wf: Workflow = {
       name: "test",
       steps: [
-        { type: "fetch_issue", issueId: "bad-id" },
+        { type: "fetch_issue", issueId: "FOG-404" },
         { type: "set_state", stateKey: "k", stateValue: "v" },
       ],
       createdAt: new Date().toISOString(),

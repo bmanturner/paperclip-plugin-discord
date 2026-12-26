@@ -1,0 +1,10 @@
+{
+  "name": "paperclip-plugin-discord-community",
+  "private": true,
+  "type": "module",
+  "description": "Community install of paperclip-plugin-discord: install this directory as a separate plugin. Build the repository root first (npm run build).",
+  "paperclipPlugin": {
+    "manifest": "./manifest.js",
+    "worker": "./worker.js"
+  }
+}

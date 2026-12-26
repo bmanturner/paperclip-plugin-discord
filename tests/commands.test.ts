@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { handleInteraction, SLASH_COMMANDS, type CommandContext } from "../src/commands.js";
+import { handleInteraction as handleInteractionAsUser, SLASH_COMMANDS, type CommandContext } from "../src/commands.js";
 import { COLORS } from "../src/constants.js";
 
 const mockPaperclipFetch = vi.fn().mockResolvedValue({ ok: true, status: 200, headers: new Headers(), text: () => Promise.resolve("") });
@@ -54,13 +54,30 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
   } as any;
 }
 
+const MODERATOR_ID = "100000000000000001";
+const APPROVAL_ID = "11111111-1111-4111-8111-111111111111";
+const ISSUE_ID = "22222222-2222-4222-8222-222222222222";
+const COMPANY_ID = "33333333-3333-4333-8333-333333333333";
+
 const defaultCmdCtx: CommandContext = {
   baseUrl: "http://localhost:3100",
   companyId: "default",
   token: "test-token",
   paperclipBoardApiKey: "test-board-key",
   defaultChannelId: "ch-1",
+  moderatorUserIds: new Set([MODERATOR_ID]),
 };
+
+type InteractionArgs = Parameters<typeof handleInteractionAsUser>;
+
+/** Runs an interaction as the configured moderator. Authorization itself: tests/moderator-auth.test.ts. */
+function handleInteraction(ctx: InteractionArgs[0], interaction: InteractionArgs[1], cmdCtx: InteractionArgs[2]) {
+  return handleInteractionAsUser(
+    ctx,
+    { ...interaction, member: { user: { ...interaction.member?.user, id: MODERATOR_ID } } },
+    cmdCtx,
+  );
+}
 
 describe("handleInteraction", () => {
   it("responds to PING with PONG", async () => {
@@ -252,14 +269,14 @@ describe("/clip approve", () => {
       ctx,
       {
         type: 2,
-        data: { name: "clip", options: [{ name: "approve", options: [{ name: "id", value: "apr-1" }] }] },
+        data: { name: "clip", options: [{ name: "approve", options: [{ name: "id", value: APPROVAL_ID }] }] },
         member: { user: { username: "testuser" } },
       },
       cmdCtx,
     ) as any;
 
     expect(mockPaperclipFetch).toHaveBeenCalledWith(
-      "https://app.example.com/api/approvals/apr-1/approve",
+      `https://app.example.com/api/approvals/${APPROVAL_ID}/approve`,
       expect.objectContaining({ method: "POST" }),
       expect.any(String),
     );
@@ -278,7 +295,7 @@ describe("/clip approve", () => {
       ctx,
       {
         type: 2,
-        data: { name: "clip", options: [{ name: "approve", options: [{ name: "id", value: "apr-bad" }] }] },
+        data: { name: "clip", options: [{ name: "approve", options: [{ name: "id", value: APPROVAL_ID }] }] },
         member: { user: { username: "testuser" } },
       },
       defaultCmdCtx,
@@ -351,14 +368,14 @@ describe("button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "approval_approve_apr-1" },
+        data: { name: "button", custom_id: `approval_approve_${APPROVAL_ID}` },
         member: { user: { username: "clicker" } },
       },
       cmdCtx,
     ) as any;
 
     expect(mockPaperclipFetch).toHaveBeenCalledWith(
-      "https://app.example.com/api/approvals/apr-1/approve",
+      `https://app.example.com/api/approvals/${APPROVAL_ID}/approve`,
       expect.objectContaining({ method: "POST" }),
       expect.any(String),
     );
@@ -373,14 +390,14 @@ describe("button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "approval_reject_apr-2" },
+        data: { name: "button", custom_id: `approval_reject_${APPROVAL_ID}` },
         member: { user: { username: "clicker" } },
       },
       cmdCtx,
     ) as any;
 
     expect(mockPaperclipFetch).toHaveBeenCalledWith(
-      "https://app.example.com/api/approvals/apr-2/reject",
+      `https://app.example.com/api/approvals/${APPROVAL_ID}/reject`,
       expect.objectContaining({ method: "POST" }),
       expect.any(String),
     );
@@ -395,7 +412,7 @@ describe("button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "approval_approve_apr-fail" },
+        data: { name: "button", custom_id: `approval_approve_${APPROVAL_ID}` },
         member: { user: { username: "clicker" } },
       },
       defaultCmdCtx,
@@ -414,7 +431,7 @@ describe("button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "approval_reject_apr-fail" },
+        data: { name: "button", custom_id: `approval_reject_${APPROVAL_ID}` },
         member: { user: { username: "clicker" } },
       },
       defaultCmdCtx,
@@ -437,7 +454,7 @@ describe("button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "approval_approve_apr-403" },
+        data: { name: "button", custom_id: `approval_approve_${APPROVAL_ID}` },
         member: { user: { username: "clicker" } },
       },
       defaultCmdCtx,
@@ -454,7 +471,7 @@ describe("escalation button clicks", () => {
     const ctx = makeCtx({
       state: {
         get: vi.fn().mockResolvedValue({
-          escalationId: "esc123",
+          escalationId: "esc_1700000000000_abc123",
           companyId: "default",
           agentName: "SupportBot",
           reason: "Customer angry",
@@ -468,7 +485,7 @@ describe("escalation button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "esc_suggest_esc123" },
+        data: { name: "button", custom_id: "esc_suggest_esc_1700000000000_abc123" },
         member: { user: { username: "admin" } },
       },
       defaultCmdCtx,
@@ -483,7 +500,7 @@ describe("escalation button clicks", () => {
     const ctx = makeCtx({
       state: {
         get: vi.fn().mockResolvedValue({
-          escalationId: "esc456",
+          escalationId: "esc_1700000000000_abc456",
           companyId: "default",
           agentName: "SupportBot",
           reason: "Complex question",
@@ -496,7 +513,7 @@ describe("escalation button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "esc_reply_esc456" },
+        data: { name: "button", custom_id: "esc_reply_esc_1700000000000_abc456" },
         member: { user: { username: "admin" } },
       },
       defaultCmdCtx,
@@ -510,7 +527,7 @@ describe("escalation button clicks", () => {
     const ctx = makeCtx({
       state: {
         get: vi.fn().mockResolvedValue({
-          escalationId: "esc789",
+          escalationId: "esc_1700000000000_abc789",
           companyId: "default",
           agentName: "SupportBot",
           reason: "Wrong answer given",
@@ -523,7 +540,7 @@ describe("escalation button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "esc_override_esc789" },
+        data: { name: "button", custom_id: "esc_override_esc_1700000000000_abc789" },
         member: { user: { username: "admin" } },
       },
       defaultCmdCtx,
@@ -537,7 +554,7 @@ describe("escalation button clicks", () => {
     const ctx = makeCtx({
       state: {
         get: vi.fn().mockResolvedValue({
-          escalationId: "esc000",
+          escalationId: "esc_1700000000000_abc000",
           companyId: "default",
           agentName: "SupportBot",
           reason: "False alarm",
@@ -550,7 +567,7 @@ describe("escalation button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "esc_dismiss_esc000" },
+        data: { name: "button", custom_id: "esc_dismiss_esc_1700000000000_abc000" },
         member: { user: { username: "admin" } },
       },
       defaultCmdCtx,
@@ -566,7 +583,7 @@ describe("escalation button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "esc_suggest_nonexistent" },
+        data: { name: "button", custom_id: "esc_suggest_esc_1700000000000_nope" },
         member: { user: { username: "admin" } },
       },
       defaultCmdCtx,
@@ -580,7 +597,7 @@ describe("escalation button clicks", () => {
     const ctx = makeCtx({
       state: {
         get: vi.fn().mockResolvedValue({
-          escalationId: "esc-done",
+          escalationId: "esc_1700000000000_done",
           companyId: "default",
           agentName: "Bot",
           reason: "test",
@@ -593,7 +610,7 @@ describe("escalation button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "esc_suggest_esc-done" },
+        data: { name: "button", custom_id: "esc_suggest_esc_1700000000000_done" },
         member: { user: { username: "admin" } },
       },
       defaultCmdCtx,
@@ -611,7 +628,7 @@ describe("handoff button clicks", () => {
         get: vi.fn().mockImplementation(({ stateKey }: { stateKey: string }) => {
           if (stateKey.startsWith("handoff_")) {
             return Promise.resolve({
-              handoffId: "hoff123",
+              handoffId: "hoff_1700000000000_abc123",
               threadId: "thread-1",
               fromAgent: "AgentA",
               toAgent: "AgentB",
@@ -644,7 +661,7 @@ describe("handoff button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "handoff_approve_hoff123" },
+        data: { name: "button", custom_id: "handoff_approve_hoff_1700000000000_abc123" },
         member: { user: { username: "approver" } },
       },
       defaultCmdCtx,
@@ -661,7 +678,7 @@ describe("handoff button clicks", () => {
         get: vi.fn().mockImplementation(({ stateKey }: { stateKey: string }) => {
           if (stateKey.startsWith("handoff_")) {
             return Promise.resolve({
-              handoffId: "hoff456",
+              handoffId: "hoff_1700000000000_abc456",
               threadId: "thread-1",
               fromAgent: "AgentA",
               toAgent: "AgentB",
@@ -682,7 +699,7 @@ describe("handoff button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "handoff_reject_hoff456" },
+        data: { name: "button", custom_id: "handoff_reject_hoff_1700000000000_abc456" },
         member: { user: { username: "rejector" } },
       },
       defaultCmdCtx,
@@ -699,7 +716,7 @@ describe("handoff button clicks", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "handoff_approve_nonexistent" },
+        data: { name: "button", custom_id: "handoff_approve_hoff_1700000000000_nope" },
         member: { user: { username: "user" } },
       },
       defaultCmdCtx,
@@ -1108,16 +1125,16 @@ describe("issue_reopen button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "issue_reopen_iss-42" },
+        data: { name: "button", custom_id: `issue_reopen_${ISSUE_ID}` },
         member: { user: { username: "reviewer" } },
       },
       cmdCtx,
     ) as any;
 
-    expect(ctx.issues.update).toHaveBeenCalledWith("iss-42", { status: "todo" }, "c1");
+    expect(ctx.issues.update).toHaveBeenCalledWith(ISSUE_ID, { status: "todo" }, "c1");
     expect(result.type).toBe(7);
     expect(result.data.embeds[0].title).toBe("Issue Reopened");
-    expect(result.data.embeds[0].description).toContain("reviewer");
+    expect(result.data.embeds[0].description).toContain(`<@${MODERATOR_ID}>`);
     expect(result.data.embeds[0].color).toBe(COLORS.YELLOW);
     expect(result.data.components).toEqual([]);
   });
@@ -1131,7 +1148,7 @@ describe("issue_reopen button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "issue_reopen_iss-fail" },
+        data: { name: "button", custom_id: `issue_reopen_${ISSUE_ID}` },
         member: { user: { username: "reviewer" } },
       },
       defaultCmdCtx,
@@ -1152,13 +1169,13 @@ describe("issue_reopen button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "issue_reopen_iss-99" },
+        data: { name: "button", custom_id: `issue_reopen_${ISSUE_ID}` },
         member: { user: { username: "user1" } },
       },
       defaultCmdCtx,
     );
 
-    expect(ctx.issues.update).toHaveBeenCalledWith("iss-99", { status: "todo" }, "c1");
+    expect(ctx.issues.update).toHaveBeenCalledWith(ISSUE_ID, { status: "todo" }, "c1");
   });
 });
 
@@ -1172,15 +1189,15 @@ describe("issue_assign button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "issue_assign_iss-55" },
+        data: { name: "button", custom_id: `issue_assign_${ISSUE_ID}` },
         member: { user: { username: "assignee" } },
       },
       defaultCmdCtx,
     ) as any;
 
-    expect(ctx.issues.update).toHaveBeenCalledWith("iss-55", { assigneeUserId: "discord:assignee" }, "c1");
+    expect(ctx.issues.update).toHaveBeenCalledWith(ISSUE_ID, { assigneeUserId: `discord:${MODERATOR_ID}` }, "c1");
     expect(result.type).toBe(4);
-    expect(result.data.content).toContain("assignee");
+    expect(result.data.content).toContain("Assigned to you");
     expect(result.data.flags).toBe(64); // ephemeral
   });
 
@@ -1193,7 +1210,7 @@ describe("issue_assign button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "issue_assign_iss-denied" },
+        data: { name: "button", custom_id: `issue_assign_${ISSUE_ID}` },
         member: { user: { username: "assignee" } },
       },
       defaultCmdCtx,
@@ -1214,7 +1231,7 @@ describe("issue_assign button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "issue_assign_iss-unmapped" },
+        data: { name: "button", custom_id: `issue_assign_${ISSUE_ID}` },
         member: { user: { username: "discord-user" } },
       },
       defaultCmdCtx,
@@ -1234,7 +1251,7 @@ describe("issue_assign button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "issue_assign_iss-assigned" },
+        data: { name: "button", custom_id: `issue_assign_${ISSUE_ID}` },
         member: { user: { username: "discord-user" } },
       },
       defaultCmdCtx,
@@ -1254,13 +1271,14 @@ describe("issue_assign button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "issue_assign_iss-77" },
+        data: { name: "button", custom_id: `issue_assign_${ISSUE_ID}` },
         member: { user: { username: "bob" } },
       },
       defaultCmdCtx,
     );
 
-    expect(ctx.issues.update).toHaveBeenCalledWith("iss-77", { assigneeUserId: "discord:bob" }, "c1");
+    // The user ID, never the username: anyone can take the name "bob".
+    expect(ctx.issues.update).toHaveBeenCalledWith(ISSUE_ID, { assigneeUserId: `discord:${MODERATOR_ID}` }, "c1");
   });
 });
 
@@ -1278,7 +1296,7 @@ describe("digest_blocked button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "digest_blocked_comp-1" },
+        data: { name: "button", custom_id: `digest_blocked_${COMPANY_ID}` },
         member: { user: { username: "viewer" } },
       },
       defaultCmdCtx,
@@ -1301,7 +1319,7 @@ describe("digest_blocked button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "digest_blocked_comp-2" },
+        data: { name: "button", custom_id: `digest_blocked_${COMPANY_ID}` },
         member: { user: { username: "viewer" } },
       },
       defaultCmdCtx,
@@ -1319,14 +1337,14 @@ describe("digest_blocked button", () => {
       ctx,
       {
         type: 3,
-        data: { name: "button", custom_id: "digest_blocked_my-company" },
+        data: { name: "button", custom_id: `digest_blocked_${COMPANY_ID}` },
         member: { user: { username: "viewer" } },
       },
       defaultCmdCtx,
     );
 
     expect(listMock).toHaveBeenCalledWith(
-      expect.objectContaining({ companyId: "my-company", status: "blocked" }),
+      expect.objectContaining({ companyId: COMPANY_ID, status: "blocked" }),
     );
   });
 });

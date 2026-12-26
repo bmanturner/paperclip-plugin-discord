@@ -874,7 +874,7 @@ describe("host-authoritative company scoping", () => {
       (call: any[]) => call[0] === "escalate_to_human",
     )![2];
     const result = await escalate(
-      { companyId: COMPANY_B, agentName: "agent", reason: "why" },
+      { companyId: COMPANY_B, reason: "why" },
       { companyId: COMPANY_A },
     );
 
@@ -949,7 +949,7 @@ describe("registration contract", () => {
 
     const escalate = ctx.tools.register.mock.calls.find((call: any[]) => call[0] === "escalate_to_human")![2];
     const result = await escalate(
-      { companyId: COMPANY_A, agentName: "agent", reason: "why" },
+      { companyId: COMPANY_A, reason: "why" },
       { companyId: COMPANY_A },
     );
 

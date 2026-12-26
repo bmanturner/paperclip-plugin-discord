@@ -4,7 +4,7 @@
  * and gap items 7-10 (commands import/list/run/delete) + workflow approval buttons.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { handleInteraction, SLASH_COMMANDS, type CommandContext } from "../src/commands.js";
+import { handleInteraction as handleInteractionAsUser, SLASH_COMMANDS, type CommandContext } from "../src/commands.js";
 import { COLORS } from "../src/constants.js";
 
 function makeCtx(overrides: Record<string, unknown> = {}) {
@@ -41,12 +41,26 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
   } as any;
 }
 
+const MODERATOR_ID = "100000000000000001";
+
 const defaultCmdCtx: CommandContext = {
   baseUrl: "http://localhost:3100",
   companyId: "company-1",
   token: "test-token",
   defaultChannelId: "ch-1",
+  moderatorUserIds: new Set([MODERATOR_ID]),
 };
+
+type InteractionArgs = Parameters<typeof handleInteractionAsUser>;
+
+/** Runs an interaction as the configured moderator. Authorization itself: tests/moderator-auth.test.ts. */
+function handleInteraction(ctx: InteractionArgs[0], interaction: InteractionArgs[1], cmdCtx: InteractionArgs[2]) {
+  return handleInteractionAsUser(
+    ctx,
+    { ...interaction, member: { user: { ...interaction.member?.user, id: MODERATOR_ID } } },
+    cmdCtx,
+  );
+}
 
 function clipInteraction(subName: string, options?: Array<{ name: string; value?: string | number }>, channelId?: string) {
   return {
@@ -794,7 +808,7 @@ describe("workflow approval buttons", () => {
       ctx,
       {
         type: 3,
-        data: { name: "wf_approve_test-approval-id", custom_id: "wf_approve_test-approval-id", component_type: 2 },
+        data: { name: "wf_approve_wf_1700000000000_abc123", custom_id: "wf_approve_wf_1700000000000_abc123", component_type: 2 },
         member: { user: { username: "approver" } },
       },
       defaultCmdCtx,
@@ -822,7 +836,7 @@ describe("workflow approval buttons", () => {
       ctx,
       {
         type: 3,
-        data: { name: "wf_reject_test-approval-id", custom_id: "wf_reject_test-approval-id", component_type: 2 },
+        data: { name: "wf_reject_wf_1700000000000_abc123", custom_id: "wf_reject_wf_1700000000000_abc123", component_type: 2 },
         member: { user: { username: "rejector" } },
       },
       defaultCmdCtx,

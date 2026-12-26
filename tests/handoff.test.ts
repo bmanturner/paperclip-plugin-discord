@@ -57,6 +57,9 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
 }
 
 const TOKEN = "test-bot-token";
+/** Discord user IDs of the moderators pressing the buttons. */
+const ALICE_ID = "100000000000000001";
+const BOB_ID = "100000000000000002";
 
 // ---------------------------------------------------------------------------
 // initiateHandoff
@@ -209,28 +212,28 @@ describe("handleHandoffButton — approve", () => {
       ctx,
       TOKEN,
       `handoff_approve_${handoffId}`,
-      "alice",
+      ALICE_ID,
     )) as any;
 
     expect(response.type).toBe(7);
     expect(response.data.embeds[0].title).toContain("Handoff Approved");
     expect(response.data.embeds[0].color).toBe(0x57f287); // COLORS.GREEN
-    expect(response.data.embeds[0].description).toContain("alice");
+    expect(response.data.embeds[0].description).toContain(ALICE_ID);
     expect(response.data.embeds[0].description).toContain("ReviewBot");
     expect(response.data.components).toEqual([]);
   });
 
   it("updates the HandoffRecord to approved with resolver info", async () => {
-    await handleHandoffButton(ctx, TOKEN, `handoff_approve_${handoffId}`, "alice");
+    await handleHandoffButton(ctx, TOKEN, `handoff_approve_${handoffId}`, ALICE_ID);
 
     const stored = stateStore.get(`handoff_${handoffId}`) as HandoffRecord;
     expect(stored.status).toBe("approved");
-    expect(stored.resolvedBy).toBe("discord:alice");
+    expect(stored.resolvedBy).toBe(`discord:${ALICE_ID}`);
     expect(stored.resolvedAt).toBeTruthy();
   });
 
   it("spawns the target agent in the thread with handoff context", async () => {
-    await handleHandoffButton(ctx, TOKEN, `handoff_approve_${handoffId}`, "alice");
+    await handleHandoffButton(ctx, TOKEN, `handoff_approve_${handoffId}`, ALICE_ID);
 
     // spawnAgentInThread calls ctx.agents.list to resolve agent, then sessions.create
     expect(ctx.agents.sessions.create).toHaveBeenCalled();
@@ -269,30 +272,30 @@ describe("handleHandoffButton — reject", () => {
       ctx,
       TOKEN,
       `handoff_reject_${handoffId}`,
-      "bob",
+      BOB_ID,
     )) as any;
 
     expect(response.type).toBe(7);
     expect(response.data.embeds[0].title).toContain("Handoff Rejected");
     expect(response.data.embeds[0].color).toBe(0xed4245); // COLORS.RED
-    expect(response.data.embeds[0].description).toContain("bob");
+    expect(response.data.embeds[0].description).toContain(BOB_ID);
     expect(response.data.embeds[0].description).toContain("EngineerBot");
     expect(response.data.components).toEqual([]);
   });
 
   it("updates the HandoffRecord to rejected", async () => {
-    await handleHandoffButton(ctx, TOKEN, `handoff_reject_${handoffId}`, "bob");
+    await handleHandoffButton(ctx, TOKEN, `handoff_reject_${handoffId}`, BOB_ID);
 
     const stored = stateStore.get(`handoff_${handoffId}`) as HandoffRecord;
     expect(stored.status).toBe("rejected");
-    expect(stored.resolvedBy).toBe("discord:bob");
+    expect(stored.resolvedBy).toBe(`discord:${BOB_ID}`);
   });
 
   it("does NOT spawn the target agent", async () => {
     // Reset session create mock after initiateHandoff
     ctx.agents.sessions.create.mockClear();
 
-    await handleHandoffButton(ctx, TOKEN, `handoff_reject_${handoffId}`, "bob");
+    await handleHandoffButton(ctx, TOKEN, `handoff_reject_${handoffId}`, BOB_ID);
 
     expect(ctx.agents.sessions.create).not.toHaveBeenCalled();
   });
@@ -313,8 +316,8 @@ describe("handleHandoffButton — edge cases", () => {
     const response = (await handleHandoffButton(
       ctx,
       TOKEN,
-      "handoff_approve_hoff_nonexistent",
-      "alice",
+      "handoff_approve_hoff_1700000000000_nope",
+      ALICE_ID,
     )) as any;
 
     // respondToInteraction returns { type: 4, data: { content, flags: 64 } }
@@ -335,14 +338,14 @@ describe("handleHandoffButton — edge cases", () => {
     );
 
     // Approve first
-    await handleHandoffButton(ctx, TOKEN, `handoff_approve_${result.handoffId}`, "alice");
+    await handleHandoffButton(ctx, TOKEN, `handoff_approve_${result.handoffId}`, ALICE_ID);
 
     // Try to approve again
     const response = (await handleHandoffButton(
       ctx,
       TOKEN,
       `handoff_approve_${result.handoffId}`,
-      "bob",
+      BOB_ID,
     )) as any;
 
     expect(response.type).toBe(4);

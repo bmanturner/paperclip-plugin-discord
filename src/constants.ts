@@ -1,4 +1,6 @@
 export const PLUGIN_ID = "paperclip-plugin-discord";
+/** Plugin id of the community install (see src/profile.ts); it installs next to the team bot. */
+export const COMMUNITY_PLUGIN_ID = "paperclip-plugin-discord-community";
 // Keep in sync with `version` in package.json.
 // `npm version <x.y.z>` rewrites this line automatically via the `version`
 // lifecycle script (scripts/sync-plugin-version.mjs); tests/manifest-contract.test.ts
@@ -49,26 +51,20 @@ export const DEFAULT_CONFIG = {
   tridailyTimes: "07:00,13:00,19:00",
   companyChannels: {} as Record<string, string>,
   approvalsChannels: {} as Record<string, string>,
+  agentChannelAllowlist: {} as Record<string, string[]>,
+  moderatorUserIds: [] as string[],
+  discordPublicKey: "",
 } as const;
 
 /** Forum intake defaults (src/forum-intake.ts). Intake itself is off by default. */
 export const INTAKE_DEFAULTS = {
   ownerAgent: "Skillshot",
-  /** Nothing but forum tags reaches Discord until a liaison agent is set and this is turned up. */
+  /** Nothing reaches Discord until a liaison agent is set and this is turned up. */
   publicReplyMode: "off",
-  duplicateTag: "Duplicate",
   maxPostsPerUserPerHour: 3,
   maxRepliesPerUserPerHour: 30,
-  /** Paperclip task status → forum tag name. An empty name clears the status tag. */
-  statusTags: {
-    backlog: "Planned",
-    todo: "Triaged",
-    in_progress: "In progress",
-    in_review: "In progress",
-    blocked: "In progress",
-    done: "Fixed",
-    cancelled: "Won't do",
-  } as Readonly<Record<string, string>>,
+  /** Forum tags the liaison may set on a thread (discord_intake_reply). */
+  tags: ["Triaged", "Planned", "In progress", "Fixed", "Won't do", "Duplicate"] as readonly string[],
 } as const;
 
 export const DISCORD_API_BASE = "https://discord.com/api/v10";

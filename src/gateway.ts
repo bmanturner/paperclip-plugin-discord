@@ -184,6 +184,8 @@ export interface GatewayHandle {
 export interface GatewayOptions {
   listenForMessages?: boolean;
   includeMessageContent?: boolean;
+  /** Also take direct messages (the DIRECT_MESSAGES intent). Defaults to `listenForMessages`. */
+  listenForDirectMessages?: boolean;
   /**
    * Add the GUILD_VOICE_STATES intent and dispatch VOICE_STATE_UPDATE /
    * VOICE_SERVER_UPDATE to subscribers via the returned `voice` handle.
@@ -340,11 +342,13 @@ export async function connectGateway(
 
   const listenForMessages = options.listenForMessages ?? Boolean(onMessage);
   const includeMessageContent = options.includeMessageContent ?? listenForMessages;
+  const listenForDirectMessages = options.listenForDirectMessages ?? listenForMessages;
   const enableVoice = options.enableVoice ?? false;
   const intents =
     GUILD_INTENT |
     (enableVoice ? GUILD_VOICE_STATES_INTENT : 0) |
-    (listenForMessages ? GUILD_MESSAGES_INTENT | DIRECT_MESSAGES_INTENT : 0) |
+    (listenForMessages ? GUILD_MESSAGES_INTENT : 0) |
+    (listenForDirectMessages ? DIRECT_MESSAGES_INTENT : 0) |
     (includeMessageContent ? MESSAGE_CONTENT_INTENT : 0);
 
   // Voice dispatch subscribers. Sets (not arrays) so subscribers can be removed

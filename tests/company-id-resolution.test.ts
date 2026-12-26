@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { handleInteraction, type CommandContext } from "../src/commands.js";
+import { handleInteraction as handleInteractionAsUser, type CommandContext } from "../src/commands.js";
 import { resolveCompanyId, _resetCompanyIdCache } from "../src/company-resolver.js";
 
 // ---------------------------------------------------------------------------
@@ -36,14 +36,28 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
   } as any;
 }
 
+const MODERATOR_ID = "100000000000000001";
+
 function makeCmdCtx(overrides: Partial<CommandContext> = {}): CommandContext {
   return {
     baseUrl: "http://localhost:3100",
     companyId: REAL_COMPANY_ID,
     token: "test-token",
     defaultChannelId: "chan-1",
+    moderatorUserIds: new Set([MODERATOR_ID]),
     ...overrides,
   };
+}
+
+type InteractionArgs = Parameters<typeof handleInteractionAsUser>;
+
+/** Runs an interaction as the configured moderator. Authorization itself: tests/moderator-auth.test.ts. */
+function handleInteraction(ctx: InteractionArgs[0], interaction: InteractionArgs[1], cmdCtx: InteractionArgs[2]) {
+  return handleInteractionAsUser(
+    ctx,
+    { ...interaction, member: { user: { ...interaction.member?.user, id: MODERATOR_ID } } },
+    cmdCtx,
+  );
 }
 
 function statusInteraction() {
@@ -363,6 +377,7 @@ describe("worker activation safety", () => {
       token: "tok",
       defaultChannelId: "ch",
       pluginCtx: makeCtx() as any,
+      moderatorUserIds: new Set(),
     };
     expect(cmdCtx.companyId).toBe("default");
     expect(cmdCtx.pluginCtx).toBeDefined();
@@ -479,7 +494,7 @@ describe("handleWorkflowApprovalButton company-ID resolution (TUM-16)", () => {
       pluginCtx: ctx as any,
     });
 
-    await handleInteraction(ctx, workflowApproveButtonInteraction("test-approval-1") as any, cmdCtx);
+    await handleInteraction(ctx, workflowApproveButtonInteraction("wf_1700000000000_abc1") as any, cmdCtx);
 
     // The resolver should have been called
     expect(ctx.companies.list).toHaveBeenCalled();
@@ -499,7 +514,7 @@ describe("handleWorkflowApprovalButton company-ID resolution (TUM-16)", () => {
       pluginCtx: ctx as any,
     });
 
-    await handleInteraction(ctx, workflowRejectButtonInteraction("test-approval-2") as any, cmdCtx);
+    await handleInteraction(ctx, workflowRejectButtonInteraction("wf_1700000000000_abc2") as any, cmdCtx);
 
     expect(ctx.companies.list).toHaveBeenCalled();
   });
@@ -515,7 +530,7 @@ describe("handleWorkflowApprovalButton company-ID resolution (TUM-16)", () => {
     });
     const cmdCtx = makeCmdCtx({ companyId: "default" });
 
-    await handleInteraction(ctx, workflowApproveButtonInteraction("test-approval-3") as any, cmdCtx);
+    await handleInteraction(ctx, workflowApproveButtonInteraction("wf_1700000000000_abc3") as any, cmdCtx);
 
     // handleWorkflowApprovalButton now calls resolveCompanyId(ctx) directly,
     // so companies.list should be called regardless of pluginCtx presence
