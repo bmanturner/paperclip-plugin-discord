@@ -282,6 +282,51 @@ describe("connectGateway", () => {
 
     result.close();
   });
+
+  it("hands THREAD_CREATE (a new forum post) to onThreadCreate without extra intents", async () => {
+    class FakeWebSocket {
+      static instances: FakeWebSocket[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: ((event: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      sent: string[] = [];
+
+      constructor(_url: string) {
+        FakeWebSocket.instances.push(this);
+      }
+
+      send(payload: string) {
+        this.sent.push(payload);
+      }
+
+      close() {}
+    }
+
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+
+    const { connectGateway } = await import("../src/gateway.js");
+    const ctx = makeCtx();
+    (ctx.http.fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      ok: true,
+      json: async () => ({ url: "wss://gateway.discord.test" }),
+    });
+
+    const onThreadCreate = vi.fn(async () => {});
+    const result = await connectGateway(ctx, "fake-token", vi.fn(), undefined, { onThreadCreate });
+
+    const socket = FakeWebSocket.instances[0];
+    socket.onmessage?.({
+      data: JSON.stringify({ op: 10, d: { heartbeat_interval: 10000 }, s: null, t: null }),
+    });
+    expect(JSON.parse(socket.sent[0] ?? "{}").d.intents).toBe(1);
+
+    const thread = { id: "t1", parent_id: "forum-1", name: "Crash", newly_created: true };
+    socket.onmessage?.({ data: JSON.stringify({ op: 0, d: thread, s: 2, t: "THREAD_CREATE" }) });
+    await vi.waitFor(() => expect(onThreadCreate).toHaveBeenCalledWith(thread));
+
+    result.close();
+  });
 });
 
 describe("respondViaCallback", () => {

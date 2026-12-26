@@ -41,7 +41,7 @@ export interface DiscordChannelMessage {
   member?: { roles: string[] };
 }
 
-async function discordFetch(
+export async function discordFetch(
   ctx: PluginContext,
   token: string,
   path: string,

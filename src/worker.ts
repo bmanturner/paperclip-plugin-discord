@@ -35,6 +35,7 @@ import { handleInteraction, SLASH_COMMANDS, type CommandContext } from "./comman
 import { runIntelligenceScan, runBackfill } from "./intelligence.js";
 import { connectGateway, type GatewayHandle, type MessageCreateEvent } from "./gateway.js";
 import { isFreshDirectMessage, handleFreshDirectMessage } from "./direct-messages.js";
+import { ForumIntake, parseIntakeSettings, type IntakeSettings } from "./forum-intake.js";
 import {
   handleAcpOutput,
   routeMessageToAgent,
@@ -124,6 +125,18 @@ type DiscordConfig = {
    * different companies have dedicated approvals channels.
    */
   approvalsChannels?: Record<string, string>;
+  /**
+   * Forum intake (see src/forum-intake.ts). Off unless `intakeForums` lists at
+   * least one forum channel.
+   */
+  intakeForums?: Array<{ channelId: string; kind: "bug" | "feature"; ownerAgent?: string; projectId?: string }>;
+  intakeProjectId?: string;
+  intakeOwnerAgent?: string;
+  intakeStatusTags?: Record<string, string>;
+  intakeDuplicateTag?: string;
+  intakeCreateMissingTags?: boolean;
+  intakeMaxPostsPerUserPerHour?: number;
+  intakeMaxRepliesPerUserPerHour?: number;
 };
 
 type IssueNotificationPayload = Record<string, unknown>;
@@ -264,6 +277,8 @@ type DiscordRuntime = {
   voiceEnabled: boolean;
   /** The first-install backfill runs at most once per runtime. */
   backfillStarted: boolean;
+  /** Forum intake, or null when no intake forum is configured. */
+  intake: ForumIntake | null;
   defaultGuildId: string | null;
   defaultChannelId: string;
   approvalsChannelId: string | null;
@@ -1142,6 +1157,9 @@ async function handleMessageCreate(
   rt: DiscordRuntime,
   message: MessageCreateEvent,
 ): Promise<void> {
+  // Intake threads belong to forum intake whatever the inbound setting says;
+  // it applies its own bot, rate-limit and starter-message filtering.
+  if (rt.intake && (await rt.intake.handleMessage(message))) return;
   if (rt.config.enableInbound === false) return;
   // Ignore bot messages
   if (message.author.bot) return;
@@ -1413,7 +1431,11 @@ async function bootstrapRuntime(
 
   const baseUrl = config.paperclipBaseUrl || "http://localhost:3100";
   const defaultGuildId = normalizeDiscordId(config.defaultGuildId);
-  const listenForMessages = gatewayNeedsMessages(config);
+  const intake = parseIntakeSettings(config as unknown as Record<string, unknown>);
+  for (const error of intake.errors) {
+    ctx.logger.warn(`Discord forum intake: ${error}`, { companyId });
+  }
+  const listenForMessages = gatewayNeedsMessages(config, intake.settings);
   const voiceEnv = readVoiceEnv();
   const voiceEnabled = voiceEnv !== null;
 
@@ -1464,6 +1486,7 @@ async function bootstrapRuntime(
   rt.listenForMessages = listenForMessages;
   rt.voiceEnabled = voiceEnabled;
   rt.voice = rt.voice ?? null;
+  rt.intake = buildIntake(ctx, rt, intake.settings);
 
   if (!reuseGateway) {
     // Voice rides this socket's adapter; it cannot outlive the connection it
@@ -1527,6 +1550,9 @@ async function bootstrapRuntime(
           listenForMessages,
           includeMessageContent: listenForMessages,
           enableVoice: voiceEnabled,
+          onThreadCreate: async (thread) => {
+            await runtime?.intake?.handleThreadCreate(thread);
+          },
           // Fatal close codes and identify-budget exhaustion stop the gateway
           // permanently; report it through plugin health instead of running
           // silently without realtime Discord connectivity.
@@ -1920,9 +1946,27 @@ function readVoiceEnv(): {
   };
 }
 
+/**
+ * Refresh the runtime's forum intake. The same object is kept across saves so a
+ * settings edit never resets anyone's rate-limit budget.
+ */
+function buildIntake(
+  ctx: PluginContext,
+  rt: DiscordRuntime,
+  settings: IntakeSettings | null,
+): ForumIntake | null {
+  if (!settings) return null;
+  if (rt.intake) {
+    rt.intake.reconfigure({ ctx, token: rt.token, settings });
+    return rt.intake;
+  }
+  return new ForumIntake({ ctx, companyId: rt.companyId, token: rt.token, settings });
+}
+
 /** Whether this configuration needs the message-carrying gateway intents. */
-function gatewayNeedsMessages(config: DiscordConfig): boolean {
+function gatewayNeedsMessages(config: DiscordConfig, intake: IntakeSettings | null): boolean {
   return (
+    intake !== null ||
     config.enableInbound !== false ||
     config.enableMediaPipeline === true ||
     config.enableCustomCommands === true ||
@@ -2150,6 +2194,20 @@ const plugin = definePlugin({
 
       await notify(ctx, rt, { ...event, payload }, formatIssueDone);
     });
+
+    // --- Forum intake: owner replies and status tags back to Discord ---
+
+    ctx.events.on("issue.comment.created", async (event: PluginEvent) => {
+      const rt = await ensureRuntime(ctx, event.companyId);
+      await rt?.intake?.handleCommentCreated(event);
+    });
+
+    for (const eventType of ["issue.updated", "issue.checked_out", "issue.released"] as const) {
+      ctx.events.on(eventType, async (event: PluginEvent) => {
+        const rt = await ensureRuntime(ctx, event.companyId);
+        await rt?.intake?.handleIssueChanged(event);
+      });
+    }
 
     ctx.events.on("approval.created", async (event: PluginEvent) => {
       const rt = await ensureRuntime(ctx, event.companyId);
@@ -3034,6 +3092,10 @@ const plugin = definePlugin({
       !config.defaultChannelId.trim()
     ) {
       return { ok: false, errors: [`[${PLUGIN_ID}] defaultChannelId is required`] };
+    }
+    const intakeErrors = parseIntakeSettings(config).errors;
+    if (intakeErrors.length) {
+      return { ok: false, errors: intakeErrors.map((error) => `[${PLUGIN_ID}] ${error}`) };
     }
     return { ok: true };
   },

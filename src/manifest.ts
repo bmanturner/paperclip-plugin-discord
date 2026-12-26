@@ -2,6 +2,7 @@ import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
 import {
   DEFAULT_CONFIG,
   EXPORT_NAMES,
+  INTAKE_DEFAULTS,
   PLUGIN_ID,
   PLUGIN_VERSION,
   SLOT_IDS,
@@ -22,8 +23,10 @@ const manifest: PaperclipPluginManifestV1 = {
     "projects.read",
     "issues.read",
     "issue.comments.read",
+    "issue.comments.create",
     "issues.create",
     "issues.update",
+    "issues.wakeup",
     "agents.read",
     "agent.sessions.create",
     "agent.sessions.send",
@@ -289,6 +292,78 @@ const manifest: PaperclipPluginManifestV1 = {
         type: "string",
         title: "Digest times for tridaily mode (comma-separated HH:MM UTC)",
         default: DEFAULT_CONFIG.tridailyTimes,
+      },
+      intakeForums: {
+        type: "array",
+        title: "Forum intake: forums",
+        description:
+          "Discord forum channels whose new posts become Paperclip triage tasks. Each entry needs the forum's channel ID and a kind (bug or feature). Leave empty to keep forum intake off. See the README's Forum intake section.",
+        items: {
+          type: "object",
+          properties: {
+            channelId: { type: "string", title: "Forum channel ID" },
+            kind: { type: "string", enum: ["bug", "feature"], title: "Kind" },
+            ownerAgent: {
+              type: "string",
+              title: "Owner agent",
+              description: "Agent ID, name or URL key that triages this forum. Defaults to the intake owner agent below.",
+            },
+            projectId: {
+              type: "string",
+              title: "Project ID",
+              description: "Project for this forum's tasks. Defaults to the intake project below.",
+            },
+          },
+          required: ["channelId", "kind"],
+        },
+        default: [],
+      },
+      intakeProjectId: {
+        type: "string",
+        title: "Forum intake: project ID",
+        description: "Paperclip project that intake tasks are filed in. Leave empty to file them without a project.",
+        default: "",
+      },
+      intakeOwnerAgent: {
+        type: "string",
+        title: "Forum intake: owner agent",
+        description: "Agent ID, name or URL key that intake tasks are assigned to unless a forum names its own.",
+        default: INTAKE_DEFAULTS.ownerAgent,
+      },
+      intakeStatusTags: {
+        type: "object",
+        title: "Forum intake: status tags",
+        description:
+          "Forum tag applied for each Paperclip task status. Keys are statuses (backlog, todo, in_progress, in_review, blocked, done, cancelled); an empty value removes the status tag.",
+        additionalProperties: { type: "string" },
+        default: INTAKE_DEFAULTS.statusTags,
+      },
+      intakeDuplicateTag: {
+        type: "string",
+        title: "Forum intake: duplicate tag",
+        description: "Forum tag applied when a post is closed as a duplicate.",
+        default: INTAKE_DEFAULTS.duplicateTag,
+      },
+      intakeCreateMissingTags: {
+        type: "boolean",
+        title: "Forum intake: create missing tags",
+        description:
+          "Create any status or duplicate tag the forum lacks. Needs the Manage Channels permission; turn off to manage the tags yourself.",
+        default: true,
+      },
+      intakeMaxPostsPerUserPerHour: {
+        type: "number",
+        title: "Forum intake: posts per user per hour",
+        description: "New posts one person can turn into tasks per hour. 0 means no limit.",
+        default: INTAKE_DEFAULTS.maxPostsPerUserPerHour,
+        minimum: 0,
+      },
+      intakeMaxRepliesPerUserPerHour: {
+        type: "number",
+        title: "Forum intake: replies per user per hour",
+        description: "Thread replies from one person recorded as comments per hour. 0 means no limit.",
+        default: INTAKE_DEFAULTS.maxRepliesPerUserPerHour,
+        minimum: 0,
       },
     },
     required: ["discordBotTokenRef", "defaultChannelId"],
