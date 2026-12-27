@@ -8,6 +8,7 @@ import {
 } from "@paperclipai/plugin-sdk";
 import { DEFAULT_CONFIG, COLORS, METRIC_NAMES, PLUGIN_ID, COMMUNITY_PLUGIN_ID, WEBHOOK_KEYS, ACP_PLUGIN_EVENT_PREFIX, BUDGET_ALERT_THRESHOLD } from "./constants.js";
 import { paperclipFetch } from "./paperclip-fetch.js";
+import { resolveUntrustedInputLabelId } from "./untrusted-label.js";
 import {
   postEmbed,
   postEmbedWithId,
@@ -2226,6 +2227,7 @@ function buildIntake(
     issuePrefix: rt.issuePrefix,
     internalHosts: hostOf(rt.baseUrl),
     guildId: rt.defaultGuildId ?? null,
+    untrustedInputLabel: () => resolveUntrustedInputLabelId(ctx, rt.companyId, rt.baseUrl, rt.paperclipBoardApiKey),
   };
   if (rt.intake) {
     rt.intake.reconfigure(shared);

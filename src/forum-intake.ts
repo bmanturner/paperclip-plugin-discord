@@ -118,6 +118,7 @@ import { imitatedName } from "./lookalike-names.js";
 import { cleanOutboundText, OutboundLimiter, type OutboundLimits, type OutboundPolicy } from "./outbound-safety.js";
 import { screenSensitive, SENSITIVE_ROUTES, type SensitiveCategory } from "./sensitive-screen.js";
 import { stripInvisible, textHash } from "./text-safety.js";
+import { untrustedLabelIds } from "./untrusted-label.js";
 import {
   commentFields,
   isTeamComment,
@@ -820,6 +821,11 @@ export interface ForumIntakeOptions {
   internalHosts?: readonly string[];
   /** The server whose thread links the bot may post. */
   guildId?: string | null;
+  /**
+   * The company's `untrusted-input` label id, or null when it can't be found.
+   * Every task filed from Discord content carries it; a null never stops a filing.
+   */
+  untrustedInputLabel: () => Promise<string | null>;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -1027,6 +1033,7 @@ export class ForumIntake {
   private issuePrefix: string | null;
   private internalHosts: readonly string[];
   private guildId: string | null;
+  private untrustedInputLabel: () => Promise<string | null>;
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   /** Outlives configuration saves: a settings edit must not reset anyone's budget. */
@@ -1079,6 +1086,7 @@ export class ForumIntake {
     this.issuePrefix = options.issuePrefix ?? null;
     this.internalHosts = options.internalHosts ?? [];
     this.guildId = options.guildId ?? null;
+    this.untrustedInputLabel = options.untrustedInputLabel;
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? ((ms) => delay(ms));
     this.limiter = new SlidingWindowLimiter(HOUR_MS, this.now);
@@ -1106,7 +1114,10 @@ export class ForumIntake {
 
   /** Apply a saved configuration without losing rate-limit history or caches. */
   reconfigure(
-    options: Pick<ForumIntakeOptions, "ctx" | "token" | "settings" | "killSwitch" | "issuePrefix" | "internalHosts" | "guildId">,
+    options: Pick<
+      ForumIntakeOptions,
+      "ctx" | "token" | "settings" | "killSwitch" | "issuePrefix" | "internalHosts" | "guildId" | "untrustedInputLabel"
+    >,
   ): void {
     this.ctx = options.ctx;
     this.token = options.token;
@@ -1115,6 +1126,7 @@ export class ForumIntake {
     this.issuePrefix = options.issuePrefix ?? null;
     this.internalHosts = options.internalHosts ?? [];
     this.guildId = options.guildId ?? null;
+    this.untrustedInputLabel = options.untrustedInputLabel;
     this.outbox.reconfigure({
       ctx: this.ctx,
       token: this.token,
@@ -2015,6 +2027,7 @@ export class ForumIntake {
           owner: forum.ownerAgent,
         });
       }
+      const labelId = await this.untrustedInputLabel();
       issue = await this.ctx.issues.create({
         companyId: this.companyId,
         // The liaison works its task with Discord tools only, so it gets no project
@@ -2027,6 +2040,7 @@ export class ForumIntake {
         ...(assigneeId ? { assigneeAgentId: assigneeId } : {}),
         originKind: this.originKind,
         originId: threadId,
+        ...untrustedLabelIds(labelId),
       });
     } catch (error) {
       this.ctx.logger.error("Discord intake: could not file a task for a forum post", {
@@ -2472,6 +2486,8 @@ export class ForumIntake {
     const ownerId = await this.resolveAgentId(forum.ownerAgent).catch(() => null);
     try {
       // No project: nothing here is worked in a workspace, a person follows up in Discord.
+      // Labelled too: the task points at the poster's thread.
+      const labelId = await this.untrustedInputLabel();
       const stub = await this.ctx.issues.create({
         companyId: this.companyId,
         title: `Private report from Discord (${SENSITIVE_ROUTES[category].title})`,
@@ -2489,6 +2505,7 @@ export class ForumIntake {
         ...(ownerId ? { assigneeAgentId: ownerId } : {}),
         originKind: this.privateOriginKind,
         originId: threadId,
+        ...untrustedLabelIds(labelId),
       });
       record.stubIssueId = stub.id;
       if (ownerId) await this.wakeIssue(stub.id, `discord-intake-private:${threadId}`);
@@ -3406,6 +3423,7 @@ export class ForumIntake {
     const attachments = transcript.entries.reduce((n, e) => n + (e.role === "bot" ? 0 : e.attachments.length), 0);
     let issue: Issue;
     try {
+      const labelId = await this.untrustedInputLabel();
       issue = await this.ctx.issues.create({
         companyId: this.companyId,
         ...(forum.projectId ? { projectId: forum.projectId } : {}),
@@ -3426,6 +3444,7 @@ export class ForumIntake {
         ...(ownerId ? { assigneeAgentId: ownerId } : {}),
         originKind: this.triageOriginKind,
         originId: record.threadId,
+        ...untrustedLabelIds(labelId),
       });
     } catch (error) {
       return { error: `The triage task could not be filed: ${errorMessage(error)}` };

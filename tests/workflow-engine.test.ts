@@ -9,6 +9,7 @@ import {
   type WorkflowStep,
   type WorkflowCommandStore,
 } from "../src/workflow-engine.js";
+import { _resetUntrustedLabelCache } from "../src/untrusted-label.js";
 
 const mockPaperclipFetch = vi.fn().mockResolvedValue({
   ok: true,
@@ -49,6 +50,7 @@ function makeCtx(stateMap: Map<string, unknown> = new Map()) {
 }
 
 beforeEach(() => {
+  _resetUntrustedLabelCache();
   mockPaperclipFetch.mockReset().mockResolvedValue({
     ok: true,
     status: 200,
@@ -288,6 +290,52 @@ describe("runWorkflow — step types", () => {
       }),
       expect.any(String),
     );
+  });
+
+  it("create_issue labels the task untrusted-input, since its text can carry the Discord caller's arguments", async () => {
+    const ctx = makeCtx();
+    mockPaperclipFetch.mockImplementation(async (url: string) => ({
+      ok: true,
+      status: 200,
+      json: () =>
+        Promise.resolve(
+          url.endsWith("/labels")
+            ? [{ id: "label-other", labelKey: "triaged" }, { id: "label-untrusted", labelKey: "untrusted-input" }]
+            : { id: "new-issue" },
+        ),
+      headers: { get: () => "application/json" },
+    }));
+
+    const wf: Workflow = {
+      name: "test",
+      steps: [{ type: "create_issue", title: "Bug: {{arg0}}" }],
+      createdAt: new Date().toISOString(),
+    };
+
+    const result = await runWorkflow({ ...baseOpts, ctx, workflow: wf, args: "login-broken" });
+    expect(result.ok).toBe(true);
+    const create = mockPaperclipFetch.mock.calls.find(([url]) => String(url).endsWith("/api/companies/company-1/issues"));
+    expect(JSON.parse(create![1].body)).toMatchObject({ title: "Bug: login-broken", labelIds: ["label-untrusted"] });
+  });
+
+  it("create_issue still files the task, unlabelled, when the label lookup fails", async () => {
+    const ctx = makeCtx();
+    mockPaperclipFetch.mockImplementation(async (url: string) => {
+      if (url.endsWith("/labels")) throw new Error("paperclipFetch GET labels → 403 Forbidden");
+      return { ok: true, status: 201, json: () => Promise.resolve({ id: "new-issue" }), headers: { get: () => "application/json" } };
+    });
+
+    const wf: Workflow = {
+      name: "test",
+      steps: [{ type: "create_issue", title: "Bug: {{arg0}}" }],
+      createdAt: new Date().toISOString(),
+    };
+
+    const result = await runWorkflow({ ...baseOpts, ctx, workflow: wf, args: "login-broken" });
+    expect(result.ok).toBe(true);
+    const create = mockPaperclipFetch.mock.calls.find(([url]) => String(url).endsWith("/api/companies/company-1/issues"));
+    expect(JSON.parse(create![1].body)).not.toHaveProperty("labelIds");
+    expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining("untrusted-input"), expect.anything());
   });
 
   it("set_state stores value in workflow context", async () => {
