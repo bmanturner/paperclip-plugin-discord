@@ -640,6 +640,14 @@ export interface IntakeThreadRecord {
   pendingDraft?: { id: string; kind: string } | null;
   /** A task document write failed; the next write, or the liaison's next tool call here, rewrites them. */
   documentsStale?: boolean;
+  /**
+   * A moderator settled every message up to this one: released the thread (the
+   * thread's latest message then) or had a member forgotten (the newest message
+   * purged). Live messages never move it. The catch-up after start never reads
+   * a message at or before it, so a released false alarm is not screened again
+   * and forgotten words do not come back.
+   */
+  settledThrough?: string | null;
 }
 
 export interface ForumIntakeOptions {
@@ -1210,23 +1218,15 @@ export class ForumIntake {
       this.ctx.logger.warn("Discord intake: no catch-up after start, because defaultGuildId is not set");
       return null;
     }
-    const listed = await this.discord<{ threads?: ThreadCreateEvent[] }>("GET", `/guilds/${this.guildId}/threads/active`);
-    if (!listed.ok) {
-      this.ctx.logger.warn("Discord intake: no catch-up after start, because the active threads could not be listed", {
-        status: listed.status,
-      });
-      return null;
-    }
-    const threads = (listed.data?.threads ?? [])
-      .filter((thread) => thread.parent_id && this.settings.forums.has(thread.parent_id))
-      .sort((a, b) => compareSnowflakes(b.id, a.id))
-      .slice(0, limits.maxThreads);
+    const threads = await this.activeIntakeThreads(this.guildId, limits);
+    if (!threads) return null;
     const plan: CatchUpPlan = { limits, threads: [] };
     for (const thread of threads) {
       let cursor: string | null = null;
       try {
-        const transcript = (await this.threadRecord(thread.id)) ? await this.loadTranscript(thread.id) : null;
-        cursor = transcript ? transcriptCursor(thread.id, transcript) : null;
+        const record = await this.threadRecord(thread.id);
+        const transcript = record ? await this.loadTranscript(thread.id) : null;
+        cursor = transcript ? laterSnowflake(transcriptCursor(thread.id, transcript), record?.settledThrough) : null;
       } catch (error) {
         this.ctx.logger.warn("Discord intake: the catch-up could not read a thread's stored messages before connecting", {
           threadId: thread.id,
@@ -1238,13 +1238,27 @@ export class ForumIntake {
     return plan;
   }
 
-  /** Run a plan from `planCatchUp`, one thread per unit of background work. Never throws for one thread. */
+  /**
+   * Run a plan from `planCatchUp`, one thread per unit of background work.
+   * Never throws for one thread.
+   *
+   * The threads are listed again first: a post made between the plan's listing
+   * and the gateway being ready is in neither, and would never be filed. Such a
+   * thread joins with no cursor; the planned ones keep theirs.
+   */
   async runCatchUp(plan: CatchUpPlan): Promise<CatchUpSummary> {
     const summary: CatchUpSummary = { threads: 0, posts: 0, messages: 0, tooOld: 0, failed: 0 };
     const limits = new CreationTimeLimiter();
     const oldest = this.now() - plan.limits.maxPostAgeMs;
+    const planned = new Set(plan.threads.map((item) => item.thread.id));
+    const latest = this.guildId ? await this.activeIntakeThreads(this.guildId, plan.limits) : null;
+    const items = [
+      ...plan.threads,
+      ...(latest ?? []).filter((thread) => !planned.has(thread.id)).map((thread) => ({ thread, cursor: null })),
+    ];
     // Oldest first, so the post limit sees posts in the order they were made.
-    for (const { thread, cursor } of [...plan.threads].reverse()) {
+    items.sort((a, b) => compareSnowflakes(a.thread.id, b.thread.id));
+    for (const { thread, cursor } of items) {
       summary.threads += 1;
       await hostAccess.background("the forum intake catch-up", async () => {
         try {
@@ -1282,9 +1296,26 @@ export class ForumIntake {
     return summary;
   }
 
+  /** The server's active threads in the intake forums, newest first, at most `maxThreads`; null when Discord could not list them. */
+  private async activeIntakeThreads(guildId: string, limits: CatchUpLimits): Promise<ThreadCreateEvent[] | null> {
+    const listed = await this.discord<{ threads?: ThreadCreateEvent[] }>("GET", `/guilds/${guildId}/threads/active`);
+    if (!listed.ok) {
+      this.ctx.logger.warn("Discord intake: the catch-up after start could not list the active threads", {
+        status: listed.status,
+      });
+      return null;
+    }
+    return (listed.data?.threads ?? [])
+      .filter((thread) => thread.parent_id && this.settings.forums.has(thread.parent_id))
+      .sort((a, b) => compareSnowflakes(b.id, a.id))
+      .slice(0, limits.maxThreads);
+  }
+
   /**
    * Feed a filed thread's messages after `cursor` (or, with none planned, after
    * the newest one stored) through the normal message path, page by page.
+   * Never at or before the thread's `settledThrough`, read again for every
+   * message: a release or a deletion request during the run holds too.
    * Returns how many people's messages it handed over.
    */
   private async catchUpMessages(
@@ -1301,6 +1332,7 @@ export class ForumIntake {
       if (!transcript) return 0;
       after = transcriptCursor(record.threadId, transcript);
     }
+    after = laterSnowflake(after, record.settledThrough);
     let read = 0;
     let handled = 0;
     while (read < max) {
@@ -1322,6 +1354,8 @@ export class ForumIntake {
         .sort((a, b) => compareSnowflakes(a.id, b.id));
       for (const message of messages) {
         if (message.author?.bot) continue;
+        const settled = (await this.threadRecord(record.threadId))?.settledThrough;
+        if (settled && compareSnowflakes(message.id, settled) <= 0) continue;
         handled += 1;
         await this.handleMessage(
           { ...message, channel_id: record.threadId, guild_id: record.guildId || this.guildId || undefined },
@@ -1333,22 +1367,6 @@ export class ForumIntake {
       if (page.data.length < size || !messages.length) break;
     }
     return handled;
-  }
-
-  /**
-   * Make the catch-up treat every message up to `latest` as already handled.
-   * For a released thread: what was screened, and whatever was said while it
-   * was paused, must not be screened, alerted or answered again after a
-   * restart.
-   */
-  private async markSeenThrough(threadId: string, latest: string | null | undefined): Promise<void> {
-    if (!latest) return;
-    await this.serial(threadId, async () => {
-      const transcript = await this.loadTranscript(threadId);
-      if (!transcript || (transcript.seenThrough && compareSnowflakes(latest, transcript.seenThrough) <= 0)) return;
-      transcript.seenThrough = latest;
-      await this.ctx.state.set(this.scope(transcriptKey(threadId)), transcript);
-    });
   }
 
   private async fileThread(
@@ -2547,6 +2565,14 @@ export class ForumIntake {
       const removed = await this.purgeMessages(record, null, userId);
       report.messagesRemoved += removed.length;
       for (const entry of removed) if (entry.text) removedTexts.push(entry.text);
+      if (removed.length) {
+        // The catch-up after start must never read these back from Discord.
+        record.settledThrough = removed.reduce<string | null | undefined>(
+          (mark, entry) => laterSnowflake(entry.messageId, mark),
+          record.settledThrough,
+        );
+        await this.saveRecord(record);
+      }
       if (record.disclosedTo?.includes(userId)) {
         record.disclosedTo = record.disclosedTo.filter((id) => id !== userId);
         await this.saveRecord(record);
@@ -2602,8 +2628,8 @@ export class ForumIntake {
     if (record.state !== "paused") return "That thread isn't paused.";
     const forum = this.settings.forums.get(record.forumId);
     if (!forum) return "That thread's forum is no longer configured for intake.";
-    // Everything said up to now is settled: the catch-up after a restart must not
-    // screen, alert on or answer it again (markSeenThrough).
+    // Everything said up to now is settled: the catch-up after start must not
+    // screen, alert on or answer it again (settledThrough).
     const thread = await discordRequest<{ name?: string; last_message_id?: string | null }>(
       this.ctx,
       this.token,
@@ -2611,8 +2637,9 @@ export class ForumIntake {
       `/channels/${threadId}`,
     );
     if (!thread.ok) return "Could not read the thread from Discord, so it was not released. Nothing changed.";
+    const latest = thread.data?.last_message_id;
+    if (latest) record.settledThrough = laterSnowflake(latest, record.settledThrough);
     if (record.issueId) {
-      await this.markSeenThrough(threadId, thread.data?.last_message_id);
       record.state = "filed";
       record.pausedFor = null;
       await this.saveRecord(record);
@@ -2630,7 +2657,6 @@ export class ForumIntake {
       record,
     );
     if (!filed) return "The thread could not be filed as a task; check the plugin logs.";
-    await this.markSeenThrough(threadId, thread.data?.last_message_id);
     return `Released: filed as a normal report${filed.identifier ? ` (${filed.identifier} in Paperclip)` : ""}.`;
   }
 
@@ -3370,7 +3396,12 @@ class CreationTimeLimiter {
   }
 }
 
-/** The newest of a transcript's stored, purged or released messages, and the post itself. */
+/** The later of two snowflake ids; the second may be missing. */
+function laterSnowflake(a: string, b: string | null | undefined): string {
+  return b && compareSnowflakes(b, a) > 0 ? b : a;
+}
+
+/** The newest of a transcript's stored or purged messages, and the post itself. */
 function transcriptCursor(threadId: string, transcript: Transcript): string {
   let cursor = transcript.seenThrough && compareSnowflakes(transcript.seenThrough, threadId) > 0 ? transcript.seenThrough : threadId;
   for (const entry of transcript.entries) if (compareSnowflakes(entry.messageId, cursor) > 0) cursor = entry.messageId;

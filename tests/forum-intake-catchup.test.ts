@@ -204,6 +204,47 @@ describe("forum intake catch-up after start", () => {
     expect(reads).toHaveLength(2);
   });
 
+  it("files a post made after the plan's listing but before the gateway was ready", async () => {
+    const plan = await intake.planCatchUp();
+    // In neither the plan's listing nor the live gateway's events.
+    const between = rig.discord.newPost(Date.now() - MINUTE);
+
+    const summary = await intake.runCatchUp(plan!);
+
+    expect(rig.issues.map((i) => i.originId)).toEqual([between.id]);
+    expect(summary).toMatchObject({ threads: 1, posts: 1 });
+  });
+
+  it("does not screen a false alarm again when a moderator releases the thread while the catch-up is running", async () => {
+    const { threadId, issue } = await filedPost();
+    const flagged = rig.discord.say(threadId, "my email is casey@example.com, please call", Date.now() - HOUR);
+    await intake.handleMessage(flagged as never);
+    const pausedPosts = rig.discord.posts.length;
+
+    // A restart: the plan is taken while the thread is still paused.
+    intake = makeIntake(rig.ctx as unknown as PluginContext);
+    const plan = await intake.planCatchUp();
+    expect(await intake.releaseThread(threadId)).toMatch(/^Released/);
+    await intake.runCatchUp(plan!);
+
+    expect(rig.discord.posts).toHaveLength(pausedPosts);
+    expect(rig.issues.find((i) => i.id === issue.id)).toBeDefined();
+    expect(await intake.releaseThread(threadId)).toBe("That thread isn't paused.");
+  });
+
+  it("does not bring back words forgotten while the catch-up is running", async () => {
+    const { threadId, issue } = await filedPost();
+    const plan = await intake.planCatchUp();
+    // Once connected, a member's message is recorded live, then a moderator has them forgotten.
+    const live = rig.discord.say(threadId, "I can reproduce it on my phone.", Date.now(), NEIGHBOUR);
+    await intake.handleMessage(live as never);
+    await intake.forgetUser(NEIGHBOUR.id);
+
+    await intake.runCatchUp(plan!);
+
+    expect(rig.transcript(issue.id)).not.toContain("reproduce it on my phone");
+  });
+
   it("ignores threads outside the intake forums, and bounds what it reads", async () => {
     rig.discord.newPost(Date.now() - HOUR, { forum: "200000000000000009" });
     const recent = [0, 1, 2].map((n) => rig.discord.newPost(Date.now() - (n + 1) * HOUR));
