@@ -353,95 +353,18 @@ export function renderTriage(tasks: ChildIssue[], outcome: TriageOutcome): strin
 }
 
 // ---------------------------------------------------------------------------
-// Checking back: wait_for_reply's backoff (FOG-179)
-
-/** Minutes until each check while nothing happens: 15 min, 45 min, 2 h, 6 h, then every 12 h. */
-export const CHECK_BACK_MINUTES = [15, 45, 120, 360, 720] as const;
-
-/** Where the schedule stands, kept on the task in the WAIT_DOC_KEY document. */
-export interface WaitState {
-	/** Index into CHECK_BACK_MINUTES of the check last scheduled. */
-	step: number;
-	/** The newest message number in the thread document then (people's and the bot's), or null. */
-	lastMessage: number | null;
-	/** When the team's newest "Verdict:" comment was written then, or null. */
-	verdictAt: string | null;
-}
-
-export const WAIT_DOC_KEY = "liaison-wait";
-
-/** The newest message number in the thread document, or null when it has none. */
-export function lastMessageNo(body: string): number | null {
-	const numbers = parseThreadMessages(body).map((message) => message.no);
-	return numbers.length ? Math.max(...numbers) : null;
-}
-
-/** When the team's newest comment with a "Verdict:" line was written, or null. Any value counts, recognised or not. */
-export function latestVerdictAt(comments: IssueComment[]): string | null {
-	let newest: { at: number; createdAt: string } | null = null;
-	for (const comment of comments) {
-		if (!isTeamComment(comment) || fieldsOf(comment).verdict === undefined) continue;
-		const at = Date.parse(comment.createdAt);
-		if (!newest || at > newest.at) newest = { at, createdAt: comment.createdAt };
-	}
-	return newest?.createdAt ?? null;
-}
+// Waiting: wait_for_reply's safety check (FOG-188)
 
 /**
- * The next check. The schedule starts again at 15 minutes when something new happened
- * since the last wait (a message from the reporter or a moderator, a reply the bot sent,
- * or a new verdict); otherwise it moves one step on, staying at 12 hours at the end. A
- * thread that can't be read right now (`lastMessage` null) counts as unchanged.
+ * Days until wait_for_reply's one scheduled check. Events wake the liaison: a message
+ * from the reporter or a moderator, a team verdict or question, a staff decision on a
+ * draft, a release. The check only catches a wake that went missing, and Paperclip
+ * needs a scheduled check to count an in-review task as waiting rather than stalled.
  */
-export function nextWait(
-	previous: WaitState | null,
-	seen: { lastMessage: number | null; verdictAt: string | null },
-	now: number,
-): { state: WaitState; minutes: number; nextCheckAt: string } {
-	const lastMessage = seen.lastMessage ?? previous?.lastMessage ?? null;
-	const unchanged = previous !== null && lastMessage === previous.lastMessage && seen.verdictAt === previous.verdictAt;
-	const step = unchanged ? Math.min(previous.step + 1, CHECK_BACK_MINUTES.length - 1) : 0;
-	const minutes = CHECK_BACK_MINUTES[step]!;
-	return {
-		state: { step, lastMessage, verdictAt: seen.verdictAt },
-		minutes,
-		nextCheckAt: new Date(now + minutes * 60_000).toISOString(),
-	};
-}
-
-/** The WAIT_DOC_KEY document's body. */
-export function renderWaitState(state: WaitState): string {
-	return [
-		"Apron Card's check-back schedule, kept by wait_for_reply. It starts again at 15 minutes when something new happens in the thread or on the triage task.",
-		"",
-		`step: ${state.step}`,
-		`last message: ${state.lastMessage ?? "none"}`,
-		`verdict at: ${state.verdictAt ?? "none"}`,
-	].join("\n");
-}
-
-/** The state in a WAIT_DOC_KEY document, or null when it isn't one (the schedule then starts over). */
-export function parseWaitState(body: string | null | undefined): WaitState | null {
-	const field = (name: string) => new RegExp(`^${name}: (.+)$`, "m").exec(body ?? "")?.[1]?.trim();
-	const step = Number(field("step"));
-	const last = field("last message");
-	const verdictAt = field("verdict at");
-	if (!Number.isInteger(step) || step < 0 || step >= CHECK_BACK_MINUTES.length || !last || !verdictAt) return null;
-	const lastMessage = last === "none" ? null : Number(last);
-	if (lastMessage !== null && !Number.isInteger(lastMessage)) return null;
-	return { step, lastMessage, verdictAt: verdictAt === "none" ? null : verdictAt };
-}
-
-/** "15 minutes", "2 hours". */
-export function describeMinutes(minutes: number): string {
-	if (minutes < 60) return `${minutes} minutes`;
-	const hours = minutes / 60;
-	return `${hours} ${hours === 1 ? "hour" : "hours"}`;
-}
+export const SAFETY_CHECK_DAYS = 7;
 
 /** The scheduled check's note: what the thread is waiting on. */
 export function waitNote(triageFiled: boolean): string {
-	return triageFiled
-		? "Waiting on a team verdict on the triage task (a message from the reporter wakes Apron Card sooner)."
-		: "Waiting on the reporter in the Discord thread.";
+	const waiting = triageFiled ? "Waiting on a team verdict on the triage task." : "Waiting on the reporter in the Discord thread.";
+	return `${waiting} A message in the thread or the team's verdict or question wakes Apron Card; this check only catches a missed wake.`;
 }

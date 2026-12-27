@@ -12,12 +12,8 @@ import {
 	type IssueComment,
 	isTriageTask,
 	markMessagesRead,
-	parseWaitState,
 	type ReadMessages,
-	renderWaitState,
 	type ThreadRead,
-	WAIT_DOC_KEY,
-	type WaitState,
 } from "./liaison-logic.js";
 
 export const PLUGIN = "paperclip-plugin-discord-community";
@@ -146,13 +142,18 @@ export async function refuseIfUnread(run: Run, mode: "wait" | "finish"): Promise
 	return doc;
 }
 
-/** The thread's triage tasks (the plugin's, by originKind) and every comment on them. */
-export async function readTriageTasks(run: Run): Promise<{ tasks: ChildIssue[]; comments: IssueComment[] }> {
+/** The thread's triage tasks: the plugin's, by originKind. */
+export async function listTriageTasks(run: Run): Promise<ChildIssue[]> {
 	const list = await fetch(`${run.apiUrl}/api/companies/${run.companyId}/issues?parentIds=${run.taskId}&view=rows`, {
 		headers: run.headers,
 	});
 	if (!list.ok) throw new Error(`Could not read the triage task (HTTP ${list.status}).`);
-	const tasks = ((await list.json()) as ChildIssue[]).filter((child) => isTriageTask(child, run.taskId));
+	return ((await list.json()) as ChildIssue[]).filter((child) => isTriageTask(child, run.taskId));
+}
+
+/** The thread's triage tasks and every comment on them. */
+export async function readTriageTasks(run: Run): Promise<{ tasks: ChildIssue[]; comments: IssueComment[] }> {
+	const tasks = await listTriageTasks(run);
 	const comments: IssueComment[] = [];
 	for (const task of tasks) {
 		const res = await fetch(`${run.apiUrl}/api/issues/${task.id}/comments`, { headers: run.headers });
@@ -160,28 +161,4 @@ export async function readTriageTasks(run: Run): Promise<{ tasks: ChildIssue[]; 
 		comments.push(...((await res.json()) as IssueComment[]));
 	}
 	return { tasks, comments };
-}
-
-/** The check-back schedule kept on the run's task, and the revision to update it from. */
-export async function readWaitState(run: Run): Promise<{ state: WaitState | null; revisionId: string | null }> {
-	const res = await fetch(`${run.apiUrl}/api/issues/${run.taskId}/documents/${WAIT_DOC_KEY}`, { headers: run.headers });
-	if (res.status === 404) return { state: null, revisionId: null };
-	if (!res.ok) throw new Error(`Could not read the check-back schedule (HTTP ${res.status}).`);
-	const doc = (await res.json()) as { body?: string | null; latestRevisionId?: string | null };
-	return { state: parseWaitState(doc.body), revisionId: doc.latestRevisionId ?? null };
-}
-
-/** Keep the check-back schedule on the run's task (Paperclip needs the latest revision to update it). */
-export async function writeWaitState(run: Run, state: WaitState, revisionId: string | null): Promise<void> {
-	const res = await fetch(`${run.apiUrl}/api/issues/${run.taskId}/documents/${WAIT_DOC_KEY}`, {
-		method: "PUT",
-		headers: run.headers,
-		body: JSON.stringify({
-			title: "Liaison check-back schedule",
-			format: "markdown",
-			body: renderWaitState(state),
-			...(revisionId ? { baseRevisionId: revisionId } : {}),
-		}),
-	});
-	if (!res.ok) throw new Error(`Could not keep the check-back schedule (HTTP ${res.status}).`);
 }

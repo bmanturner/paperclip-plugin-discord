@@ -15,36 +15,25 @@
 //   never enter a tool result, omp's output or Paperclip's run log. It holds them in memory
 //   for this run only, and deletes omp's dump of a refused request while it does
 //   (attachment-image.ts says why).
-// - wait_for_reply keeps the task open (in review, with a scheduled check) so the
-//   plugin can wake Apron Card when the reporter answers or the team posts a verdict,
-//   and the check wakes it to look at the triage outcome. Checks back off (15 min,
-//   45 min, 2 h, 6 h, then every 12 h) and start over when something new happens; the
-//   step is kept on the task. It refuses while the thread has messages she hasn't read.
+// - wait_for_reply keeps the task open (in review) so the plugin can wake Apron Card
+//   when the reporter answers or the team posts a verdict or question. Its one scheduled
+//   check, SAFETY_CHECK_DAYS out, only catches a missed wake. It refuses while the
+//   thread has messages she hasn't read.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { fileURLToPath } from "node:url";
 import { CARRY_ON, deleteRequestDump, downloadImage, newSealingKey, viewedImage, withImages } from "./attachment-image.js";
-import {
-	describeMinutes,
-	lastMessageNo,
-	lastQuestionAt,
-	latestVerdictAt,
-	nextWait,
-	renderTriage,
-	triageOutcome,
-	waitNote,
-} from "./liaison-logic.js";
+import { lastQuestionAt, renderTriage, SAFETY_CHECK_DAYS, triageOutcome, waitNote } from "./liaison-logic.js";
 import {
 	callPlugin,
 	heldImages,
 	holdImage,
+	listTriageTasks,
 	ownTask,
 	pluginResult,
 	readThreadDocument,
 	readTriageTasks,
-	readWaitState,
 	refuseIfUnread,
 	text,
-	writeWaitState,
 } from "./liaison-run.js";
 
 /** omp's dumps of refused provider requests, in the profile folder this file is installed in. */
@@ -230,19 +219,13 @@ export default function intakeTools(pi: ExtensionAPI) {
 		name: "wait_for_reply",
 		label: "Wait for an update",
 		description:
-			"End this run with your task kept open, waiting for the reporter or the team. You're woken when the reporter or a moderator writes in the thread or the team posts a verdict or a question for the reporter, and the system checks back on its own schedule (15 minutes, 45 minutes, 2 hours, 6 hours, then every 12 hours, starting over when something new happens) so you can look at read_triage. It takes no input. Call it last, when the thread isn't finished. Use finish_task instead when it is. It refuses while the thread has messages you haven't read, or ones edited since you read them.",
+			`End this run with your task kept open, waiting for the reporter or the team. You're woken when the reporter or a moderator writes in the thread, the team posts a verdict or a question for the reporter, or staff send or reject a draft; a safety check in ${SAFETY_CHECK_DAYS} days only catches a missed wake. It takes no input. Call it last, when the thread isn't finished. Use finish_task instead when it is. It refuses while the thread has messages you haven't read, or ones edited since you read them.`,
 		parameters: z.object({}).strict(),
 		async execute() {
 			const { run, issue } = await ownTask("wait_for_reply");
-			const thread = await refuseIfUnread(run, "wait");
-			const { tasks, comments } = await readTriageTasks(run);
-			const saved = await readWaitState(run);
-			const next = nextWait(
-				saved.state,
-				{ lastMessage: thread.kind === "thread" ? lastMessageNo(thread.body) : null, verdictAt: latestVerdictAt(comments) },
-				Date.now(),
-			);
-			const nextCheckAt = next.nextCheckAt;
+			await refuseIfUnread(run, "wait");
+			const tasks = await listTriageTasks(run);
+			const nextCheckAt = new Date(Date.now() + SAFETY_CHECK_DAYS * 86_400_000).toISOString();
 			const notes = waitNote(tasks.length > 0);
 			const policy = (issue.executionPolicy as Record<string, unknown> | null) ?? {};
 			const res = await fetch(`${run.apiUrl}/api/issues/${run.taskId}`, {
@@ -265,12 +248,7 @@ export default function intakeTools(pi: ExtensionAPI) {
 				const body = (await res.json().catch(() => ({}))) as { error?: string };
 				throw new Error(body.error ?? `Paperclip refused the update (HTTP ${res.status}).`);
 			}
-			// Kept after the check is scheduled: a failure here only means the next wait starts over at 15 minutes.
-			await writeWaitState(run, next.state, saved.revisionId);
-			return text(
-				`Waiting. ${notes} You'll be woken by a new message in the thread or a team verdict, or checked on in ${describeMinutes(next.minutes)}.`,
-				{ nextCheckAt },
-			);
+			return text(`Waiting. ${notes} Safety check in ${SAFETY_CHECK_DAYS} days.`, { nextCheckAt });
 		},
 	});
 }

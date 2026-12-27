@@ -1,14 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
 	BRENDAN_USER_ID,
-	CHECK_BACK_MINUTES,
-	describeMinutes,
-	lastMessageNo,
 	lastQuestionAt,
-	latestVerdictAt,
-	nextWait,
-	parseWaitState,
-	renderWaitState,
 	waitNote,
 	classifyThreadDocument,
 	endRunRefusal,
@@ -21,7 +14,6 @@ import {
 	SKILLSHOT_AGENT_ID,
 	THREAD_DELETED_BODY,
 	triageOutcome,
-	type WaitState,
 } from "./extensions/liaison-logic.js";
 
 // The shape the plugin renders (src/intake-transcript.ts renderTranscriptDocument).
@@ -276,61 +268,14 @@ describe("fix coming (FOG-179)", () => {
 	});
 });
 
-describe("check-back schedule (FOG-179)", () => {
-	const NOW = Date.parse("2026-12-27T15:00:00.000Z");
-	const seen = { lastMessage: 4, verdictAt: "2026-12-27T14:00:00Z" };
-
-	it("steps through 15 min, 45 min, 2 h, 6 h, then repeats 12 h while nothing happens", () => {
-		let state: WaitState | null = null;
-		const minutes: number[] = [];
-		for (let i = 0; i < 7; i++) {
-			const next = nextWait(state, seen, NOW);
-			minutes.push(next.minutes);
-			expect(next.nextCheckAt).toBe(new Date(NOW + next.minutes * 60_000).toISOString());
-			state = next.state;
+describe("waiting (FOG-188)", () => {
+	it("says what the check waits on, and that events wake her", () => {
+		expect(waitNote(false)).toMatch(/^Waiting on the reporter/);
+		expect(waitNote(true)).toMatch(/^Waiting on a team verdict/);
+		for (const note of [waitNote(false), waitNote(true)]) {
+			expect(note).toMatch(/wakes Apron Card/);
+			// Paperclip refuses a monitor note over 500 characters.
+			expect(note.length).toBeLessThanOrEqual(500);
 		}
-		expect(minutes).toEqual([15, 45, 120, 360, 720, 720, 720]);
-		expect(CHECK_BACK_MINUTES).toEqual([15, 45, 120, 360, 720]);
-	});
-
-	it("starts over at 15 minutes after a new message, a reply sent or a new verdict", () => {
-		const late = { step: 3, ...seen };
-		expect(nextWait(late, { ...seen, lastMessage: 5 }, NOW).minutes).toBe(15);
-		expect(nextWait(late, { ...seen, verdictAt: "2026-12-27T14:30:00Z" }, NOW).minutes).toBe(15);
-		expect(nextWait(late, seen, NOW).minutes).toBe(720);
-		// A thread that can't be read right now counts as unchanged, not as news.
-		expect(nextWait(late, { ...seen, lastMessage: null }, NOW)).toMatchObject({ minutes: 720, state: { lastMessage: 4 } });
-	});
-
-	it("keeps its step on the task and reads it back; anything else starts over", () => {
-		const state = { step: 2, lastMessage: 7, verdictAt: "2026-12-27T14:00:00Z" };
-		expect(parseWaitState(renderWaitState(state))).toEqual(state);
-		const empty = { step: 0, lastMessage: null, verdictAt: null };
-		expect(parseWaitState(renderWaitState(empty))).toEqual(empty);
-		expect(parseWaitState(null)).toBeNull();
-		expect(parseWaitState("step: 9\nlast message: 1\nverdict at: none")).toBeNull();
-		expect(nextWait(null, seen, NOW).minutes).toBe(15);
-	});
-
-	it("tracks the newest message and the team's newest Verdict line only", () => {
-		expect(lastMessageNo(THREAD)).toBe(4);
-		expect(lastMessageNo("# Discord thread")).toBeNull();
-		expect(
-			latestVerdictAt([
-				skillshot("2026-12-21T00:00:00Z", "Verdict: Planned"),
-				skillshot("2026-12-25T00:00:00Z", "Just a note, no verdict."),
-				{ authorType: "agent", authorAgentId: "someone-else", authorUserId: null, body: "Verdict: Fixed", createdAt: "2026-12-26T00:00:00Z" },
-				brendan("2026-12-22T00:00:00Z", "Verdict: Merged to staging"),
-			]),
-		).toBe("2026-12-22T00:00:00Z");
-		expect(latestVerdictAt([])).toBeNull();
-	});
-
-	it("says what the check waits on", () => {
-		expect(waitNote(false)).toMatch(/reporter/);
-		expect(waitNote(true)).toMatch(/team verdict/);
-		expect(describeMinutes(15)).toBe("15 minutes");
-		expect(describeMinutes(60)).toBe("1 hour");
-		expect(describeMinutes(720)).toBe("12 hours");
 	});
 });

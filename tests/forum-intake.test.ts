@@ -3134,18 +3134,30 @@ describe("relaying the team's verdict (FOG-179)", () => {
     expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
   });
 
-  it("neither wakes nor posts while the kill switch is stopped", async () => {
+  it("neither wakes nor posts while the kill switch is stopped, and wakes the liaison once after resume", async () => {
     const host = buildHost();
     const killSwitch = await runningSwitch(host);
-    const rig = { ...host, host, intake: makeIntake(host, modeConfig("live"), { killSwitch }) };
+    const clock = { now: Date.parse(at(0)) };
+    const rig = { ...host, host, intake: makeIntake(host, modeConfig("live"), { killSwitch, now: () => clock.now }) };
     await triaged(rig, "android");
     const before = rig.discord.posts.length;
     await killSwitch.stop(host.ctx, COMPANY, MODERATOR.id);
+    clock.now = Date.parse(at(30));
     const id = verdict(rig, "Fix coming", REASON);
     expect(await rig.intake.handleTriageComment("issue-2", id)).toBe(false);
     expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/The team posted a verdict on \[FOG-2\].*read_triage/);
     const result = (await reply(rig, { kind: "status", slots: { status: "fix_coming" } })) as Json;
     expect(result.error).toBeDefined();
+    expect(rig.discord.posts.length).toBe(before);
+
+    // Nothing checks back on a timer, so the verdict's wake waits for /community resume.
+    await killSwitch.resume(host.ctx, COMPANY, MODERATOR.id);
+    await rig.intake.wakeOwedThreads();
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledWith("issue-1", COMPANY, expect.anything());
+    await rig.intake.wakeOwedThreads();
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
     expect(rig.discord.posts.length).toBe(before);
   });
 });
