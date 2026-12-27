@@ -90,6 +90,7 @@ export const STATUS_VALUES: Record<string, string> = {
   triaged: "the team has reviewed it and it is on their list",
   planned: "the task is marked Planned (no date is given)",
   in_progress: "the team is working on it now",
+  fix_coming: "the fix is done but not yet in a release people have; the bot names the app from the triage form",
   fixed: "the fix is live; only once Backbox has confirmed the release is live",
 };
 
@@ -105,6 +106,14 @@ export interface TemplateContext {
   reportKind: ReportKind;
   /** The duplicate thread's Discord link, resolved by the plugin from the `duplicateOf` slot. */
   duplicateUrl?: string | null;
+  /**
+   * The team's "Public reason:" from the triage task, already checked by outbound
+   * safety. A status update quotes it word for word, except a fixed status naming
+   * its release (the reason predates the release).
+   */
+  publicReason?: string | null;
+  /** The triage form's surface (a SURFACES key), for fix_coming. Anything else means not on record. */
+  surface?: string | null;
 }
 
 export type RenderResult = { ok: true; text: string } | { ok: false; reason: string };
@@ -121,12 +130,39 @@ const LOGGED_TEXT: Record<ReportKind, string> = {
   feature: "Logged. The team reviews feature requests and decides which ones to take on. I'll post the decision here.",
 };
 
-const STATUS_TEXT: Record<string, string> = {
-  triaged: "Update: the team has reviewed this and it's on their list. There's no date yet; I'll post here when that changes.",
-  planned: "Update: this is now marked *Planned*. That isn't a date, but I'll post here when there's more to share.",
-  in_progress: "Update: the team is working on this now. I'll post here once it's live.",
-  fixed: "This is fixed and live now. If you still see it after refreshing the page or restarting the app, reply here.",
+/** Each status update as its news and its closing line; the team's public reason goes between them. */
+const STATUS_TEXT: Record<string, { news: string; close: string }> = {
+  triaged: {
+    news: "Update: the team has reviewed this and it's on their list.",
+    close: "There's no date yet; I'll post here when that changes.",
+  },
+  planned: { news: "Update: this is now marked *Planned*.", close: "That isn't a date, but I'll post here when there's more to share." },
+  in_progress: { news: "Update: the team is working on this now.", close: "I'll post here once it's live." },
+  fix_coming: { news: "", close: "I'll post here once it's out." },
+  fixed: {
+    news: "This is fixed and live now.",
+    close: "If you still see it after refreshing the page or restarting the app, reply here.",
+  },
 };
+
+/** Where a finished fix will reach people, by the triage form's surface (FOG-179, Brendan's wording). */
+const FIX_COMING_RELEASE: Record<string, string> = {
+  android: "an upcoming release of the Android app",
+  iphone: "an upcoming release of the iPhone app",
+  web: "an upcoming update of the web app",
+  tv_board: "an upcoming update of the TV Board",
+};
+
+function statusNews(status: string, ctx: TemplateContext): string {
+  if (status !== "fix_coming") return STATUS_TEXT[status]!.news;
+  const release = ctx.surface && Object.hasOwn(FIX_COMING_RELEASE, ctx.surface) ? FIX_COMING_RELEASE[ctx.surface] : "an upcoming release";
+  return `Update: the fix is done and will be in ${release}.`;
+}
+
+/** The team's words, ending as a sentence so the closing line reads on from them. */
+function fromTheTeam(reason: string): string {
+  return `From the team: ${reason}${/[.!?)"'\u201D]$/.test(reason) ? "" : "."}`;
+}
 
 /**
  * A release version: two or three numbers joined by dots, with an optional
@@ -212,7 +248,10 @@ function render(kind: SlottedKind, slots: Record<string, unknown>, ctx: Template
     }
     case "status": {
       const status = pickKey(STATUS_VALUES, requireSlot(slots, "status", `one of: ${listKeys(STATUS_VALUES)}`), "status");
-      if (!isGiven(slots, "version")) return STATUS_TEXT[status];
+      if (!isGiven(slots, "version")) {
+        const reason = ctx.publicReason?.trim();
+        return [statusNews(status, ctx), ...(reason ? [fromTheTeam(reason)] : []), STATUS_TEXT[status]!.close].join(" ");
+      }
       if (status !== "fixed") throw new SlotError(`The "version" slot only goes with status fixed.`);
       const version = typeof slots.version === "string" ? slots.version.trim() : slots.version;
       if (!isReleaseVersion(version)) throw new SlotError(`The "version" slot must be ${RELEASE_VERSION_HINT}.`);
@@ -278,7 +317,7 @@ export function describeTemplates(): string {
     `missing_details: asks for details. Required fields: a list of 1 to ${MAX_FIELDS} different values from ${listKeys(MISSING_FIELDS).replaceAll(", ", " | ")}.`,
     `status: posts a status update. Required status, one of: ${Object.entries(STATUS_VALUES)
       .map(([key, meaning]) => `${key} (${meaning})`)
-      .join("; ")}. "Won't do" is not a status: use wont_do. fixed takes an optional version, the release the fix shipped in: ${RELEASE_VERSION_HINT}. Posting fixed also sets the thread's Fixed tag.`,
+      .join("; ")}. The bot adds the team's latest "Public reason:" from the triage task word for word (not to a fixed status naming its release); never retype it. "Won't do" is not a status: use wont_do. fixed takes an optional version, the release the fix shipped in: ${RELEASE_VERSION_HINT}. Posting fixed also sets the thread's Fixed tag.`,
     "duplicate: points to the existing thread. Required duplicateOf: the open intake task this duplicates (e.g. one under Possible duplicates on the task, if it really is the same issue); the plugin turns it into the link, sets the Duplicate tag unless you pass another tag, and links the two tasks.",
     `safety: the fixed safety message; never write your own. Required message: self_harm | threat (threats of violence or child safety).`,
   ].join("\n");

@@ -9,11 +9,21 @@
 //   "Public reason:" lines Skillshot or Brendan wrote on it, so internal discussion never
 //   reaches the model.
 // - wait_for_reply keeps the task open (in review, with a scheduled check) so the
-//   plugin can wake Apron Card when the reporter answers and the check wakes it to look
-//   at the triage outcome. It refuses while the thread has messages she hasn't read.
+//   plugin can wake Apron Card when the reporter answers or the team posts a verdict,
+//   and the check wakes it to look at the triage outcome. Checks back off (15 min,
+//   45 min, 2 h, 6 h, then every 12 h) and start over when something new happens; the
+//   step is kept on the task. It refuses while the thread has messages she hasn't read.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { type ChildIssue, type IssueComment, isTriageTask, renderTriage, triageOutcome } from "./liaison-logic.js";
-import { callPlugin, ownTask, refuseIfUnread, text } from "./liaison-run.js";
+import {
+	describeMinutes,
+	lastMessageNo,
+	latestVerdictAt,
+	nextWait,
+	renderTriage,
+	triageOutcome,
+	waitNote,
+} from "./liaison-logic.js";
+import { callPlugin, ownTask, readTriageTasks, readWaitState, refuseIfUnread, text, writeWaitState } from "./liaison-run.js";
 
 const REPLY_KINDS = [
 	"welcome",
@@ -35,7 +45,7 @@ export default function intakeTools(pi: ExtensionAPI) {
 		label: "Reply in Discord",
 		description: [
 			"Post your reply in the Discord thread of your current task, correct or delete one of your own posts there, or set the thread's forum tag. This is the only way anything you write reaches the reporter.",
-			"Templates (pass slots, not text): welcome (first reply, no slots); logged (only after file_triage succeeded, no slots); missing_details (slots.fields: 1-3 of surface, browser_os, page_url, app_version, device, steps, expected_actual, when, where, game, screenshot); status (slots.status: triaged, planned, in_progress, or fixed only once the fix is live); duplicate (slots.duplicateOf: the intake task it duplicates, as named in a read_triage verdict or under Possible duplicates on your task); safety (slots.message: self_harm or threat; never write your own).",
+			"Templates (pass slots, not text): welcome (first reply, no slots); logged (only after file_triage succeeded, no slots); missing_details (slots.fields: 1-3 of surface, browser_os, page_url, app_version, device, steps, expected_actual, when, where, game, screenshot); status (slots.status: triaged, planned, in_progress, fix_coming when the fix is done but not released yet, or fixed only once the fix is live; the bot adds the team's public reason itself); duplicate (slots.duplicateOf: the intake task it duplicates, as named in a read_triage verdict or under Possible duplicates on your task); safety (slots.message: self_harm or threat; never write your own).",
 			"Other kinds take text: wont_do and apology with the approved public reason, other for anything else. Text is at most 1800 characters, with no mentions, task IDs or links outside the allowed hosts. The bot adds the AI disclosure line itself.",
 			"The result says whether it was posted or held for a person to approve, and gives the exact text sent or drafted. Only one reply can wait for approval in a thread at a time.",
 		].join(" "),
@@ -124,18 +134,7 @@ export default function intakeTools(pi: ExtensionAPI) {
 		parameters: z.object({}).strict(),
 		async execute() {
 			const { run } = await ownTask("read_triage");
-			const list = await fetch(
-				`${run.apiUrl}/api/companies/${run.companyId}/issues?parentIds=${run.taskId}&view=rows`,
-				{ headers: run.headers },
-			);
-			if (!list.ok) throw new Error(`Could not read the triage task (HTTP ${list.status}).`);
-			const tasks = ((await list.json()) as ChildIssue[]).filter((child) => isTriageTask(child, run.taskId));
-			const comments: IssueComment[] = [];
-			for (const task of tasks) {
-				const res = await fetch(`${run.apiUrl}/api/issues/${task.id}/comments`, { headers: run.headers });
-				if (!res.ok) throw new Error(`Could not read the triage task (HTTP ${res.status}).`);
-				comments.push(...((await res.json()) as IssueComment[]));
-			}
+			const { tasks, comments } = await readTriageTasks(run);
 			const outcome = triageOutcome(comments);
 			return text(renderTriage(tasks, outcome), {
 				filed: tasks.length > 0,
@@ -148,17 +147,20 @@ export default function intakeTools(pi: ExtensionAPI) {
 		name: "wait_for_reply",
 		label: "Wait for an update",
 		description:
-			"End this run with your task kept open, waiting for the reporter or the team. You're woken when the reporter or a moderator writes in the thread, and the system checks back after the hours you set so you can look at read_triage. Call it last, when the thread isn't finished. Use finish_task instead when it is. It refuses while the thread has messages you haven't read, or ones edited since you read them.",
-		parameters: z
-			.object({
-				hours: z.number().int().min(1).max(168).optional().describe("When to check back if nothing happens first (default 24)"),
-			})
-			.strict(),
-		async execute(_id, params) {
+			"End this run with your task kept open, waiting for the reporter or the team. You're woken when the reporter or a moderator writes in the thread or the team posts a verdict, and the system checks back on its own schedule (15 minutes, 45 minutes, 2 hours, 6 hours, then every 12 hours, starting over when something new happens) so you can look at read_triage. It takes no input. Call it last, when the thread isn't finished. Use finish_task instead when it is. It refuses while the thread has messages you haven't read, or ones edited since you read them.",
+		parameters: z.object({}).strict(),
+		async execute() {
 			const { run, issue } = await ownTask("wait_for_reply");
-			await refuseIfUnread(run, "wait");
-			const hours = params.hours ?? 24;
-			const nextCheckAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+			const thread = await refuseIfUnread(run, "wait");
+			const { tasks, comments } = await readTriageTasks(run);
+			const saved = await readWaitState(run);
+			const next = nextWait(
+				saved.state,
+				{ lastMessage: thread.kind === "thread" ? lastMessageNo(thread.body) : null, verdictAt: latestVerdictAt(comments) },
+				Date.now(),
+			);
+			const nextCheckAt = next.nextCheckAt;
+			const notes = waitNote(tasks.length > 0);
 			const policy = (issue.executionPolicy as Record<string, unknown> | null) ?? {};
 			const res = await fetch(`${run.apiUrl}/api/issues/${run.taskId}`, {
 				method: "PATCH",
@@ -171,7 +173,7 @@ export default function intakeTools(pi: ExtensionAPI) {
 							nextCheckAt,
 							kind: "external_service",
 							serviceName: "Discord thread",
-							notes: "Waiting for the reporter in Discord or the team's triage outcome.",
+							notes,
 						},
 					},
 				}),
@@ -180,7 +182,12 @@ export default function intakeTools(pi: ExtensionAPI) {
 				const body = (await res.json().catch(() => ({}))) as { error?: string };
 				throw new Error(body.error ?? `Paperclip refused the update (HTTP ${res.status}).`);
 			}
-			return text(`Waiting. You'll be woken by a new message in the thread, or checked on in ${hours} hours.`, { nextCheckAt });
+			// Kept after the check is scheduled: a failure here only means the next wait starts over at 15 minutes.
+			await writeWaitState(run, next.state, saved.revisionId);
+			return text(
+				`Waiting. ${notes} You'll be woken by a new message in the thread or a team verdict, or checked on in ${describeMinutes(next.minutes)}.`,
+				{ nextCheckAt },
+			);
 		},
 	});
 }

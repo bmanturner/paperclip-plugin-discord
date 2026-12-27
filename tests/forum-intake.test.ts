@@ -296,6 +296,8 @@ function buildHost() {
   const state = new Map<string, unknown>();
   const issues: Json[] = [];
   const comments: Array<{ issueId: string; body: string }> = [];
+  /** Comments people and other agents wrote on tasks, in the REST shape the host lists. */
+  const otherComments: Json[] = [];
   const updates: Array<{ issueId: string; patch: Json }> = [];
   /** Agents paused in Paperclip; the host refuses to wake them. */
   const paused = new Set<string>();
@@ -358,6 +360,13 @@ function buildHost() {
         comments.push({ issueId, body });
         return { id: `c-${comments.length}`, issueId, body };
       }),
+      // The plugin's own notes come back as system comments, with everyone else's.
+      listComments: vi.fn(async (issueId: string) => [
+        ...comments
+          .map((c, index) => ({ id: `c-${index + 1}`, issueId: c.issueId, body: c.body, authorType: "system", createdAt: "2026-12-01T00:00:00.000Z" }))
+          .filter((c) => c.issueId === issueId),
+        ...otherComments.filter((c) => c.issueId === issueId),
+      ]),
       // Refuses as the host does: no assignee, a status nobody can be woken in, or a paused agent.
       requestWakeup: vi.fn(async (issueId: string) => {
         const issue = issues.find((i) => i.id === issueId);
@@ -416,6 +425,20 @@ function buildHost() {
         ...updates.map((u) => JSON.stringify(u.patch)),
       ].join("\n"),
     commentsOn: (issueId: string) => comments.filter((c) => c.issueId === issueId).map((c) => c.body),
+    /** Someone else comments on a task: an agent (`{ agentId }`) or a Paperclip user (`{ userId }`). Returns its id. */
+    commentAs: (issueId: string, body: string, author: { agentId?: string; userId?: string }, createdAt: string) => {
+      const id = `other-${otherComments.length + 1}`;
+      otherComments.push({
+        id,
+        issueId,
+        body,
+        createdAt,
+        authorType: author.agentId ? "agent" : "user",
+        authorAgentId: author.agentId ?? null,
+        authorUserId: author.userId ?? null,
+      });
+      return id;
+    },
     /** Every stored copy anywhere: plugin state, live documents and their revisions. */
     storedText: () => JSON.stringify([[...state.entries()], [...docs.values()], revisions]),
   };
@@ -2006,7 +2029,7 @@ describe("triage form", () => {
     await post(rig);
     await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "Settings crash on open" });
     const lines = rig.issues[1]!.description.split("\n");
-    expect(lines).toContain("Verdict: <Triaged | Planned | In progress | Fixed | Won't do | Duplicate of ABC-123>");
+    expect(lines).toContain("Verdict: <Triaged | Planned | In progress | Fix coming | Fixed | Won't do | Duplicate of ABC-123>");
     expect(lines).toContain("Public reason: <one or two sentences the community can read>");
   });
 
@@ -2824,6 +2847,162 @@ describe("closing the loop", () => {
     expect(rig.commentsOn("issue-1")).toContain("A new message reopened the Discord thread the bot had archived.");
     expect(rig.updates.at(-1)).toEqual({ issueId: "issue-1", patch: { status: "todo" } });
     expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("relaying the team's verdict (FOG-179)", () => {
+  const BRENDAN = "user-brendan";
+  const REASON = "You can already set a venue by editing the score from its ⋮ menu.";
+  const PLANNED_TEXT = "Update: this is now marked *Planned*. That isn't a date, but I'll post here when there's more to share.";
+  const at = (minute: number) => new Date(Date.UTC(2026, 11, 27, 15, minute)).toISOString();
+
+  /** A filed post with its triage task (FOG-2, issue-2) on `surface`. */
+  async function triaged(rig: Rig, surface?: string): Promise<Json> {
+    await post(rig);
+    const filed = await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "Venue missing on score", ...(surface ? { surface } : {}) });
+    expect((filed as Json).content).toMatch(/Filed the triage task FOG-2/);
+    rig.ctx.issues.requestWakeup.mockClear();
+    return rig.issues.find((issue) => issue.originKind === TRIAGE_ORIGIN)!;
+  }
+
+  function verdict(rig: Rig, value: string, reason: string | null, author: { agentId?: string; userId?: string } = { agentId: SKILLSHOT }, minute = 10) {
+    return rig.commentAs("issue-2", [`Verdict: ${value}`, ...(reason === null ? [] : [`Public reason: ${reason}`])].join("\n"), author, at(minute));
+  }
+
+  const posted = (rig: Rig) => rig.discord.postsIn(THREAD).map((p) => p.body.content as string);
+
+  it("posts the plain template when the triage task has no public reason", async () => {
+    const rig = setup(modeConfig("live"));
+    await triaged(rig);
+    verdict(rig, "Planned", null);
+    expect(((await reply(rig, { kind: "status", slots: { status: "planned" } })) as Json).content).toMatch(/Posted/);
+    expect(posted(rig).at(-1)).toBe(`${DISCLOSURE}\n${PLANNED_TEXT}`);
+  });
+
+  it("adds the team's latest public reason word for word", async () => {
+    const rig = setup(modeConfig("live"));
+    await triaged(rig);
+    verdict(rig, "In progress", "An older reason.", { agentId: SKILLSHOT }, 1);
+    verdict(rig, "Planned", REASON, { agentId: SKILLSHOT }, 5);
+    expect(((await reply(rig, { kind: "status", slots: { status: "planned" } })) as Json).content).toMatch(/Posted/);
+    expect(posted(rig).at(-1)).toBe(
+      `${DISCLOSURE}\nUpdate: this is now marked *Planned*. From the team: ${REASON} That isn't a date, but I'll post here when there's more to share.`,
+    );
+  });
+
+  it("ignores a public reason from anyone but the owner agent and intakeTeamUserIds", async () => {
+    const rig = setup(modeConfig("live"));
+    await triaged(rig);
+    verdict(rig, "Planned", "An engineer's guess.", { agentId: ENGINEER }, 20);
+    verdict(rig, "Planned", "A stranger's words.", { userId: "someone-else" }, 21);
+    await reply(rig, { kind: "status", slots: { status: "planned" } });
+    expect(posted(rig).at(-1)).toBe(`${DISCLOSURE}\n${PLANNED_TEXT}`);
+
+    const trusted = setup(modeConfig("live", { intakeTeamUserIds: [BRENDAN] }));
+    await triaged(trusted);
+    verdict(trusted, "Planned", REASON, { userId: BRENDAN });
+    await reply(trusted, { kind: "status", slots: { status: "planned" } });
+    expect(posted(trusted).at(-1)).toContain(`From the team: ${REASON}`);
+  });
+
+  it("refuses a status whose public reason has a link or a mention, posting nothing", async () => {
+    for (const reason of ["See https://flippd.gg/help for the workaround.", "Ask <@123456789012345678> for help.", "Thanks @everyone for the reports."]) {
+      const rig = setup(modeConfig("live"));
+      await triaged(rig);
+      const before = rig.discord.posts.length;
+      verdict(rig, "Planned", reason);
+      const result = (await reply(rig, { kind: "status", slots: { status: "planned" }, tag: "Planned" })) as Json;
+      expect(result.error).toMatch(/public reason on the triage task has a (link|mention) in it, so the update was not sent.*Nothing changed in Discord\./);
+      expect(rig.discord.posts.length).toBe(before);
+      expect(rig.discord.patches).toEqual([]);
+    }
+    const long = setup(modeConfig("live"));
+    await triaged(long);
+    const before = long.discord.posts.length;
+    verdict(long, "Planned", "Long words here. ".repeat(50));
+    expect(((await reply(long, { kind: "status", slots: { status: "planned" } })) as Json).error).toMatch(/can't be posted: It is \d+ characters long/);
+    expect(long.discord.posts.length).toBe(before);
+  });
+
+  it("puts the public reason in a draft for approval, as any status reply", async () => {
+    const rig = setup(modeConfig("draft"));
+    await triaged(rig);
+    verdict(rig, "Planned", REASON);
+    expect(((await reply(rig, { kind: "status", slots: { status: "planned" } })) as Json).content).toMatch(/Queued for approval/);
+    expect(drafts(rig)[0]!.text).toContain(`From the team: ${REASON}`);
+  });
+
+  it("names the surface in fix_coming, and says only an upcoming release with none on record", async () => {
+    const android = setup(modeConfig("live"));
+    await triaged(android, "android");
+    verdict(android, "Fix coming", "Until then, the web app has the fix.");
+    await reply(android, { kind: "status", slots: { status: "fix_coming" }, tag: "In progress" });
+    expect(posted(android).at(-1)).toBe(
+      `${DISCLOSURE}\nUpdate: the fix is done and will be in an upcoming release of the Android app. From the team: Until then, the web app has the fix. I'll post here once it's out.`,
+    );
+    expect(record(android).postStatus.status).toBe("in_progress");
+
+    const web = setup(modeConfig("live"));
+    await triaged(web, "web");
+    await reply(web, { kind: "status", slots: { status: "fix_coming" } });
+    expect(posted(web).at(-1)).toBe(`${DISCLOSURE}\nUpdate: the fix is done and will be in an upcoming update of the web app. I'll post here once it's out.`);
+
+    // Filed before the surface was kept on the thread: read from the triage task's form.
+    const older = setup(modeConfig("live"));
+    await triaged(older, "iphone");
+    const saved = record(older);
+    delete saved.triage[0].surface;
+    await reply(older, { kind: "status", slots: { status: "fix_coming" } });
+    expect(posted(older).at(-1)).toContain("an upcoming release of the iPhone app.");
+
+    const none = setup(modeConfig("live"));
+    await triaged(none);
+    await reply(none, { kind: "status", slots: { status: "fix_coming" } });
+    expect(posted(none).at(-1)).toBe(`${DISCLOSURE}\nUpdate: the fix is done and will be in an upcoming release. I'll post here once it's out.`);
+  });
+
+  it("wakes the liaison when the team comments a Verdict line on the triage task, once per comment", async () => {
+    const rig = setup(modeConfig("live", { intakeTeamUserIds: [BRENDAN] }));
+    await triaged(rig, "android");
+    const id = verdict(rig, "Fix coming", REASON);
+    expect(await rig.intake.handleTriageComment("issue-2", id)).toBe(true);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledWith(
+      "issue-1",
+      COMPANY,
+      expect.objectContaining({ idempotencyKey: `discord-intake-verdict:${id}` }),
+    );
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/The team posted a verdict on \[FOG-2\].*read_triage/);
+    expect(await rig.intake.handleTriageComment("issue-2", verdict(rig, "Planned", null, { userId: BRENDAN }, 30))).toBe(true);
+    expect(rig.discord.posts.filter((p) => p.channelId === THREAD)).toHaveLength(0);
+  });
+
+  it("wakes nobody for a comment without a Verdict line, from another author, or on another task", async () => {
+    const rig = setup(modeConfig("live"));
+    await triaged(rig);
+    const chatter = rig.commentAs("issue-2", "Looked into it, still digging.\nPublic reason: not yet", { agentId: SKILLSHOT }, at(1));
+    const engineer = verdict(rig, "Planned", REASON, { agentId: ENGINEER });
+    const user = verdict(rig, "Planned", REASON, { userId: BRENDAN });
+    const onIntake = rig.commentAs("issue-1", "Verdict: Planned", { agentId: SKILLSHOT }, at(2));
+    for (const [issueId, id] of [["issue-2", chatter], ["issue-2", engineer], ["issue-2", user], ["issue-1", onIntake], ["issue-2", "missing"]] as const) {
+      expect(await rig.intake.handleTriageComment(issueId, id)).toBe(false);
+    }
+    expect(await rig.intake.handleTriageComment("issue-2", null)).toBe(false);
+    expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
+  });
+
+  it("neither wakes nor posts while the kill switch is stopped", async () => {
+    const host = buildHost();
+    const killSwitch = await runningSwitch(host);
+    const rig = { ...host, host, intake: makeIntake(host, modeConfig("live"), { killSwitch }) };
+    await triaged(rig, "android");
+    const before = rig.discord.posts.length;
+    await killSwitch.stop(host.ctx, COMPANY, MODERATOR.id);
+    const id = verdict(rig, "Fix coming", REASON);
+    expect(await rig.intake.handleTriageComment("issue-2", id)).toBe(false);
+    expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
+    const result = (await reply(rig, { kind: "status", slots: { status: "fix_coming" } })) as Json;
+    expect(result.error).toBeDefined();
+    expect(rig.discord.posts.length).toBe(before);
   });
 });
 

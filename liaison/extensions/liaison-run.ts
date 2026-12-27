@@ -3,7 +3,20 @@
 // the community Discord plugin's tools, reading the thread document, and the "read up to"
 // cursor that stops wait_for_reply and finish_task from closing over unread or edited messages.
 // The model never passes a task, URL or agent to anything here.
-import { classifyThreadDocument, endRunRefusal, markMessagesRead, type ReadMessages, type ThreadRead } from "./liaison-logic.js";
+import {
+	type ChildIssue,
+	classifyThreadDocument,
+	endRunRefusal,
+	type IssueComment,
+	isTriageTask,
+	markMessagesRead,
+	parseWaitState,
+	type ReadMessages,
+	renderWaitState,
+	type ThreadRead,
+	WAIT_DOC_KEY,
+	type WaitState,
+} from "./liaison-logic.js";
 
 export const PLUGIN = "paperclip-plugin-discord-community";
 const THREAD_DOC_KEY = "discord-thread";
@@ -91,7 +104,49 @@ function readSoFar(run: Run): ReadMessages | null {
  * after read_thread showed the thread in this run: a wake for a message that arrives mid-run
  * is merged into the running run, so nothing else would bring Apron Card back for it.
  */
-export async function refuseIfUnread(run: Run, mode: "wait" | "finish"): Promise<void> {
-	const refusal = endRunRefusal(await readThreadDocument(run), readSoFar(run), mode);
+export async function refuseIfUnread(run: Run, mode: "wait" | "finish"): Promise<ThreadRead> {
+	const doc = await readThreadDocument(run);
+	const refusal = endRunRefusal(doc, readSoFar(run), mode);
 	if (refusal) throw new Error(refusal);
+	return doc;
+}
+
+/** The thread's triage tasks (the plugin's, by originKind) and every comment on them. */
+export async function readTriageTasks(run: Run): Promise<{ tasks: ChildIssue[]; comments: IssueComment[] }> {
+	const list = await fetch(`${run.apiUrl}/api/companies/${run.companyId}/issues?parentIds=${run.taskId}&view=rows`, {
+		headers: run.headers,
+	});
+	if (!list.ok) throw new Error(`Could not read the triage task (HTTP ${list.status}).`);
+	const tasks = ((await list.json()) as ChildIssue[]).filter((child) => isTriageTask(child, run.taskId));
+	const comments: IssueComment[] = [];
+	for (const task of tasks) {
+		const res = await fetch(`${run.apiUrl}/api/issues/${task.id}/comments`, { headers: run.headers });
+		if (!res.ok) throw new Error(`Could not read the triage task (HTTP ${res.status}).`);
+		comments.push(...((await res.json()) as IssueComment[]));
+	}
+	return { tasks, comments };
+}
+
+/** The check-back schedule kept on the run's task, and the revision to update it from. */
+export async function readWaitState(run: Run): Promise<{ state: WaitState | null; revisionId: string | null }> {
+	const res = await fetch(`${run.apiUrl}/api/issues/${run.taskId}/documents/${WAIT_DOC_KEY}`, { headers: run.headers });
+	if (res.status === 404) return { state: null, revisionId: null };
+	if (!res.ok) throw new Error(`Could not read the check-back schedule (HTTP ${res.status}).`);
+	const doc = (await res.json()) as { body?: string | null; latestRevisionId?: string | null };
+	return { state: parseWaitState(doc.body), revisionId: doc.latestRevisionId ?? null };
+}
+
+/** Keep the check-back schedule on the run's task (Paperclip needs the latest revision to update it). */
+export async function writeWaitState(run: Run, state: WaitState, revisionId: string | null): Promise<void> {
+	const res = await fetch(`${run.apiUrl}/api/issues/${run.taskId}/documents/${WAIT_DOC_KEY}`, {
+		method: "PUT",
+		headers: run.headers,
+		body: JSON.stringify({
+			title: "Liaison check-back schedule",
+			format: "markdown",
+			body: renderWaitState(state),
+			...(revisionId ? { baseRevisionId: revisionId } : {}),
+		}),
+	});
+	if (!res.ok) throw new Error(`Could not keep the check-back schedule (HTTP ${res.status}).`);
 }
