@@ -3,15 +3,15 @@ import {
 	BRENDAN_USER_ID,
 	classifyThreadDocument,
 	endRunRefusal,
-	highestMessageNo,
 	type IssueComment,
 	isTriageTask,
+	markMessagesRead,
+	parseThreadMessages,
 	parseVerdict,
 	renderTriage,
 	SKILLSHOT_AGENT_ID,
 	THREAD_DELETED_BODY,
 	triageOutcome,
-	unreadMessageNos,
 } from "./extensions/liaison-logic.js";
 
 // The shape the plugin renders (src/intake-transcript.ts renderTranscriptDocument).
@@ -34,37 +34,60 @@ const THREAD = [
 const withMessages = (...extra: string[]) => [THREAD, ...extra].join("\n\n");
 
 describe("unread messages", () => {
+	const read = markMessagesRead(THREAD, null);
+
 	it("ignores headings forged inside quoted community text", () => {
-		expect(highestMessageNo(THREAD)).toBe(4);
+		expect(parseThreadMessages(THREAD).map((message) => message.no)).toEqual([1, 2, 3, 4]);
 	});
 
-	it("counts only people's messages after the last one read", () => {
+	it("counts only people's messages read_thread hasn't shown", () => {
 		const body = withMessages(
 			"### #5 · moderator (verified by Discord user ID) · **Mod** · Discord user ID 22 · 2026-12-20T11:00:00Z",
 			"> any update?",
 			"### #6 · the bot (our own post) · kind: status · 2026-12-20T11:01:00Z",
 			"### #7 · reporter · community member (unverified) · **Pat** · Discord user ID 11 · 2026-12-20T11:02:00Z",
 		);
-		expect(unreadMessageNos(body, 3)).toEqual([5, 7]);
-		expect(unreadMessageNos(body, 7)).toEqual([]);
+		expect(endRunRefusal({ kind: "thread", body }, read, "wait")).toMatch(/haven't read: #5, #7\./);
+		expect(endRunRefusal({ kind: "thread", body }, markMessagesRead(body, read), "wait")).toBeNull();
 	});
 
 	it("does not count the liaison's own reply posted after the read", () => {
 		const body = withMessages("### #5 · the bot (our own post) · kind: status · 2026-12-20T11:01:00Z");
-		expect(endRunRefusal({ kind: "thread", body }, 4, "finish")).toBeNull();
+		expect(endRunRefusal({ kind: "thread", body }, read, "finish")).toBeNull();
 	});
 
 	it("treats every message from a person as unread when read_thread wasn't called", () => {
-		expect(unreadMessageNos(THREAD, null)).toEqual([1, 3]);
+		expect(endRunRefusal({ kind: "thread", body: THREAD }, null, "finish")).toMatch(/haven't read: #1, #3\./);
 	});
 
 	it("refuses to wait or finish over a message that arrived after the read", () => {
 		const body = withMessages("### #5 · reporter · community member (unverified) · **Pat** · 2026-12-20T11:02:00Z", "> still broken");
 		for (const mode of ["wait", "finish"] as const) {
-			expect(endRunRefusal({ kind: "thread", body }, 4, mode)).toBe(
+			expect(endRunRefusal({ kind: "thread", body }, read, mode)).toBe(
 				"The thread has messages you haven't read: #5. Nothing was changed. Call read_thread and handle them first.",
 			);
 		}
+	});
+
+	it("refuses over a person's edit made after the read, even a second edit of an already edited message", () => {
+		// The plugin replaces an edited message's text in place and adds "· edited" to its heading once.
+		const edited = THREAD.replace("> It's on web", "> It's on web and iPhone").replace(
+			"**Pat** · Discord user ID 11 · 2026-12-20T10:00:00Z",
+			"**Pat** · Discord user ID 11 · 2026-12-20T10:00:00Z · edited",
+		);
+		expect(endRunRefusal({ kind: "thread", body: edited }, read, "finish")).toBe(
+			"Messages were edited since you read them: #1, #3. Nothing was changed. Call read_thread and handle them first.",
+		);
+		expect(endRunRefusal({ kind: "thread", body: edited }, markMessagesRead(edited, read), "finish")).toBeNull();
+	});
+
+	it("names new and edited messages together, and ignores edits to the bot's own posts", () => {
+		const body = withMessages("### #5 · reporter · community member (unverified) · **Pat** · 2026-12-20T11:02:00Z", "> one more thing")
+			.replace("> Scores vanish", "> Scores vanish on the venue board")
+			.replace("> Logged", "> Logged (corrected)");
+		expect(endRunRefusal({ kind: "thread", body }, read, "wait")).toBe(
+			"The thread has messages you haven't read: #5. A message was edited since you read it: #1. Nothing was changed. Call read_thread and handle them first.",
+		);
 	});
 });
 
@@ -76,9 +99,9 @@ describe("thread document state", () => {
 
 	it("lets the run wait but not finish while the thread can't be read", () => {
 		expect(endRunRefusal({ kind: "missing" }, null, "wait")).toBeNull();
-		expect(endRunRefusal({ kind: "unreadable", status: 502 }, 4, "wait")).toBeNull();
+		expect(endRunRefusal({ kind: "unreadable", status: 502 }, {}, "wait")).toBeNull();
 		expect(endRunRefusal({ kind: "missing" }, null, "finish")).toMatch(/not closed. Call wait_for_reply/);
-		expect(endRunRefusal({ kind: "unreadable", status: 502 }, 4, "finish")).toMatch(/HTTP 502.*not closed/);
+		expect(endRunRefusal({ kind: "unreadable", status: 502 }, {}, "finish")).toMatch(/HTTP 502.*not closed/);
 		expect(endRunRefusal({ kind: "deleted" }, null, "finish")).toBeNull();
 	});
 });

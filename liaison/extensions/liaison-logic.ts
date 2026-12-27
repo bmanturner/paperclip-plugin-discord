@@ -16,6 +16,12 @@ export interface ThreadMessage {
 	no: number;
 	/** The bot's own post (one of Apron Card's replies). */
 	bot: boolean;
+	/**
+	 * The message's whole section as rendered: heading, quoted text and attachment line. An
+	 * edit replaces the text in place (same number) and marks the heading "edited" once, so
+	 * only comparing the section catches a second edit.
+	 */
+	section: string;
 }
 
 // Each message starts with a heading the plugin writes, "### #<n> · <who> · ...". Community
@@ -26,29 +32,47 @@ const BOT_LABEL = "the bot (our own post)";
 /** The numbered messages in the thread document, in document order. */
 export function parseThreadMessages(body: string): ThreadMessage[] {
 	const messages: ThreadMessage[] = [];
+	let current: { no: number; bot: boolean; lines: string[] } | null = null;
+	const close = () => {
+		if (current) messages.push({ no: current.no, bot: current.bot, section: current.lines.join("\n").trim() });
+	};
 	for (const line of body.split("\n")) {
 		const match = HEADING.exec(line);
-		if (match) messages.push({ no: Number(match[1]), bot: match[2]!.startsWith(BOT_LABEL) });
+		if (match) {
+			close();
+			current = { no: Number(match[1]), bot: match[2]!.startsWith(BOT_LABEL), lines: [line] };
+		} else {
+			current?.lines.push(line);
+		}
 	}
+	close();
 	return messages;
 }
 
-/** The highest message number in the document, or null when it has none. */
-export function highestMessageNo(body: string): number | null {
-	let highest: number | null = null;
-	for (const { no } of parseThreadMessages(body)) if (highest === null || no > highest) highest = no;
-	return highest;
+/** The people's messages read_thread has shown in this run, by number, as they were then. */
+export type ReadMessages = Record<number, string>;
+
+/** `read` updated with a read_thread result: every person's message in `body`, as shown now. */
+export function markMessagesRead(body: string, read: ReadMessages | null): ReadMessages {
+	const next: ReadMessages = { ...read };
+	for (const message of parseThreadMessages(body)) if (!message.bot) next[message.no] = message.section;
+	return next;
 }
 
 /**
- * Numbers of messages from people (not the bot) after the last one read_thread returned in
- * this run. With no read yet (`readUpTo` null), every message from a person is unread.
+ * People's messages (not the bot's) in `body` that read_thread hasn't shown in this run
+ * (`unread`), or that changed since it did (`edited`). With no read yet, every one is unread.
  */
-export function unreadMessageNos(body: string, readUpTo: number | null): number[] {
-	return parseThreadMessages(body)
-		.filter((message) => !message.bot && message.no > (readUpTo ?? 0))
-		.map((message) => message.no)
-		.sort((a, b) => a - b);
+export function changesSinceRead(body: string, read: ReadMessages | null): { unread: number[]; edited: number[] } {
+	const unread: number[] = [];
+	const edited: number[] = [];
+	for (const message of parseThreadMessages(body)) {
+		if (message.bot) continue;
+		const seen = read?.[message.no];
+		if (seen === undefined) unread.push(message.no);
+		else if (seen !== message.section) edited.push(message.no);
+	}
+	return { unread: unread.sort((a, b) => a - b), edited: edited.sort((a, b) => a - b) };
 }
 
 export type ThreadDocument =
@@ -62,16 +86,19 @@ export type ThreadRead = ThreadDocument | { kind: "unreadable"; status: number }
 
 /**
  * Why wait_for_reply (`wait`) or finish_task (`finish`) must not end the run yet, or null.
- * Both refuse while a person wrote a message read_thread hasn't shown in this run. `finish`
- * also refuses when the thread can't be read, since closing then could bury a live report;
- * waiting keeps the task open, so `wait` goes ahead.
+ * Both refuse while a person wrote or edited a message after read_thread showed the thread
+ * in this run. `finish` also refuses when the thread can't be read, since closing then could
+ * bury a live report; waiting keeps the task open, so `wait` goes ahead.
  */
-export function endRunRefusal(doc: ThreadRead, readUpTo: number | null, mode: "wait" | "finish"): string | null {
+export function endRunRefusal(doc: ThreadRead, read: ReadMessages | null, mode: "wait" | "finish"): string | null {
 	if (doc.kind === "thread") {
-		const unread = unreadMessageNos(doc.body, readUpTo);
-		if (!unread.length) return null;
-		const list = unread.map((no) => `#${no}`).join(", ");
-		return `The thread has messages you haven't read: ${list}. Nothing was changed. Call read_thread and handle them first.`;
+		const { unread, edited } = changesSinceRead(doc.body, read);
+		if (!unread.length && !edited.length) return null;
+		const list = (nos: number[]) => nos.map((no) => `#${no}`).join(", ");
+		const parts: string[] = [];
+		if (unread.length) parts.push(`The thread has messages you haven't read: ${list(unread)}.`);
+		if (edited.length) parts.push(`${edited.length === 1 ? "A message was" : "Messages were"} edited since you read ${edited.length === 1 ? "it" : "them"}: ${list(edited)}.`);
+		return `${parts.join(" ")} Nothing was changed. Call read_thread and handle them first.`;
 	}
 	if (mode === "wait") return null;
 	if (doc.kind === "missing") {

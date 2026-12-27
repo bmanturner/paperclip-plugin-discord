@@ -93,7 +93,9 @@ export class FakeDiscord {
       const thread = this.threads.get(id);
       if (!thread) return respond(404, { message: "Unknown Channel" });
       if (method === "PATCH") Object.assign(thread, body);
-      return respond(200, { ...thread, thread_metadata: { archived: false } });
+      const ids = [id, ...(this.messages.get(id) ?? []).map((m) => m.id), ...this.posts.filter((p) => p.channelId === id).map((p) => p.id)];
+      const last = ids.reduce((a, b) => (BigInt(b) > BigInt(a) ? b : a));
+      return respond(200, { ...thread, last_message_id: last, thread_metadata: { archived: false } });
     }
     return respond(404, { message: `unhandled ${method} ${path}` });
   });

@@ -71,6 +71,7 @@ import {
   type IntakeDraft,
 } from "./intake-drafts.js";
 import {
+  compareSnowflakes,
   escapeMarkdown,
   inboundComment,
   quote,
@@ -131,6 +132,20 @@ const DOC_WRITE_ATTEMPTS = 3;
 const DOC_RETRY_DELAY_MS = 500;
 /** Plugin state listing the threads that got a waking message while the bot was stopped. */
 const OWED_WAKES_KEY = "intake_owed_wakes";
+/** How often owed wakes are retried while the host refuses them (the liaison still paused after a resume). */
+const OWED_RETRY_MS = 10 * 60 * 1000;
+/** Retries in a row before giving up until the next queued wake or /community resume: six hours. */
+const OWED_RETRY_LIMIT = 36;
+
+/** A thread that got a waking message while the bot was stopped, and when (ms). */
+type OwedWake = { threadId: string; since: number };
+
+/**
+ * What one wake attempt did: queued a run; held back by the cooldown (its
+ * timer fires later); not due (nothing to wake, or the day's cap reached);
+ * owed until the bot is running again; or refused by the host.
+ */
+type WakeOutcome = "queued" | "deferred" | "not_due" | "owed" | "refused";
 const REPORT_NOT_WRITTEN =
   "The Reporter's words document could not be written yet; the plugin rewrites it with the thread's next change.";
 
@@ -795,6 +810,12 @@ export class ForumIntake {
   private readonly tagWarnings = new Set<string>();
   /** Wakes held back by the cooldown, one timer per thread. */
   private readonly wakeTimers = new Map<string, NodeJS.Timeout>();
+  /** The retry of owed wakes, while one is scheduled. */
+  private owedTimer: NodeJS.Timeout | null = null;
+  private owedPass: Promise<void> | null = null;
+  private owedRetries = 0;
+  /** False once the owed list was seen empty; true at start, so wakes owed before a restart are still paid. */
+  private mayOweWakes = true;
   /** What the last `checkSetup` found wrong; empty when nothing was, or before the first check. */
   setupProblems: readonly string[] = [];
 
@@ -953,8 +974,11 @@ export class ForumIntake {
 
   // --- Discord → Paperclip ------------------------------------------------
 
-  /** A new forum post files one task (or takes the private route), however often Discord delivers it. */
-  handleThreadCreate(thread: ThreadCreateEvent): Promise<void> {
+  /**
+   * A new forum post files one task (or takes the private route), however often
+   * Discord delivers it. `catchUp` is the catch-up after start (`runCatchUp`).
+   */
+  handleThreadCreate(thread: ThreadCreateEvent, catchUp?: { limiter: PersonLimiter }): Promise<void> {
     // Every THREAD_CREATE is logged on arrival, so the log shows what Discord
     // delivered even when the post is skipped or filing it goes wrong.
     const configuredForumIds = [...this.settings.forums.keys()];
@@ -986,7 +1010,7 @@ export class ForumIntake {
       threadId: thread.id,
       forumId: forum.channelId,
     });
-    const work = this.fileThread(forum, thread).finally(() => this.filing.delete(thread.id));
+    const work = this.fileThread(forum, thread, catchUp).finally(() => this.filing.delete(thread.id));
     this.filing.set(thread.id, work);
     return work;
   }
@@ -996,7 +1020,7 @@ export class ForumIntake {
    * belonged to an intake thread, whether or not it was recorded, so the
    * caller's own routing never sees community chatter.
    */
-  async handleMessage(message: MessageCreateEvent): Promise<boolean> {
+  async handleMessage(message: MessageCreateEvent, catchUp?: { limiter: PersonLimiter }): Promise<boolean> {
     if (!message.guild_id) return false;
     // A reply can arrive while the post is still being filed.
     await this.filing.get(message.channel_id);
@@ -1010,7 +1034,8 @@ export class ForumIntake {
     if (record.state !== "filed" || !record.issueId) return true;
     if (!message.content?.trim() && !message.attachments?.length) return true;
 
-    if (!this.limiter.tryConsume(`reply:${message.author.id}`, this.settings.maxRepliesPerUserPerHour)) {
+    const limiter = catchUp?.limiter ?? this.limiter;
+    if (!limiter.tryConsume(`reply:${message.author.id}`, this.settings.maxRepliesPerUserPerHour)) {
       this.ctx.logger.warn("Discord intake: reply rate limit reached; message not recorded", {
         threadId: record.threadId,
         userId: message.author.id,
@@ -1158,96 +1183,179 @@ export class ForumIntake {
    * Recover what was posted while nothing was listening: every upgrade restarts
    * the worker, and the gateway does not replay a closed session's events.
    *
-   * Lists the server's active threads in the intake forums, newest first, and
-   * - files a post that has no record and is at most a week old through the
-   *   normal filing path (screening, rate limits, dedupe by the task's origin,
-   *   the 👀 pickup, the owner's wake);
-   * - feeds a filed thread's messages newer than the newest one ever stored
-   *   through the normal message path (screening, transcript, task comment,
-   *   capped wake).
-   * It posts nothing of its own and is bounded by `limits`. The caller runs it
-   * as background work (src/host-access.ts). Never throws for one thread.
+   * Two steps. `planCatchUp`, run BEFORE the gateway connects, lists the
+   * server's active threads in the intake forums (newest first, at most
+   * `maxThreads`) and takes each recorded thread's cursor: the newest message
+   * stored, purged or released. Taken then, no live message can move a cursor
+   * past messages still to be read. `runCatchUp`, once connected, takes each
+   * thread as its own unit of background work (src/host-access.ts), so a tool
+   * call waits for at most one thread:
+   * - a post with no record, at most `maxPostAgeMs` old, goes through the
+   *   normal filing path (screening, dedupe by the task's origin, the 👀
+   *   pickup, the owner's wake);
+   * - a filed thread's messages after its cursor go through the normal message
+   *   path (screening, transcript, task comment, capped wake), page by page
+   *   until a short page or `maxMessagesPerThread`. One already recorded live
+   *   is not stored twice.
+   *
+   * The per-person post and reply limits count by when Discord says each post
+   * or message was made, not when the catch-up reaches it: days of backlog are
+   * not a burst, while a real burst is refused just as it would have been
+   * live. Skipping the limits instead would let anyone flood the intake while
+   * the bot is down. A refused post is recorded as rate limited, as live, but
+   * the catch-up never posts the notice: it sends nothing of its own.
    */
-  async catchUp(limits: CatchUpLimits = CATCH_UP_LIMITS): Promise<CatchUpSummary> {
-    const summary: CatchUpSummary = { threads: 0, posts: 0, messages: 0, tooOld: 0, failed: 0 };
+  async planCatchUp(limits: CatchUpLimits = CATCH_UP_LIMITS): Promise<CatchUpPlan | null> {
     if (!this.guildId) {
       this.ctx.logger.warn("Discord intake: no catch-up after start, because defaultGuildId is not set");
-      return summary;
+      return null;
     }
     const listed = await this.discord<{ threads?: ThreadCreateEvent[] }>("GET", `/guilds/${this.guildId}/threads/active`);
     if (!listed.ok) {
       this.ctx.logger.warn("Discord intake: no catch-up after start, because the active threads could not be listed", {
         status: listed.status,
       });
-      return summary;
+      return null;
     }
     const threads = (listed.data?.threads ?? [])
       .filter((thread) => thread.parent_id && this.settings.forums.has(thread.parent_id))
       .sort((a, b) => compareSnowflakes(b.id, a.id))
       .slice(0, limits.maxThreads);
-    const oldest = this.now() - limits.maxPostAgeMs;
+    const plan: CatchUpPlan = { limits, threads: [] };
     for (const thread of threads) {
-      summary.threads += 1;
+      let cursor: string | null = null;
       try {
-        const record = await this.threadRecord(thread.id);
-        if (!record) {
-          if (snowflakeTime(thread.id) < oldest) {
-            summary.tooOld += 1;
-            continue;
-          }
-          await this.handleThreadCreate({ ...thread, guild_id: thread.guild_id ?? this.guildId, newly_created: true });
-          if (await this.threadRecord(thread.id)) summary.posts += 1;
-          continue;
-        }
-        if (record.state === "filed" && record.issueId) {
-          summary.messages += await this.catchUpMessages(record, limits.maxMessagesPerThread);
-        }
+        const transcript = (await this.threadRecord(thread.id)) ? await this.loadTranscript(thread.id) : null;
+        cursor = transcript ? transcriptCursor(thread.id, transcript) : null;
       } catch (error) {
-        summary.failed += 1;
-        this.ctx.logger.warn("Discord intake: the catch-up after start skipped a thread", {
+        this.ctx.logger.warn("Discord intake: the catch-up could not read a thread's stored messages before connecting", {
           threadId: thread.id,
           errorMessage: errorMessage(error),
         });
       }
+      plan.threads.push({ thread, cursor });
+    }
+    return plan;
+  }
+
+  /** Run a plan from `planCatchUp`, one thread per unit of background work. Never throws for one thread. */
+  async runCatchUp(plan: CatchUpPlan): Promise<CatchUpSummary> {
+    const summary: CatchUpSummary = { threads: 0, posts: 0, messages: 0, tooOld: 0, failed: 0 };
+    const limits = new CreationTimeLimiter();
+    const oldest = this.now() - plan.limits.maxPostAgeMs;
+    // Oldest first, so the post limit sees posts in the order they were made.
+    for (const { thread, cursor } of [...plan.threads].reverse()) {
+      summary.threads += 1;
+      await hostAccess.background("the forum intake catch-up", async () => {
+        try {
+          const record = await this.threadRecord(thread.id);
+          if (!record) {
+            if (snowflakeTime(thread.id) < oldest) {
+              summary.tooOld += 1;
+              return;
+            }
+            await this.handleThreadCreate(
+              { ...thread, guild_id: thread.guild_id ?? this.guildId ?? undefined, newly_created: true },
+              { limiter: limits.madeWith(thread.id) },
+            );
+            if (await this.threadRecord(thread.id)) summary.posts += 1;
+            return;
+          }
+          if (record.state === "filed" && record.issueId) {
+            summary.messages += await this.catchUpMessages(record, cursor, plan.limits.maxMessagesPerThread, limits);
+          }
+        } catch (error) {
+          summary.failed += 1;
+          this.ctx.logger.warn("Discord intake: the catch-up after start skipped a thread", {
+            threadId: thread.id,
+            errorMessage: errorMessage(error),
+          });
+        }
+      });
     }
     this.ctx.logger.info(
       `Discord intake: catch-up after start checked ${summary.threads} active thread${summary.threads === 1 ? "" : "s"}: ` +
         `${summary.posts} missed post${summary.posts === 1 ? "" : "s"} picked up, ${summary.messages} missed message${summary.messages === 1 ? "" : "s"} handled, ` +
-        `${summary.tooOld} unrecorded post${summary.tooOld === 1 ? "" : "s"} older than ${Math.round(limits.maxPostAgeMs / DAY_MS)} days left alone, ${summary.failed} failed`,
+        `${summary.tooOld} unrecorded post${summary.tooOld === 1 ? "" : "s"} older than ${Math.round(plan.limits.maxPostAgeMs / DAY_MS)} days left alone, ${summary.failed} failed`,
       { ...summary },
     );
     return summary;
   }
 
-  /** Feed a filed thread's messages newer than the newest one stored through the normal message path. Returns how many. */
-  private async catchUpMessages(record: IntakeThreadRecord, max: number): Promise<number> {
-    const transcript = await this.loadTranscript(record.threadId);
-    if (!transcript) return 0;
-    // The newest message ever stored, even one purged since: a purged message
-    // (a member's deletion request) must not come back from Discord.
-    let after = transcript.seenThrough ?? record.threadId;
-    for (const entry of transcript.entries) if (compareSnowflakes(entry.messageId, after) > 0) after = entry.messageId;
-    const page = await this.discord<MessageCreateEvent[]>(
-      "GET",
-      `/channels/${record.threadId}/messages?after=${after}&limit=${max}`,
-    );
-    if (!page.ok || !Array.isArray(page.data)) {
-      this.ctx.logger.warn("Discord intake: the catch-up after start could not read a thread's newer messages", {
-        threadId: record.threadId,
-        status: page.status,
-      });
-      return 0;
+  /**
+   * Feed a filed thread's messages after `cursor` (or, with none planned, after
+   * the newest one stored) through the normal message path, page by page.
+   * Returns how many people's messages it handed over.
+   */
+  private async catchUpMessages(
+    record: IntakeThreadRecord,
+    cursor: string | null,
+    max: number,
+    limits: CreationTimeLimiter,
+  ): Promise<number> {
+    let after: string;
+    if (cursor) {
+      after = cursor;
+    } else {
+      const transcript = await this.loadTranscript(record.threadId);
+      if (!transcript) return 0;
+      after = transcriptCursor(record.threadId, transcript);
     }
-    const messages = page.data
-      .filter((message) => compareSnowflakes(message.id, after) > 0 && !message.author?.bot)
-      .sort((a, b) => compareSnowflakes(a.id, b.id));
-    for (const message of messages) {
-      await this.handleMessage({ ...message, channel_id: record.threadId, guild_id: record.guildId || this.guildId || undefined });
+    let read = 0;
+    let handled = 0;
+    while (read < max) {
+      const size = Math.min(CATCH_UP_PAGE, max - read);
+      const page: DiscordResult<MessageCreateEvent[]> = await this.discord<MessageCreateEvent[]>(
+        "GET",
+        `/channels/${record.threadId}/messages?after=${after}&limit=${size}`,
+      );
+      if (!page.ok || !Array.isArray(page.data)) {
+        this.ctx.logger.warn("Discord intake: the catch-up after start could not read a thread's newer messages", {
+          threadId: record.threadId,
+          status: page.status,
+        });
+        break;
+      }
+      const from = after;
+      const messages = page.data
+        .filter((message) => compareSnowflakes(message.id, from) > 0)
+        .sort((a, b) => compareSnowflakes(a.id, b.id));
+      for (const message of messages) {
+        if (message.author?.bot) continue;
+        handled += 1;
+        await this.handleMessage(
+          { ...message, channel_id: record.threadId, guild_id: record.guildId || this.guildId || undefined },
+          { limiter: limits.madeWith(message.id) },
+        );
+      }
+      read += messages.length;
+      if (messages.length) after = messages[messages.length - 1]!.id;
+      if (page.data.length < size || !messages.length) break;
     }
-    return messages.length;
+    return handled;
   }
 
-  private async fileThread(forum: IntakeForum, thread: ThreadCreateEvent): Promise<void> {
+  /**
+   * Make the catch-up treat every message up to `latest` as already handled.
+   * For a released thread: what was screened, and whatever was said while it
+   * was paused, must not be screened, alerted or answered again after a
+   * restart.
+   */
+  private async markSeenThrough(threadId: string, latest: string | null | undefined): Promise<void> {
+    if (!latest) return;
+    await this.serial(threadId, async () => {
+      const transcript = await this.loadTranscript(threadId);
+      if (!transcript || (transcript.seenThrough && compareSnowflakes(latest, transcript.seenThrough) <= 0)) return;
+      transcript.seenThrough = latest;
+      await this.ctx.state.set(this.scope(transcriptKey(threadId)), transcript);
+    });
+  }
+
+  private async fileThread(
+    forum: IntakeForum,
+    thread: ThreadCreateEvent,
+    catchUp?: { limiter: PersonLimiter },
+  ): Promise<void> {
     if (await this.threadRecord(thread.id)) return;
     const guildId = thread.guild_id ?? "";
 
@@ -1281,14 +1389,17 @@ export class ForumIntake {
     }
     const reporterId = starter?.author.id ?? thread.owner_id ?? null;
 
-    if (reporterId && !this.limiter.tryConsume(`post:${reporterId}`, this.settings.maxPostsPerUserPerHour)) {
+    const limiter = catchUp?.limiter ?? this.limiter;
+    if (reporterId && !limiter.tryConsume(`post:${reporterId}`, this.settings.maxPostsPerUserPerHour)) {
       const record = this.newRecord(forum, thread.id, guildId, "rate_limited", null, reporterId);
       await this.saveRecord(record);
       this.ctx.logger.warn("Discord intake: post rate limit reached; no task filed", {
         threadId: thread.id,
         userId: reporterId,
+        catchUp: Boolean(catchUp),
       });
-      if (forum.publicReplyMode === "templates" || forum.publicReplyMode === "live") {
+      // The catch-up sends nothing of its own; a notice hours late would only confuse.
+      if (!catchUp && (forum.publicReplyMode === "templates" || forum.publicReplyMode === "live")) {
         await this.postInThread(
           record,
           null,
@@ -2157,7 +2268,7 @@ export class ForumIntake {
     const first = await this.loadDraft(parsed.draftId);
     if (!first) return ephemeral("This draft is no longer stored.");
 
-    // A decision wakes the liaison once the thread's queue is free, so it sees the outcome.
+    // A decision wakes the liaison so it sees the outcome: after the answer, so Discord's 3 s window holds only the decision.
     let decided = false;
     const response = await this.serial(first.threadId, async () => {
       const draft = await this.loadDraft(parsed.draftId);
@@ -2231,7 +2342,16 @@ export class ForumIntake {
       const outcome = `Sent. Approved by Discord user ID ${userId}.${result.tagError ? ` ${result.tagError}` : ""}`;
       return this.updateStaffMessage(decidedDraftMessage(draft, link, outcome));
     });
-    if (decided) await this.maybeWake(first.threadId, `discord-intake-draft:${first.id}`);
+    if (decided) {
+      void hostAccess
+        .background("a draft decision wake", () => this.maybeWake(first.threadId, `discord-intake-draft:${first.id}`))
+        .catch((error) => {
+          this.ctx.logger.error("Discord intake: the wake after a draft decision failed", {
+            threadId: first.threadId,
+            errorMessage: errorMessage(error),
+          });
+        });
+    }
     return response;
   }
 
@@ -2349,21 +2469,21 @@ export class ForumIntake {
     return { content: written ? filed : `${filed} ${REPORT_NOT_WRITTEN}` };
   }
 
-  /** The reporter's later messages, added to the thread's triage task, whose owner is woken to read them. */
+  /**
+   * The reporter's later messages, added to the thread's triage task, whose
+   * owner is woken to read them. The comment names only the message numbers:
+   * anything describing their words could not be purged from it.
+   */
   private async triageFollowUp(
     record: IntakeThreadRecord & { issueId: string },
     triage: TriageLink,
-    input: { summary?: unknown; quote?: unknown },
+    input: { quote?: unknown },
   ): Promise<ToolResult> {
     const name = triage.identifier ?? triage.issueId;
     if (input.quote === undefined || input.quote === null || (Array.isArray(input.quote) && input.quote.length === 0)) {
       return {
         error: `The triage task ${name} is already filed. To add the reporter's new details to it, pass quote with their message numbers from the Discord thread document. Nothing changed.`,
       };
-    }
-    const summary = input.summary === undefined || input.summary === null ? "" : triageSummary(input.summary);
-    if (summary === null) {
-      return { error: `summary must be your own one-line description of what is new, 3-${SUMMARY_LIMIT} characters. Nothing changed.` };
     }
     const transcript = (await this.loadTranscript(record.threadId)) ?? emptyTranscript(record.threadId);
     const quoted = quotedMessages(input.quote, transcript);
@@ -2382,7 +2502,7 @@ export class ForumIntake {
     });
     await this.note(
       triage.issueId,
-      `The reporter added details: ${addedList}. They are quoted in the **Reporter's words** document.${summary ? `\n\nThe liaison's summary: ${escapeMarkdown(summary)}` : ""}`,
+      `The reporter added details: ${addedList}. They are quoted in the **Reporter's words** document.`,
     );
     const woke = await this.wakeIssue(triage.issueId, `discord-intake-triage-follow-up:${triage.issueId}:${added.join("-")}`);
     const head = woke.queued
@@ -2482,7 +2602,17 @@ export class ForumIntake {
     if (record.state !== "paused") return "That thread isn't paused.";
     const forum = this.settings.forums.get(record.forumId);
     if (!forum) return "That thread's forum is no longer configured for intake.";
+    // Everything said up to now is settled: the catch-up after a restart must not
+    // screen, alert on or answer it again (markSeenThrough).
+    const thread = await discordRequest<{ name?: string; last_message_id?: string | null }>(
+      this.ctx,
+      this.token,
+      "GET",
+      `/channels/${threadId}`,
+    );
+    if (!thread.ok) return "Could not read the thread from Discord, so it was not released. Nothing changed.";
     if (record.issueId) {
+      await this.markSeenThrough(threadId, thread.data?.last_message_id);
       record.state = "filed";
       record.pausedFor = null;
       await this.saveRecord(record);
@@ -2490,7 +2620,6 @@ export class ForumIntake {
       return "Released: the bot records this thread's messages again, and the liaison can reply.";
     }
     const starter = await this.fetchStarterMessage(threadId);
-    const thread = await discordRequest<{ name?: string }>(this.ctx, this.token, "GET", `/channels/${threadId}`);
     const filed = await this.fileTask(
       forum,
       threadId,
@@ -2501,6 +2630,7 @@ export class ForumIntake {
       record,
     );
     if (!filed) return "The thread could not be filed as a task; check the plugin logs.";
+    await this.markSeenThrough(threadId, thread.data?.last_message_id);
     return `Released: filed as a normal report${filed.identifier ? ` (${filed.identifier} in Paperclip)` : ""}.`;
   }
 
@@ -2679,24 +2809,24 @@ export class ForumIntake {
    * escalated and deleted threads wake nobody. Only a wake the host queued
    * counts toward the cooldown and the daily cap.
    */
-  private maybeWake(threadId: string, idempotencyKey: string): Promise<void> {
+  private maybeWake(threadId: string, idempotencyKey: string): Promise<WakeOutcome> {
     return this.serialOn(this.wakeQueues, threadId, () => this.maybeWakeNow(threadId, idempotencyKey));
   }
 
-  private async maybeWakeNow(threadId: string, idempotencyKey: string): Promise<void> {
+  private async maybeWakeNow(threadId: string, idempotencyKey: string): Promise<WakeOutcome> {
     const record = await this.threadRecord(threadId);
-    if (!record?.issueId || record.state !== "filed" || record.escalated) return;
+    if (!record?.issueId || record.state !== "filed" || record.escalated) return "not_due";
     // A stopped bot's liaison is paused, so the wake waits for /community resume.
     if (this.killSwitch && this.killSwitch.current !== "running") {
       await this.oweWake(threadId);
-      return;
+      return "owed";
     }
     const now = this.now();
     const day = utcDay(now);
     const wakes = record.wakes?.day === day ? { ...record.wakes } : { lastAt: record.wakes?.lastAt ?? null, day, count: 0 };
     if (this.settings.maxWakesPerThreadPerDay > 0 && wakes.count >= this.settings.maxWakesPerThreadPerDay) {
       this.ctx.logger.info("Discord intake: daily wake cap reached for a thread", { threadId });
-      return;
+      return "not_due";
     }
     const wait = wakes.lastAt === null ? 0 : wakes.lastAt + this.settings.wakeCooldownMs - now;
     if (wait > 0) {
@@ -2713,41 +2843,104 @@ export class ForumIntake {
         timer.unref?.();
         this.wakeTimers.set(threadId, timer);
       }
-      return;
+      return "deferred";
     }
-    if (!(await this.wakeIssue(record.issueId, idempotencyKey)).queued) return;
+    if (!(await this.wakeIssue(record.issueId, idempotencyKey)).queued) return "refused";
     wakes.lastAt = now;
     wakes.count += 1;
     record.wakes = wakes;
     await this.saveRecord(record);
+    // Paperclip ran a wake, so the liaison may be back: pay what was owed from a stop.
+    if (this.mayOweWakes) {
+      // Now, not at the next timed retry.
+      clearTimeout(this.owedTimer ?? undefined);
+      this.owedTimer = null;
+      this.owedRetries = 0;
+      this.scheduleOwedWakes(0);
+    }
+    return "queued";
   }
 
-  /** Remember a thread that got a waking message while the bot was stopped. */
+  /** Remember a thread that got a waking message while the bot was stopped, with when. */
   private oweWake(threadId: string): Promise<void> {
     return this.serialOn(this.wakeQueues, OWED_WAKES_KEY, async () => {
-      const owed = ((await this.ctx.state.get(this.scope(OWED_WAKES_KEY))) as string[] | null) ?? [];
-      if (!owed.includes(threadId)) await this.ctx.state.set(this.scope(OWED_WAKES_KEY), [...owed, threadId]);
+      const owed = await this.owedWakes();
+      this.mayOweWakes = true;
+      if (owed.some((debt) => debt.threadId === threadId)) return;
+      await this.ctx.state.set(this.scope(OWED_WAKES_KEY), [...owed, { threadId, since: this.now() }]);
     });
+  }
+
+  private async owedWakes(): Promise<OwedWake[]> {
+    return ((await this.ctx.state.get(this.scope(OWED_WAKES_KEY))) as OwedWake[] | null) ?? [];
   }
 
   /**
    * After /community resume: wake each thread that got a waking message while
    * the bot was stopped, once, within the usual cooldown and daily cap. Only
    * asks the host for wakes, never Discord. Never throws.
+   *
+   * Resume leaves the liaison paused until a person resumes it in Paperclip,
+   * and the host refuses to wake a paused agent. So a thread stays owed until
+   * its wake is queued: the rest are retried every OWED_RETRY_MS, up to
+   * OWED_RETRY_LIMIT times, and again whenever any intake wake is queued.
    */
   async wakeOwedThreads(): Promise<void> {
+    this.owedRetries = 0;
+    await this.payOwedWakes();
+  }
+
+  /** One pass at a time: a pass asked for while one runs joins it, so no thread is woken twice. */
+  private payOwedWakes(): Promise<void> {
+    this.owedPass ??= this.payOwedWakesNow().finally(() => {
+      this.owedPass = null;
+    });
+    return this.owedPass;
+  }
+
+  private async payOwedWakesNow(): Promise<void> {
     try {
-      const owed = await this.serialOn(this.wakeQueues, OWED_WAKES_KEY, async () => {
-        const list = ((await this.ctx.state.get(this.scope(OWED_WAKES_KEY))) as string[] | null) ?? [];
-        if (list.length) await this.ctx.state.delete(this.scope(OWED_WAKES_KEY));
-        return list;
+      if (this.killSwitch && this.killSwitch.current !== "running") return;
+      const owed = await this.serialOn(this.wakeQueues, OWED_WAKES_KEY, () => this.owedWakes());
+      const paid = new Set<string>();
+      for (const debt of owed) {
+        // A wake queued after the message arrived already covers it.
+        const lastAt = (await this.threadRecord(debt.threadId))?.wakes?.lastAt ?? null;
+        if (lastAt !== null && lastAt > debt.since) {
+          paid.add(debt.threadId);
+          continue;
+        }
+        const outcome = await this.maybeWake(debt.threadId, `discord-intake-owed:${debt.threadId}:${this.now()}`);
+        if (outcome === "queued" || outcome === "not_due") paid.add(debt.threadId);
+      }
+      const left = await this.serialOn(this.wakeQueues, OWED_WAKES_KEY, async () => {
+        const rest = (await this.owedWakes()).filter((debt) => !paid.has(debt.threadId));
+        if (rest.length) await this.ctx.state.set(this.scope(OWED_WAKES_KEY), rest);
+        else await this.ctx.state.delete(this.scope(OWED_WAKES_KEY));
+        this.mayOweWakes = rest.length > 0;
+        return rest.length;
       });
-      for (const threadId of owed) await this.maybeWake(threadId, `discord-intake-resume:${threadId}:${this.now()}`);
+      if (left) this.scheduleOwedWakes(OWED_RETRY_MS);
     } catch (error) {
       this.ctx.logger.error("Discord intake: could not wake the threads that got messages while the bot was stopped", {
         errorMessage: errorMessage(error),
       });
     }
+  }
+
+  /** Try the owed wakes again later, as background work, at most OWED_RETRY_LIMIT times in a row. */
+  private scheduleOwedWakes(delayMs: number): void {
+    if (this.owedTimer) return;
+    if (this.owedRetries >= OWED_RETRY_LIMIT) {
+      this.ctx.logger.warn("Discord intake: stopped retrying the wakes owed from a stop; the next queued wake or /community resume tries again");
+      return;
+    }
+    this.owedRetries += 1;
+    this.owedTimer = setTimeout(() => {
+      this.owedTimer = null;
+      void hostAccess.background("owed wakes", () => this.payOwedWakes());
+    }, delayMs);
+    this.owedTimer.unref?.();
   }
 
   private clearWakeTimer(threadId: string): void {
@@ -3108,10 +3301,29 @@ function triageDescription(input: {
 export interface CatchUpLimits {
   /** Newest active intake threads looked at. */
   maxThreads: number;
-  /** Newer messages read per filed thread. */
+  /** Newer messages read per filed thread, over every page. */
   maxMessagesPerThread: number;
   /** An unrecorded post older than this is left alone. */
   maxPostAgeMs: number;
+}
+
+/** What the catch-up will look at, taken before the gateway connects. */
+export interface CatchUpPlan {
+  limits: CatchUpLimits;
+  threads: Array<{
+    thread: ThreadCreateEvent;
+    /**
+     * The newest message stored for the thread when the plan was taken, or
+     * null when it had no transcript. A live message recorded afterwards
+     * cannot move it past messages the catch-up still has to read.
+     */
+    cursor: string | null;
+  }>;
+}
+
+/** The per-person post and reply limits, as the filing and message paths apply them. */
+interface PersonLimiter {
+  tryConsume(key: string, limit: number): boolean;
 }
 
 export interface CatchUpSummary {
@@ -3125,7 +3337,9 @@ export interface CatchUpSummary {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-export const CATCH_UP_LIMITS: CatchUpLimits = { maxThreads: 50, maxMessagesPerThread: 25, maxPostAgeMs: 7 * DAY_MS };
+export const CATCH_UP_LIMITS: CatchUpLimits = { maxThreads: 50, maxMessagesPerThread: 200, maxPostAgeMs: 7 * DAY_MS };
+/** Discord's largest page of messages. */
+const CATCH_UP_PAGE = 100;
 const DISCORD_EPOCH_MS = 1_420_070_400_000n;
 
 /** When Discord made the object with this snowflake id (epoch ms). */
@@ -3133,11 +3347,34 @@ function snowflakeTime(id: string): number {
   return Number((BigInt(id) >> 22n) + DISCORD_EPOCH_MS);
 }
 
-/** Order two snowflake ids by age: negative when `a` is older. */
-function compareSnowflakes(a: string, b: string): number {
-  const x = BigInt(a);
-  const y = BigInt(b);
-  return x < y ? -1 : x > y ? 1 : 0;
+/**
+ * The per-person post and reply limits for the catch-up, counted by when
+ * Discord says each post or message was made: the hour before it, as live.
+ */
+class CreationTimeLimiter {
+  private readonly made = new Map<string, number[]>();
+
+  /** The limiter for one post or message, by its snowflake id. */
+  madeWith(id: string): PersonLimiter {
+    const at = snowflakeTime(id);
+    return {
+      tryConsume: (key, limit) => {
+        if (limit <= 0) return true;
+        const times = this.made.get(key) ?? [];
+        if (times.filter((t) => t > at - HOUR_MS && t <= at).length >= limit) return false;
+        times.push(at);
+        this.made.set(key, times);
+        return true;
+      },
+    };
+  }
+}
+
+/** The newest of a transcript's stored, purged or released messages, and the post itself. */
+function transcriptCursor(threadId: string, transcript: Transcript): string {
+  let cursor = transcript.seenThrough && compareSnowflakes(transcript.seenThrough, threadId) > 0 ? transcript.seenThrough : threadId;
+  for (const entry of transcript.entries) if (compareSnowflakes(entry.messageId, cursor) > 0) cursor = entry.messageId;
+  return cursor;
 }
 
 function threadKey(threadId: string): string {

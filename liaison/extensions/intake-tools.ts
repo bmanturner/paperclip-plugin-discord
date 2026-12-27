@@ -148,7 +148,7 @@ export default function intakeTools(pi: ExtensionAPI) {
 		name: "wait_for_reply",
 		label: "Wait for an update",
 		description:
-			"End this run with your task kept open, waiting for the reporter or the team. You're woken when the reporter or a moderator writes in the thread, and the system checks back after the hours you set so you can look at read_triage. Call it last, when the thread isn't finished. Use finish_task instead when it is. It refuses while the thread has messages you haven't read.",
+			"End this run with your task kept open, waiting for the reporter or the team. You're woken when the reporter or a moderator writes in the thread, and the system checks back after the hours you set so you can look at read_triage. Call it last, when the thread isn't finished. Use finish_task instead when it is. It refuses while the thread has messages you haven't read, or ones edited since you read them.",
 		parameters: z
 			.object({
 				hours: z.number().int().min(1).max(168).optional().describe("When to check back if nothing happens first (default 24)"),

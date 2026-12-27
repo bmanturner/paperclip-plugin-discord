@@ -190,6 +190,8 @@ function buildHost() {
   const issues: Json[] = [];
   const comments: Array<{ issueId: string; body: string }> = [];
   const updates: Array<{ issueId: string; patch: Json }> = [];
+  /** Agents paused in Paperclip; the host refuses to wake them. */
+  const paused = new Set<string>();
   const docs = new Map<string, { issueId: string; key: string; title: string; body: string; revision: number }>();
   /** Every stored revision of every live document. */
   const revisions: Array<{ issueId: string; key: string; body: string; revision: number }> = [];
@@ -215,7 +217,10 @@ function buildHost() {
         { id: ENGINEER, name: "Engineer", urlKey: "engineer", status: "idle" },
         { id: LIAISON, name: "Apron Card", urlKey: "apron-card", status: "idle" },
       ]),
-      pause: vi.fn(async () => ({})),
+      pause: vi.fn(async (agentId: string) => {
+        paused.add(agentId);
+        return {};
+      }),
     },
     issues: {
       create: vi.fn(async (input: Json) => {
@@ -244,11 +249,12 @@ function buildHost() {
         comments.push({ issueId, body });
         return { id: `c-${comments.length}`, issueId, body };
       }),
-      // Refuses as the host does: no assignee, or a status nobody can be woken in.
+      // Refuses as the host does: no assignee, a status nobody can be woken in, or a paused agent.
       requestWakeup: vi.fn(async (issueId: string) => {
         const issue = issues.find((i) => i.id === issueId);
         if (!issue?.assigneeAgentId) throw new Error("Issue has no assigned agent to wake");
         if (["backlog", "done", "cancelled"].includes(issue.status)) throw new Error(`Issue is not wakeable in status: ${issue.status}`);
+        if (paused.has(issue.assigneeAgentId)) throw new Error("Agent is paused");
         return { queued: true, runId: `run-${issueId}` };
       }),
       documents: {
@@ -289,6 +295,7 @@ function buildHost() {
     issues,
     comments,
     updates,
+    paused,
     docs,
     revisions,
     doc: (issueId: string, key = "discord-thread") => docs.get(`${issueId}/${key}`)?.body ?? null,
@@ -796,7 +803,7 @@ describe("waking the liaison", () => {
     expect(rig.commentsOn("issue-1").at(-1)).toMatch(/Message #2 was edited/);
   });
 
-  it("records messages while the bot is stopped and wakes each such thread once on resume", async () => {
+  it("records messages while the bot is stopped and wakes each such thread once the liaison can run again", async () => {
     const rig = setup(modeConfig("live"));
     const killSwitch = await runningSwitch(rig);
     const intake = makeIntake(rig.host, modeConfig("live"), { killSwitch });
@@ -806,7 +813,9 @@ describe("waking the liaison", () => {
     await intake.handleThreadCreate(rig.discord.newPost("500000000000000003"));
     expect(wake).toHaveBeenCalledTimes(3);
 
+    // /community stop also pauses the liaison in Paperclip.
     await killSwitch.stop(rig.ctx, COMPANY, MODERATOR.id);
+    await rig.ctx.agents.pause(LIAISON, COMPANY);
     await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
     const said = (content: string, author: Json, threadId: string) =>
       intake.handleMessage({ id: snowflake("4000000000"), channel_id: threadId, guild_id: GUILD, type: 0, content, author } as MessageCreateEvent);
@@ -819,11 +828,23 @@ describe("waking the liaison", () => {
     expect(rig.doc("issue-2")).toContain("me too");
     expect(wake).toHaveBeenCalledTimes(3);
 
+    // Resume leaves the liaison paused, so the host refuses the wakes: they stay owed.
     await killSwitch.resume(rig.ctx, COMPANY, MODERATOR.id);
     await intake.wakeOwedThreads();
-    expect(wake.mock.calls.slice(3).map((call: unknown[]) => call[0])).toEqual(["issue-1", "issue-2"]);
-    await intake.wakeOwedThreads();
     expect(wake).toHaveBeenCalledTimes(5);
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+    expect(wake).toHaveBeenCalledTimes(7);
+    expect(rig.state.get(`company:${COMPANY}:intake_owed_wakes`)).toHaveLength(2);
+
+    // A person resumes the liaison in Paperclip; the next retry wakes each thread once.
+    rig.paused.delete(LIAISON);
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+    expect(wake).toHaveBeenCalledTimes(9);
+    expect(wake.mock.calls.slice(7).map((call: unknown[]) => call[0])).toEqual(["issue-1", "issue-2"]);
+    expect(rig.state.has(`company:${COMPANY}:intake_owed_wakes`)).toBe(false);
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    await intake.wakeOwedThreads();
+    expect(wake).toHaveBeenCalledTimes(9);
   });
 
   it("wakes nobody for a paused thread, and tells the liaison to finish", async () => {
@@ -1427,6 +1448,11 @@ describe("draft buttons", () => {
     expect(modal.type).toBe(9);
     expect(drafts(rig)[0]!.status).toBe("pending");
     rig.ctx.issues.requestWakeup.mockClear();
+    // The host takes its time with the wake; the button is answered without waiting for it.
+    let finishWake!: () => void;
+    rig.ctx.issues.requestWakeup.mockImplementationOnce(
+      () => new Promise((resolve) => (finishWake = () => resolve({ queued: true, runId: "run-1" }))),
+    );
 
     const response = await rejectLatestDraft(rig, "Too blunt; say we'll look again next season.");
     expect(response.data.content).toMatch(/Rejected by Discord user ID/);
@@ -1434,8 +1460,9 @@ describe("draft buttons", () => {
     expect((await click(rig, ids.Send!)).data.content).toMatch(/already rejected/);
     expect(rig.discord.postsIn(THREAD)).toEqual([]);
     expect(rig.commentsOn("issue-1").at(-1)).toMatch(/rejected the draft wont_do reply.*\n\n> Too blunt; say we'll look again next season\./s);
-    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1));
     expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledWith("issue-1", COMPANY, expect.anything());
+    finishWake();
   });
 
   it("allows one waiting draft per thread, and a new one once staff decide", async () => {
@@ -1449,7 +1476,7 @@ describe("draft buttons", () => {
     rig.ctx.issues.requestWakeup.mockClear();
     expect((await click(rig, ids.Send!)).data.content).toMatch(/^Sent\./m);
     // The liaison is woken to see the outcome.
-    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1));
     const third = (await reply(rig, { kind: "apology", text: "Sorry about that." })) as Json;
     expect(third.content).toBe(
       "Queued for approval in the staff channel. A person approves the exact text before anything reaches the thread; you'll see the outcome on FOG-1.\nText drafted:\nSorry about that.",
@@ -1712,15 +1739,16 @@ describe("triage form", () => {
     const missing = (await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1" })) as Json;
     expect(missing.error).toMatch(/already filed.*pass quote with their message numbers/);
 
-    const result = (await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", quote: [2, 3], summary: "Also on iPad and web" })) as Json;
+    const result = (await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", quote: [2, 3], summary: "iPad crash since 1.4.3 too" })) as Json;
     expect(result).toEqual({ content: "Added messages #2, #3 to FOG-2 and woke its owner." });
     const report = rig.doc("issue-2", "discord-report")!;
     expect(report).toContain("The app crashes when I open settings.");
     expect(report).toContain("It also happens on my iPad since 1.4.3");
     expect(report).toContain("and on the web app");
     const comment = rig.commentsOn("issue-2").at(-1)!;
-    expect(comment).toMatch(/^The reporter added details: #2, #3\./);
-    expect(comment).toContain("Also on iPad and web");
+    // Only the numbers: a comment can't be purged, so nothing describing their words goes in one.
+    expect(comment).toBe("The reporter added details: #2, #3. They are quoted in the **Reporter's words** document.");
+    expect(rig.paperclipText()).not.toMatch(/iPad crash/);
     expect(rig.paperclipText()).not.toMatch(/iPad since|web app/);
     expect(triage.status).toBe("todo");
     expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledWith("issue-2", COMPANY, expect.anything());

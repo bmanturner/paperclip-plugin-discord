@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PluginContext } from "@paperclipai/plugin-sdk";
-import { HostAccess, withHostAccess } from "../src/host-access.js";
+import { HostAccess, hostAccess, withHostAccess } from "../src/host-access.js";
 import { fakeInvocationHost } from "./host-fidelity.js";
 import { buildHost, LIAISON, makeIntake, type Host } from "./intake-rig.js";
 
@@ -114,7 +114,8 @@ describe("forum intake behind the gate, on a host that enforces invocation scope
   beforeEach(() => {
     rig = buildHost();
     host = fakeInvocationHost();
-    access = new HostAccess();
+    // The worker's own gate: the intake also starts background work through it (deferred and owed wakes).
+    access = hostAccess;
     ctx = withHostAccess(host.scope(rig.ctx) as unknown as PluginContext, access);
     vi.stubGlobal("fetch", rig.discord.fetch);
   });

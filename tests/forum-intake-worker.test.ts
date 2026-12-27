@@ -186,6 +186,8 @@ function buildHost(config: Record<string, unknown> = storedConfig()) {
   let documentRevision = 0;
   let issueCount = 0;
   const issues: Array<Record<string, unknown>> = [];
+  /** Agents paused in Paperclip. */
+  const paused = new Set<string>();
   const discord = fakeDiscord();
   /** Replaces the kill switch's saved-state read when set. */
   const killSwitchRead: { hook: (() => Promise<unknown>) | null } = { hook: null };
@@ -224,7 +226,10 @@ function buildHost(config: Record<string, unknown> = storedConfig()) {
         { id: "agent-1", name: "Skillshot", urlKey: "skillshot", status: "idle" },
         { id: "agent-2", name: "Apron Card", urlKey: "apron-card", status: "idle" },
       ]),
-      pause: vi.fn(async (id: string) => ({ id, status: "paused" })),
+      pause: vi.fn(async (id: string) => {
+        paused.add(id);
+        return { id, status: "paused" };
+      }),
     },
     issues: {
       list: vi.fn(async () => []),
@@ -241,7 +246,12 @@ function buildHost(config: Record<string, unknown> = storedConfig()) {
       update: vi.fn(async (id: string, patch: Record<string, unknown>) => ({ id, ...patch })),
       listComments: vi.fn(async () => []),
       createComment: vi.fn(async () => ({ id: "c" })),
-      requestWakeup: vi.fn(async () => ({ queued: true })),
+      // The host refuses to wake a paused agent.
+      requestWakeup: vi.fn(async (issueId: string) => {
+        const assignee = issues.find((issue) => issue.id === issueId)?.assigneeAgentId;
+        if (typeof assignee === "string" && paused.has(assignee)) throw new Error("Agent is paused");
+        return { queued: true };
+      }),
       documents: {
         get: vi.fn(async (issueId: string, key: string) => {
           const doc = documents.get(`${issueId}:${key}`);
@@ -272,6 +282,7 @@ function buildHost(config: Record<string, unknown> = storedConfig()) {
     fake,
     discord,
     documents,
+    paused,
     killSwitchRead,
     async emit(name: string, event: Record<string, unknown>) {
       for (const handler of eventHandlers.get(name) ?? []) {
@@ -432,19 +443,32 @@ describe("forum intake in the worker", () => {
     );
   });
 
-  it("wakes the liaison on /community resume for a reporter who wrote while the bot was stopped", async () => {
+  it("keeps a wake owed from a stop until the liaison can run again, then wakes that thread", async () => {
     const { host, gw } = await startCommunity(communityConfig({ intakeWakeCooldownMinutes: 0 }));
     await gw.options.onThreadCreate(newPost(THREAD));
+    await gw.options.onThreadCreate(newPost(THREAD_2));
     await gw.onInteraction(community("stop"));
+    expect(host.paused.has("agent-2")).toBe(true);
     host.fake.issues.requestWakeup.mockClear();
     await gw.onMessage(threadMessage("600000000000000020", THREAD, "any news?"));
     expect(host.documents.get("issue-1:discord-thread")?.body).toContain("any news?");
     expect(host.fake.issues.requestWakeup).not.toHaveBeenCalled();
 
+    // Resume lifts the block, but the liaison stays paused: the host refuses the wake and it stays owed.
     const resumed = (await gw.onInteraction(community("resume"))) as InteractionReply;
     expect(resumed.data?.content).toContain("can send again");
-    await vi.waitFor(() => expect(host.fake.issues.requestWakeup).toHaveBeenCalledTimes(1));
-    expect(host.fake.issues.requestWakeup).toHaveBeenCalledWith("issue-1", COMPANY, expect.anything());
+    const wake = host.fake.issues.requestWakeup;
+    await vi.waitFor(() => expect(wake).toHaveBeenCalled());
+    for (const result of wake.mock.results) await expect(result.value).rejects.toThrow("Agent is paused");
+    expect(wake.mock.calls.every((call: unknown[]) => call[0] === "issue-1")).toBe(true);
+
+    // A person resumes the liaison; the next wake Paperclip queues (another thread's reporter) pays the owed one.
+    host.paused.delete("agent-2");
+    const refused = wake.mock.calls.length;
+    await gw.onMessage(threadMessage("600000000000000021", THREAD_2, "hello"));
+    await vi.waitFor(() => expect(wake.mock.calls.slice(refused).map((call: unknown[]) => call[0])).toEqual(["issue-2", "issue-1"]));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(wake).toHaveBeenCalledTimes(refused + 2);
   });
 
   it("still finds a task's thread after the worker restarts", async () => {

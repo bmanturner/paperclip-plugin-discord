@@ -53,14 +53,14 @@ export const INTAKE_TRIAGE_TOOL = {
   name: "discord_intake_triage",
   displayName: "File Discord Intake Triage Task",
   description:
-    "The community liaison's triage form: files the owner agent's triage task for an intake thread, once per thread. Write the summary and details in your own words; the plugin quotes the reporter's exact words (the message numbers you pick) in a labelled document, and attachments stay in Discord for people only. Once the triage task exists, call it again with quote (the reporter's new message numbers) to add their new details to that task and wake its owner; summary is then optional and the other fields are ignored.",
+    "The community liaison's triage form: files the owner agent's triage task for an intake thread, once per thread. Write the summary and details in your own words; the plugin quotes the reporter's exact words (the message numbers you pick) in a labelled document, and attachments stay in Discord for people only. Once the triage task exists, call it again with quote (the reporter's new message numbers) to add their new details to that task and wake its owner; every other field is then ignored.",
   parametersSchema: {
     type: "object",
     properties: {
       task: { type: "string", description: "The intake task's identifier (e.g. FOG-123) or ID" },
       summary: {
         type: "string",
-        description: "One line in your own words, 3-120 characters. Required the first time (it becomes the task title); optional on a follow-up",
+        description: "One line in your own words, 3-120 characters. Required the first time (it becomes the task title); ignored on a follow-up",
       },
       surface: { type: "string", enum: [...Object.keys(SURFACES), "unknown"] },
       severity: { type: "string", enum: ["blocker", "major", "minor", "cosmetic", "unknown"], description: "Bugs only: your estimate" },

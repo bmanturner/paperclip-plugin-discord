@@ -1,9 +1,9 @@
 // What Apron Card's three extension files share at run time: the run's own task (from the
 // environment Paperclip sets for the run, checked to be assigned to this agent), calls to
 // the community Discord plugin's tools, reading the thread document, and the "read up to"
-// cursor that stops wait_for_reply and finish_task from closing over unread messages.
+// cursor that stops wait_for_reply and finish_task from closing over unread or edited messages.
 // The model never passes a task, URL or agent to anything here.
-import { classifyThreadDocument, endRunRefusal, highestMessageNo, type ThreadRead } from "./liaison-logic.js";
+import { classifyThreadDocument, endRunRefusal, markMessagesRead, type ReadMessages, type ThreadRead } from "./liaison-logic.js";
 
 export const PLUGIN = "paperclip-plugin-discord-community";
 const THREAD_DOC_KEY = "discord-thread";
@@ -69,31 +69,29 @@ export async function readThreadDocument(run: Run): Promise<ThreadRead> {
 	return classifyThreadDocument(res.status, doc?.body);
 }
 
-// The highest message number read_thread returned in this run. omp may load each extension
-// file as its own module graph, so the cursor lives on globalThis rather than in a module
-// variable, keyed to the run and task so nothing carries over.
+// The people's messages read_thread showed in this run, as they were then. omp may load each
+// extension file as its own module graph, so the cursor lives on globalThis rather than in a
+// module variable, keyed to the run and task so nothing carries over. It is process memory
+// only and ends with the run.
 const CURSOR = Symbol.for("flippd.community-liaison.thread-cursor");
-const store = globalThis as { [CURSOR]?: { runId: string; taskId: string; readUpTo: number } };
+const store = globalThis as { [CURSOR]?: { runId: string; taskId: string; read: ReadMessages } };
 
-/** Remember that read_thread showed every message up to the highest number in `body`. */
+/** Remember every person's message read_thread just showed, as it was shown. */
 export function markRead(run: Run, body: string): void {
-	const highest = highestMessageNo(body);
-	if (highest === null) return;
-	const current = readUpTo(run);
-	store[CURSOR] = { runId: run.runId, taskId: run.taskId, readUpTo: Math.max(current ?? 0, highest) };
+	store[CURSOR] = { runId: run.runId, taskId: run.taskId, read: markMessagesRead(body, readSoFar(run)) };
 }
 
-function readUpTo(run: Run): number | null {
+function readSoFar(run: Run): ReadMessages | null {
 	const cursor = store[CURSOR];
-	return cursor && cursor.runId === run.runId && cursor.taskId === run.taskId ? cursor.readUpTo : null;
+	return cursor && cursor.runId === run.runId && cursor.taskId === run.taskId ? cursor.read : null;
 }
 
 /**
- * Re-read the thread before the run ends and refuse when a person wrote something
- * read_thread hasn't shown in this run: a wake for a message that arrives mid-run is merged
- * into the running run, so nothing else would bring Apron Card back for it.
+ * Re-read the thread before the run ends and refuse when a person wrote or edited something
+ * after read_thread showed the thread in this run: a wake for a message that arrives mid-run
+ * is merged into the running run, so nothing else would bring Apron Card back for it.
  */
 export async function refuseIfUnread(run: Run, mode: "wait" | "finish"): Promise<void> {
-	const refusal = endRunRefusal(await readThreadDocument(run), readUpTo(run), mode);
+	const refusal = endRunRefusal(await readThreadDocument(run), readSoFar(run), mode);
 	if (refusal) throw new Error(refusal);
 }

@@ -37,7 +37,7 @@ import { DISCORD_PUBLIC_KEY, verifyDiscordInteraction } from "./interaction-sign
 import { runIntelligenceScan, runBackfill } from "./intelligence.js";
 import { connectGateway, type GatewayHandle, type MessageCreateEvent } from "./gateway.js";
 import { isFreshDirectMessage, handleFreshDirectMessage } from "./direct-messages.js";
-import { dmRedirectKey, ForumIntake, parseIntakeSettings, type IntakeSettings } from "./forum-intake.js";
+import { dmRedirectKey, ForumIntake, parseIntakeSettings, type CatchUpPlan, type IntakeSettings } from "./forum-intake.js";
 import { CommunityOutbox } from "./community-outbox.js";
 import { dmRedirect } from "./approved-texts.js";
 import {
@@ -1649,6 +1649,10 @@ async function bootstrapRuntime(
     }
   }
 
+  // Before connecting: once live events arrive they move each thread's stored
+  // high-water mark past messages the catch-up still has to read.
+  const catchUpPlan = !reuseGateway && rt.intake ? await planIntakeCatchUp(ctx, rt.intake) : null;
+
   if (!reuseGateway) {
     try {
       rt.gateway = await rootAsyncScope.runInAsyncScope(() => connectGateway(
@@ -1750,7 +1754,7 @@ async function bootstrapRuntime(
     // A new connection means events were missed while there was none (every
     // upgrade restarts the worker): file the posts and record the replies made
     // in that gap. A reused connection missed nothing.
-    if (!reuseGateway && rt.gateway) startIntakeCatchUp(ctx, rt.intake);
+    if (catchUpPlan && rt.gateway) startIntakeCatchUp(ctx, rt.intake, catchUpPlan);
   }
 
   await startVoiceIfConfigured(ctx, rt, voiceEnv);
@@ -1769,9 +1773,23 @@ async function bootstrapRuntime(
   return rt;
 }
 
-/** Forum intake's catch-up after a (re)connect, as background work. Never throws. */
-function startIntakeCatchUp(ctx: PluginContext, intake: ForumIntake): void {
-  void hostAccess.background("forum intake catch-up", () => intake.catchUp()).catch((err) => {
+/** What forum intake's catch-up will read, taken before the gateway connects. Never throws. */
+async function planIntakeCatchUp(ctx: PluginContext, intake: ForumIntake): Promise<CatchUpPlan | null> {
+  try {
+    return await intake.planCatchUp();
+  } catch (err) {
+    ctx.logger.error("Discord intake: no catch-up after start, because planning it failed", { errorMessage: summarizeError(err) });
+    return null;
+  }
+}
+
+/**
+ * Forum intake's catch-up after a (re)connect. It runs outside this
+ * invocation, one thread per unit of background work (ForumIntake.runCatchUp).
+ * Never throws.
+ */
+function startIntakeCatchUp(ctx: PluginContext, intake: ForumIntake, plan: CatchUpPlan): void {
+  void rootAsyncScope.runInAsyncScope(() => intake.runCatchUp(plan)).catch((err) => {
     ctx.logger.error("Discord intake: the catch-up after start failed", { errorMessage: summarizeError(err) });
   });
 }

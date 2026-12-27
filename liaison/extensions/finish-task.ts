@@ -11,7 +11,7 @@ export default function finishTask(pi: ExtensionAPI) {
 		name: "finish_task",
 		label: "Finish task",
 		description:
-			"Close your current task when the thread is finished: the final outcome (fixed, won't do or duplicate) is posted, the post was deleted, you escalated it, it isn't a real report (a test post or staff chatter), or the thread is paused for the team. Otherwise call wait_for_reply instead. It refuses while the thread has messages you haven't read. Call it last, then write your comment as your final message. It takes no input and can only finish the task you were woken for.",
+			"Close your current task when the thread is finished: the final outcome (fixed, won't do or duplicate) is posted, the post was deleted, you escalated it, it isn't a real report (a test post or staff chatter), or the thread is paused for the team. Otherwise call wait_for_reply instead. It refuses while the thread has messages you haven't read, or ones edited since you read them. Call it last, then write your comment as your final message. It takes no input and can only finish the task you were woken for.",
 		parameters: pi.zod.object({}).strict(),
 		async execute() {
 			const { run, issue } = await ownTask("finish_task");

@@ -6,11 +6,11 @@ Apron Card is the Paperclip agent (omp_local adapter, omp profile `flippd-commun
 
 | File | What it is |
 |---|---|
-| `extensions/read-thread.ts` | Tool `read_thread`: reads the `discord-thread` document on the run's task and remembers the highest message number it returned in this run. A 404 means "not available right now" (wait, never finish); the plugin's deleted-post placeholder means the post is gone (finish). |
+| `extensions/read-thread.ts` | Tool `read_thread`: reads the `discord-thread` document on the run's task and remembers each person's message it returned in this run, as shown. A 404 means "not available right now" (wait, never finish); the plugin's deleted-post placeholder means the post is gone (finish). |
 | `extensions/intake-tools.ts` | Tools `reply`, `file_triage`, `escalate` (the plugin's `discord_intake_reply`, `discord_intake_triage`, `discord_intake_escalate`, with the run's task filled in), `read_triage` (status, latest `Verdict:` and `Public reason:` from Skillshot or Brendan on the thread's triage tasks) and `wait_for_reply`. |
 | `extensions/finish-task.ts` | Tool `finish_task`: marks the run's task done. |
-| `extensions/liaison-run.ts` | Shared by the three files above: the run's own task from the environment (assignee checked), plugin tool calls, reading the thread document, and the read cursor that makes `wait_for_reply` and `finish_task` refuse while a person's message is unread. |
-| `extensions/liaison-logic.ts` | Pure rules (thread headings, unread messages, triage children by `originKind`, comment authors, verdict parsing), tested by `liaison-logic.test.ts`. |
+| `extensions/liaison-run.ts` | Shared by the three files above: the run's own task from the environment (assignee checked), plugin tool calls, reading the thread document, and the read cursor that makes `wait_for_reply` and `finish_task` refuse while a person's new or edited message is unread. |
+| `extensions/liaison-logic.ts` | Pure rules (thread headings, unread and edited messages, triage children by `originKind`, comment authors, verdict parsing), tested by `liaison-logic.test.ts`. |
 | `apron-card/AGENTS.md` | Apron Card's full instructions. |
 | `skillshot-community-triage.md` | The "Community triage" section of Skillshot's instructions. |
 
