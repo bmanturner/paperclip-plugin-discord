@@ -21,10 +21,16 @@ describe("connectGateway", () => {
 
   beforeEach(() => {
     originalWebSocket = globalThis.WebSocket;
+    // Discord's GET /gateway/bot, which the gateway reads with native fetch.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, json: async () => ({ url: "wss://gateway.discord.test" }) })),
+    );
   });
 
   afterEach(() => {
     globalThis.WebSocket = originalWebSocket;
+    vi.unstubAllGlobals();
   });
 
   it("returns no-op and warns when WebSocket is not available", async () => {
@@ -44,6 +50,58 @@ describe("connectGateway", () => {
     );
     expect(handler).not.toHaveBeenCalled();
     result.close(); // should not throw
+  });
+
+  it("opens the socket without any host call, as it must outside a host invocation", async () => {
+    // The worker opens the gateway outside every host invocation, where the
+    // host denies a call while the configChanged that started it is in flight.
+    // Reading the gateway address through ctx.http.fetch failed there on every
+    // start, and the community bot never received a single slash command.
+    const urls: string[] = [];
+    globalThis.WebSocket = class {
+      onopen = null;
+      onmessage = null;
+      onclose = null;
+      onerror = null;
+      constructor(url: string) {
+        urls.push(url);
+      }
+      send() {}
+      close() {}
+    } as unknown as typeof WebSocket;
+
+    const { connectGateway } = await import("../src/gateway.js");
+    const ctx = makeCtx();
+    (ctx.http.fetch as unknown as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new Error("Missing or unknown invocation scope"),
+    );
+
+    const result = await connectGateway(ctx, "fake-token", vi.fn());
+
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain("wss://gateway.discord.test");
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      expect.stringContaining("/gateway/bot"),
+      { headers: { Authorization: "Bot fake-token" } },
+    );
+    result.close();
+  });
+
+  it("rejects instead of returning a dead handle when Discord gives no gateway address", async () => {
+    // A handle that never connects would let the worker report the gateway as
+    // connected while every interaction times out in Discord.
+    const urls: string[] = [];
+    globalThis.WebSocket = class {
+      constructor(url: string) {
+        urls.push(url);
+      }
+    } as unknown as typeof WebSocket;
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 401, json: async () => ({}) })));
+
+    const { connectGateway } = await import("../src/gateway.js");
+
+    await expect(connectGateway(makeCtx(), "fake-token", vi.fn())).rejects.toThrow("401");
+    expect(urls).toHaveLength(0);
   });
 
   it("does not throw 'Sent before connected' when a heartbeat tick fires on a CLOSED socket (2026-05-12 crash regression)", async () => {
@@ -105,10 +163,6 @@ describe("connectGateway", () => {
     (ctx as unknown as { metrics: { write: () => Promise<void> } }).metrics = {
       write: vi.fn().mockResolvedValue(undefined),
     };
-    (ctx.http.fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ url: "wss://gateway.discord.test" }),
-    });
 
     const result = await connectGateway(ctx, "fake-token", vi.fn(), undefined, {
       listenForMessages: false,
@@ -195,10 +249,6 @@ describe("connectGateway", () => {
 
     const { connectGateway } = await import("../src/gateway.js");
     const ctx = makeCtx();
-    (ctx.http.fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ url: "wss://gateway.discord.test" }),
-    });
 
     const result = await connectGateway(ctx, "fake-token", vi.fn(), undefined, {
       listenForMessages: false,
@@ -248,10 +298,6 @@ describe("connectGateway", () => {
 
     const { connectGateway } = await import("../src/gateway.js");
     const ctx = makeCtx();
-    (ctx.http.fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ url: "wss://gateway.discord.test" }),
-    });
 
     const onMessage = vi.fn();
     const result = await connectGateway(ctx, "fake-token", vi.fn(), onMessage, {
@@ -307,10 +353,6 @@ describe("connectGateway", () => {
 
     const { connectGateway } = await import("../src/gateway.js");
     const ctx = makeCtx();
-    (ctx.http.fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ url: "wss://gateway.discord.test" }),
-    });
 
     const onThreadCreate = vi.fn(async () => {});
     const result = await connectGateway(ctx, "fake-token", vi.fn(), undefined, { onThreadCreate });
@@ -352,10 +394,6 @@ describe("connectGateway", () => {
 
     const { connectGateway } = await import("../src/gateway.js");
     const ctx = makeCtx();
-    (ctx.http.fetch as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ok: true,
-      json: async () => ({ url: "wss://gateway.discord.test" }),
-    });
 
     // Every handler throws on its first call; dispatch must carry on regardless.
     const failOnce = () => vi.fn<(event: unknown) => Promise<void>>().mockRejectedValueOnce(new Error("handler blew up"));

@@ -345,7 +345,9 @@ let _pluginCtx: PluginContext | null = null;
 // retires that id once the call settles, so later slash commands and messages
 // would echo a dead id and be denied ("missing, expired, or unknown invocation
 // scope"). Opening the socket in this root context makes gateway-driven calls
-// genuinely proactive, which the host admits for configured companies.
+// genuinely proactive, which the host admits for configured companies. While
+// any invocation is in flight the host denies a proactive call that names no
+// configured company, so connectGateway itself must make no host call.
 const rootAsyncScope = new AsyncResource("discord-gateway-root");
 
 /** Which build this worker runs as; the community entrypoint switches it before setup(). */

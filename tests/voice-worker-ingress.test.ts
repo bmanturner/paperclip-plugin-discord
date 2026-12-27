@@ -1119,7 +1119,7 @@ describe("voice lifecycle in the worker (F2, F5)", () => {
   });
 
   it("degrades health when configured voice gets a gateway with no voice surface", async () => {
-    // connectGateway returns an inert handle when it cannot get a gateway URL.
+    // connectGateway returns an inert handle when WebSocket is unavailable.
     // Bootstrap then resets health to ok, and voice used to return silently —
     // leaving the operator reading `ok` while configured voice never armed.
     gatewayState.inert = true;

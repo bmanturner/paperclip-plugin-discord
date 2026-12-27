@@ -76,6 +76,7 @@ vi.mock("../src/gateway.js", () => ({
 }));
 
 import { _resetRuntimeForTests, _getRuntimeForTests } from "../src/worker.js";
+import { connectGateway } from "../src/gateway.js";
 
 // Stands in for the SDK's invocation context: the SDK runs each host call
 // inside an AsyncLocalStorage store and stamps every worker→host request made
@@ -682,6 +683,23 @@ describe("gateway invocation context", () => {
 
     expect(gatewayConnects).toHaveLength(1);
     expect(gatewayConnects[0].invocationAtConnect).toBeUndefined();
+  });
+
+  it("reports a gateway that could not connect as failed, never as connected", async () => {
+    vi.mocked(connectGateway).mockRejectedValueOnce(
+      new Error("Discord answered 401 when asked for the gateway address"),
+    );
+    const host = buildHost();
+    await definition().setup(host.ctx);
+
+    await host.deliver(COMPANY_A, storedConfig());
+
+    expect(_getRuntimeForTests()?.gatewayFailed).toBe(true);
+    const health = await definition().onHealth();
+    expect(health.status).toBe("degraded");
+    expect(health.details).toMatchObject({ issue: "discord-gateway-unavailable" });
+    expect(health.message).toContain("401");
+    expect(JSON.stringify(host.ctx.logger.info.mock.calls)).not.toContain('"connected"');
   });
 });
 

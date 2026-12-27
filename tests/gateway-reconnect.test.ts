@@ -110,12 +110,6 @@ function buildCtx() {
       debug: vi.fn(),
     },
     metrics: { write: vi.fn().mockResolvedValue(undefined) },
-    http: {
-      fetch: vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({ url: "wss://gateway.test" }),
-      }),
-    },
   } as any;
 }
 
@@ -135,6 +129,10 @@ beforeEach(() => {
   vi.useFakeTimers();
   FakeWebSocket.instances = [];
   vi.stubGlobal("WebSocket", FakeWebSocket);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => ({ ok: true, json: async () => ({ url: "wss://gateway.test" }) })),
+  );
   // Deterministic timing: jitter factors become exactly their maximum.
   vi.spyOn(Math, "random").mockReturnValue(1);
 });
