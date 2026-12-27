@@ -3430,17 +3430,20 @@ const plugin = definePlugin({
   },
 
   async onValidateConfig(config) {
+    const pluginId = activeProfile === "community" ? COMMUNITY_PLUGIN_ID : PLUGIN_ID;
     // Accepts both stored shapes: the settings picker's secret binding
     // ({ type: "secret_ref", secretId }) and a legacy bare secret UUID string.
     if (!isUsableSecretRef(config.discordBotTokenRef)) {
-      return { ok: false, errors: [`[${PLUGIN_ID}] discordBotTokenRef is required`] };
+      return { ok: false, errors: [`[${pluginId}] discordBotTokenRef is required`] };
     }
+    // The community install posts only in intake threads; its settings have no default channel.
     if (
-      !config.defaultChannelId ||
-      typeof config.defaultChannelId !== "string" ||
-      !config.defaultChannelId.trim()
+      activeProfile === "full" &&
+      (!config.defaultChannelId ||
+        typeof config.defaultChannelId !== "string" ||
+        !config.defaultChannelId.trim())
     ) {
-      return { ok: false, errors: [`[${PLUGIN_ID}] defaultChannelId is required`] };
+      return { ok: false, errors: [`[${pluginId}] defaultChannelId is required`] };
     }
     const moderatorUserIds = config.moderatorUserIds;
     if (
@@ -3450,7 +3453,7 @@ const plugin = definePlugin({
     ) {
       return {
         ok: false,
-        errors: [`[${PLUGIN_ID}] moderatorUserIds must list Discord user IDs (17-20 digits each)`],
+        errors: [`[${pluginId}] moderatorUserIds must list Discord user IDs (17-20 digits each)`],
       };
     }
     const publicKey = config.discordPublicKey;
@@ -3461,16 +3464,16 @@ const plugin = definePlugin({
     ) {
       return {
         ok: false,
-        errors: [`[${PLUGIN_ID}] discordPublicKey must be the application's 64-character hex public key`],
+        errors: [`[${pluginId}] discordPublicKey must be the application's 64-character hex public key`],
       };
     }
     const allowlistErrors = agentChannelAllowlistErrors(config.agentChannelAllowlist);
     if (allowlistErrors.length) {
-      return { ok: false, errors: allowlistErrors.map((error) => `[${PLUGIN_ID}] ${error}`) };
+      return { ok: false, errors: allowlistErrors.map((error) => `[${pluginId}] ${error}`) };
     }
     const intakeErrors = parseIntakeSettings(config).errors;
     if (intakeErrors.length) {
-      return { ok: false, errors: intakeErrors.map((error) => `[${PLUGIN_ID}] ${error}`) };
+      return { ok: false, errors: intakeErrors.map((error) => `[${pluginId}] ${error}`) };
     }
     return { ok: true };
   },
