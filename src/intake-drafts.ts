@@ -29,6 +29,8 @@ export interface IntakeDraft {
   tag: string | null;
   /** The status reaction the reply moves its post to on send. Absent on drafts saved before status reactions. */
   replyStatus?: PostStatus | null;
+  /** For a `duplicate` reply: the intake task it points to, linked when the draft is sent. */
+  duplicateOf?: { issueId: string; identifier: string | null; threadId: string } | null;
   status: DraftStatus;
   /** The liaison agent that wrote it. */
   agentId: string;
