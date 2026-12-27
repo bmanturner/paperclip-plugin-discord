@@ -276,6 +276,25 @@ describe("OutboundLimiter", () => {
     expect(send(limiter, "t", "4")).toBeNull();
   });
 
+  it("lets status updates hours apart through: a run of bot posts ends when the last is an hour old", () => {
+    const { limiter, clock } = limiterAt({ perChannelPerHour: 0, perHour: 0, maxInARow: 3 });
+    // logged, planned, in progress: days apart, nobody answers.
+    for (const status of ["logged", "planned", "in_progress"]) {
+      expect(send(limiter, "t", status)).toBeNull();
+      clock.now += 2 * 24 * 60 * 60 * 1000;
+    }
+    expect(send(limiter, "t", "fixed")).toBeNull();
+    // A fast loop is still stopped.
+    clock.now += 60 * 1000;
+    expect(send(limiter, "t", "a")).toBeNull();
+    expect(send(limiter, "t", "b")).toBeNull();
+    expect(send(limiter, "t", "c")).toMatch(/3 bot replies in a row/);
+    clock.now += 59 * 60 * 1000;
+    expect(send(limiter, "t", "c")).toMatch(/3 bot replies in a row/);
+    clock.now += 60 * 1000;
+    expect(send(limiter, "t", "c")).toBeNull();
+  });
+
   it("check does not record anything", () => {
     const { limiter } = limiterAt({ perChannelPerHour: 1, perHour: 1, maxInARow: 1 });
     for (let i = 0; i < 5; i++) expect(limiter.check("c", textHash("x"))).toBeNull();

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { PluginContext } from "@paperclipai/plugin-sdk";
+import { HostAccess } from "../src/host-access.js";
 
 function makeCtx(): PluginContext {
   return {
@@ -446,6 +447,92 @@ describe("connectGateway", () => {
     for (const label of ["message update", "message delete", "thread update", "thread delete"]) {
       expect(ctx.logger.error).toHaveBeenCalledWith(`Gateway ${label} handler error`, { errorMessage: "handler blew up" });
     }
+
+    result.close();
+  });
+
+  it("holds events while an agent's tool call runs, and acknowledges an interaction at once, answering it afterwards", async () => {
+    // The host refuses the plugin's own calls during an agent's tool call. A
+    // gateway event that ran then lost its writes; one that simply waited would
+    // leave a moderator's button press unacknowledged past Discord's 3 seconds.
+    class FakeWebSocket {
+      static instances: FakeWebSocket[] = [];
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => Promise<void> | void) | null = null;
+      onclose: ((event: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        FakeWebSocket.instances.push(this);
+      }
+      send() {}
+      close() {}
+    }
+    globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
+    const discord = vi.fn(async (url: string) =>
+      url.endsWith("/gateway/bot")
+        ? new Response(JSON.stringify({ url: "wss://gateway.discord.test" }), { status: 200 })
+        : new Response(null, { status: 204 }),
+    );
+    vi.stubGlobal("fetch", discord);
+
+    const { connectGateway } = await import("../src/gateway.js");
+    const access = new HostAccess();
+    const ctx = makeCtx();
+    const handled: string[] = [];
+    const onInteraction = vi.fn(async (interaction: { type: number }) => {
+      handled.push(`interaction ${interaction.type}`);
+      return interaction.type === 2
+        ? { type: 4, data: { content: "Stopped.", flags: 64 } }
+        : { type: 7, data: { content: "Sent. Approved.", components: [] } };
+    });
+    const onMessage = vi.fn(async () => void handled.push("message"));
+    const result = await connectGateway(ctx, "fake-token", onInteraction, onMessage, {
+      listenForMessages: true,
+      hostAccess: access,
+    });
+    const socket = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]!;
+    let seq = 1;
+    const dispatch = (t: string, d: unknown) => socket.onmessage?.({ data: JSON.stringify({ op: 0, d, s: seq++, t }) });
+
+    let endTool!: () => void;
+    const tool = access.tool(() => new Promise<void>((resolve) => (endTool = resolve)));
+    const command = { id: "i1", token: "tok1", application_id: "app1", type: 2, data: { name: "community" } };
+    const button = { id: "i2", token: "tok2", application_id: "app1", type: 3, data: { custom_id: "intake:send:d1:h" } };
+    const events = [
+      dispatch("MESSAGE_CREATE", { id: "m1", channel_id: "t1", guild_id: "g1", content: "hi", author: { id: "u1", username: "casey" } }),
+      dispatch("INTERACTION_CREATE", command),
+      dispatch("INTERACTION_CREATE", button),
+    ];
+    await vi.waitFor(() => expect(discord).toHaveBeenCalledTimes(3));
+
+    // Acknowledged with no handler run: a private "thinking" for the command, a silent deferral for the button.
+    expect(handled).toEqual([]);
+    const call = (n: number) => {
+      const [url, init] = discord.mock.calls[n] as unknown as [string, RequestInit];
+      return { url, method: init.method, body: JSON.parse(String(init.body)) };
+    };
+    expect(call(1)).toEqual({
+      url: "https://discord.com/api/v10/interactions/i1/tok1/callback",
+      method: "POST",
+      body: { type: 5, data: { flags: 64 } },
+    });
+    expect(call(2)).toEqual({ url: "https://discord.com/api/v10/interactions/i2/tok2/callback", method: "POST", body: { type: 6 } });
+
+    endTool();
+    await tool;
+    await Promise.all(events);
+    expect(handled).toEqual(["message", "interaction 2", "interaction 3"]);
+    // The answers replace the deferred reply and the button's message.
+    expect(call(3)).toEqual({
+      url: "https://discord.com/api/v10/webhooks/app1/tok1/messages/@original",
+      method: "PATCH",
+      body: { content: "Stopped.", flags: 64 },
+    });
+    expect(call(4)).toEqual({
+      url: "https://discord.com/api/v10/webhooks/app1/tok2/messages/@original",
+      method: "PATCH",
+      body: { content: "Sent. Approved.", components: [] },
+    });
 
     result.close();
   });

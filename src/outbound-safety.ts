@@ -227,8 +227,13 @@ interface ChannelState {
   sent: number[];
   /** Text hash -> last send time. */
   hashes: Map<string, number>;
-  /** Bot posts since the last human message. */
+  /**
+   * Bot posts since the last human message. A run ends when its last post is
+   * an hour old: the limit stops fast loops, not status updates days apart.
+   */
   inARow: number;
+  /** When the bot last posted here. */
+  lastSentAt: number;
 }
 
 /** In-memory send budget and loop detector. A restart forgives everything. */
@@ -263,7 +268,7 @@ export class OutboundLimiter {
     if (lastSame !== undefined && now - lastSame < repeatWindow) {
       return `The bot already sent this exact text in this channel in the last ${describeWindow(repeatWindow)}. Write something different or do not send it.`;
     }
-    if (maxInARow > 0 && channel && channel.inARow >= maxInARow) {
+    if (maxInARow > 0 && channel && channel.inARow >= maxInARow && now - channel.lastSentAt < HOUR_MS) {
       return `This thread has had ${plural(channel.inARow, "bot reply", "bot replies")} in a row with no answer; wait for the member to reply.`;
     }
     if (perChannelPerHour > 0 && channel && channel.sent.length >= perChannelPerHour) {
@@ -283,12 +288,14 @@ export class OutboundLimiter {
     if (channel) {
       this.pruneChannel(channel, now);
     } else {
-      channel = { sent: [], hashes: new Map(), inARow: 0 };
+      channel = { sent: [], hashes: new Map(), inARow: 0, lastSentAt: now };
       this.channels.set(channelId, channel);
     }
+    if (now - channel.lastSentAt >= HOUR_MS) channel.inARow = 0;
     channel.sent.push(now);
     channel.hashes.set(hash, now);
     channel.inARow += 1;
+    channel.lastSentAt = now;
     this.sent.push(now);
   }
 
@@ -308,7 +315,8 @@ export class OutboundLimiter {
     this.lastSweep = now;
     for (const [id, channel] of this.channels) {
       this.pruneChannel(channel, now);
-      if (channel.sent.length === 0 && channel.hashes.size === 0 && channel.inARow === 0) this.channels.delete(id);
+      const runOver = channel.inARow === 0 || now - channel.lastSentAt >= HOUR_MS;
+      if (channel.sent.length === 0 && channel.hashes.size === 0 && runOver) this.channels.delete(id);
     }
   }
 

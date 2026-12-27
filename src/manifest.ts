@@ -9,7 +9,7 @@ import {
   WEBHOOK_KEYS,
 } from "./constants.js";
 import { TEMPLATE_KINDS } from "./community-templates.js";
-import { INTAKE_REPLY_TOOL, INTAKE_SWEEP_JOB, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
+import { INTAKE_ESCALATE_TOOL, INTAKE_REPLY_TOOL, INTAKE_SWEEP_JOB, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
@@ -663,6 +663,7 @@ const manifest: PaperclipPluginManifestV1 = {
     },
     INTAKE_REPLY_TOOL,
     INTAKE_TRIAGE_TOOL,
+    INTAKE_ESCALATE_TOOL,
   ],
   webhooks: [
     {

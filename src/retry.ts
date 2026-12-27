@@ -1,7 +1,25 @@
+import { hostAccess } from "./host-access.js";
+
 export interface RetryOptions {
   maxRetries?: number;
   baseDelayMs?: number;
+  /** The longest wait a `Retry-After` header may ask for. */
+  maxRetryAfterMs?: number;
+  /**
+   * No retry starts whose wait would end after this time (epoch ms): the last
+   * error is thrown instead. Defaults to the running tool call's Discord
+   * deadline (src/host-access.ts), so a rate-limited tool call answers before
+   * the host gives up on it.
+   */
+  deadlineAt?: number | null;
 }
+
+/**
+ * A `Retry-After` longer than this is not waited out in full: Discord's global
+ * limit can ask for minutes, and nothing waiting here should hold a thread's
+ * queue or a tool call that long.
+ */
+export const MAX_RETRY_AFTER_MS = 10_000;
 
 interface RetryableError {
   status?: number;
@@ -49,6 +67,8 @@ export async function withRetry<T>(
 ): Promise<T> {
   const maxRetries = opts.maxRetries ?? 3;
   const baseDelayMs = opts.baseDelayMs ?? 1000;
+  const maxRetryAfterMs = opts.maxRetryAfterMs ?? MAX_RETRY_AFTER_MS;
+  const deadlineAt = opts.deadlineAt === undefined ? hostAccess.toolDeadline() : opts.deadlineAt;
 
   let lastError: unknown;
 
@@ -63,7 +83,9 @@ export async function withRetry<T>(
       const { retryable, retryAfterMs } = isRetryable(error);
       if (!retryable) throw error;
 
-      const delay = retryAfterMs ?? baseDelayMs * Math.pow(2, attempt);
+      const delay =
+        retryAfterMs === undefined ? baseDelayMs * Math.pow(2, attempt) : Math.min(retryAfterMs, maxRetryAfterMs);
+      if (deadlineAt !== null && Date.now() + delay > deadlineAt) break;
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }

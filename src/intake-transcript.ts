@@ -49,6 +49,12 @@ export interface Transcript {
   title: string;
   entries: TranscriptEntry[];
   nextNo: number;
+  /**
+   * The newest person's message ever stored, kept when the entry is purged, so
+   * the catch-up after start never fetches a purged message back from Discord.
+   * Absent on transcripts saved before it existed.
+   */
+  seenThrough?: string;
 }
 
 /** Escape text so community content cannot restyle the surrounding Markdown. */
@@ -166,9 +172,29 @@ export function replaceEntryText(transcript: Transcript, messageId: string, text
   return entry;
 }
 
-/** Remove entries by message id. Returns the removed entries. */
+/**
+ * Remove entries by message id. Returns the removed entries.
+ *
+ * `seenThrough` is first raised to the newest message stored, removed or not,
+ * so the catch-up after start never fetches a removed message back from
+ * Discord. This also gives transcripts saved before `seenThrough` existed
+ * their mark at the first removal.
+ */
 export function removeEntries(transcript: Transcript, messageIds: ReadonlySet<string>): TranscriptEntry[] {
   const removed = transcript.entries.filter((e) => messageIds.has(e.messageId));
-  if (removed.length) transcript.entries = transcript.entries.filter((e) => !messageIds.has(e.messageId));
+  if (!removed.length) return removed;
+  for (const entry of transcript.entries) {
+    if (!transcript.seenThrough || compareSnowflakes(entry.messageId, transcript.seenThrough) > 0) {
+      transcript.seenThrough = entry.messageId;
+    }
+  }
+  transcript.entries = transcript.entries.filter((e) => !messageIds.has(e.messageId));
   return removed;
+}
+
+/** Order two Discord snowflake ids by age: negative when `a` is older. */
+export function compareSnowflakes(a: string, b: string): number {
+  const x = BigInt(a);
+  const y = BigInt(b);
+  return x < y ? -1 : x > y ? 1 : 0;
 }

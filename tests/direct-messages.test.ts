@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import type { PluginContext } from "@paperclipai/plugin-sdk";
 import {
   buildDirectMessageHelp,
@@ -52,6 +52,9 @@ describe("buildDirectMessageHelp", () => {
 });
 
 describe("handleFreshDirectMessage", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
   it("logs at info and posts the help to the DM channel", async () => {
     const fetch = vi.fn(async () => ({ ok: true, text: async () => "" }));
     const ctx = {
@@ -59,6 +62,8 @@ describe("handleFreshDirectMessage", () => {
       http: { fetch },
       metrics: { write: vi.fn() },
     } as unknown as PluginContext;
+    // Discord is called with the runtime's fetch (src/discord-api.ts).
+    vi.stubGlobal("fetch", fetch);
 
     const sent = await handleFreshDirectMessage(ctx, "bot-token", dm());
 

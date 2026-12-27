@@ -99,8 +99,11 @@ export async function handleCommunityCommand(deps: CommunityCommandDeps, interac
     case "resume": {
       const saved = await deps.killSwitch.resume(deps.ctx, deps.companyId, userId);
       if (!saved) return reply("Could not save the resume, so the bot stays stopped. Try again, and check the plugin logs.");
-      // Discord wants the answer now; the catch-up runs on its own and never rejects.
-      void deps.intake?.catchUp();
+      // Not awaited: the moderator's answer must not wait on host calls. Neither ever rejects.
+      if (deps.intake) {
+        void deps.intake.wakeOwedThreads();
+        void deps.intake.catchUp();
+      }
       const catchingUp = deps.intake ? " It is also filing forum posts it missed while stopped or offline." : "";
       return reply(
         `The community bot can send again.${catchingUp} The liaison agent stays paused: resume it in Paperclip when you're ready, ideally one stage lower.`,

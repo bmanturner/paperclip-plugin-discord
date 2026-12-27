@@ -1,4 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+// Discord is called with the runtime's fetch (src/discord-api.ts).
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 /**
  * Tests for topic routing: when topicRouting is enabled and a project-to-channel
@@ -26,6 +31,7 @@ vi.mock("@paperclipai/plugin-sdk", () => ({
 }));
 
 import { _resetRuntimeForTests } from "../src/worker.js";
+import { encodeStateValue } from "../src/plugin-state.js";
 
 /**
  * Mount the plugin the way a governed host does (paperclipai/paperclip#9557).
@@ -151,6 +157,11 @@ function buildPluginContext(configOverrides: Record<string, unknown> = {}, state
     },
     http: { fetch: mockDiscordFetch },
   } as any;
+  // The Paperclip API keeps whatever fetch was there.
+  const otherFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    String(url).startsWith("https://discord.com/") ? mockDiscordFetch(url, init) : otherFetch(url, init),
+  );
 
   return { ctx, eventHandlers, actionHandlers, mockDiscordFetch };
 }
@@ -433,7 +444,8 @@ describe("topic routing", () => {
     expect(validResult).toEqual({ ok: true });
     expect(ctx.state.set).toHaveBeenCalledWith(
       expect.objectContaining({ scopeKind: "company", scopeId: "company-1", stateKey: "discord-channel" }),
-      "1234567890123456789",
+      // Saved in the form the host reads back exactly (src/plugin-state.ts).
+      encodeStateValue("1234567890123456789"),
     );
   });
 });

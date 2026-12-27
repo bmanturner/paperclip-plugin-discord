@@ -96,6 +96,13 @@ function buildHost() {
       })),
     },
   } as any;
+  // Discord calls use native fetch (src/discord-api.ts); route them to the fake Discord.
+  {
+    const otherFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+      String(url).startsWith("https://discord.com/") ? ctx.http.fetch(url, init) : otherFetch(url, init),
+    );
+  }
   return ctx;
 }
 
@@ -141,11 +148,12 @@ afterEach(() => {
 });
 
 describe("community install", () => {
-  it("registers only the liaison's reply and triage tools and the intake sweep, and no actions, data handlers or Paperclip events", async () => {
+  it("registers only the liaison's reply, triage and escalate tools and the intake sweep, and no actions, data handlers or Paperclip events", async () => {
     const { ctx } = await start("community", everythingOn());
     expect(ctx.tools.register.mock.calls.map((call: any[]) => call[0])).toEqual([
       "discord_intake_reply",
       "discord_intake_triage",
+      "discord_intake_escalate",
     ]);
     expect(ctx.jobs.register.mock.calls.map((call: any[]) => call[0])).toEqual(["discord-intake-sweep"]);
     expect(ctx.actions.register).not.toHaveBeenCalled();
@@ -278,7 +286,7 @@ describe("community install", () => {
     expect(communityManifest.id).not.toBe(fullManifest.id);
     expect(communityManifest.webhooks).toEqual([]);
     expect(communityManifest.jobs?.map((job) => job.jobKey)).toEqual(["discord-intake-sweep"]);
-    expect(communityManifest.tools?.map((tool) => tool.name)).toEqual(["discord_intake_reply", "discord_intake_triage"]);
+    expect(communityManifest.tools?.map((tool) => tool.name)).toEqual(["discord_intake_reply", "discord_intake_triage", "discord_intake_escalate"]);
     // What intake, the outbox audit, purges and the kill switch need, and nothing that runs agents.
     expect(communityManifest.capabilities).toEqual(
       expect.arrayContaining([

@@ -198,8 +198,8 @@ curl -X POST http://127.0.0.1:3100/api/plugins/install \
 
 The repository also builds a second, stripped-down plugin for a bot that sits on a public Discord server: **Discord Community Bot** (`paperclip-plugin-discord-community`). It installs next to the team bot, with its own Discord application, bot token and settings.
 
-- It runs [forum intake](#forum-intake-community-bug-reports-and-feature-requests), the `discord_intake_reply` and `discord_intake_triage` tools, the draft buttons and the moderators' `/community` command, nothing else.
-- `/community` is its only slash command (it replaces any others registered in its server). It has no other buttons, notifications, digests, escalations, reply routing, ACP, workflows, handoffs, discussions, watches, custom commands, intelligence scans, media pipeline or voice, and no interactions webhook. Its settings can't turn any of these on.
+- It runs [forum intake](#forum-intake-community-bug-reports-and-feature-requests), the `discord_intake_reply`, `discord_intake_triage` and `discord_intake_escalate` tools, the draft buttons and the moderators' `/community` command, nothing else.
+- `/community` is its only slash command (it replaces any others registered in its server). It has no other buttons, notifications, digests, `escalate_to_human` escalations, reply routing, ACP, workflows, handoffs, discussions, watches, custom commands, intelligence scans, media pipeline or voice, and no interactions webhook. Its settings can't turn any of these on.
 - It has a [kill switch](#the-kill-switch) under every request it makes to Discord.
 - It doesn't ask for the direct-messages intent, so Discord doesn't deliver DMs to it, and it never answers one.
 - It doesn't use a Paperclip board API key.
@@ -345,11 +345,12 @@ Triage and the public voice are separate. The **owner agent** triages the task; 
 
   To have no drafts at all, use `live` with `intakeApproveSensitiveReplies` set to `false`. Every reply still passes the outbound safety checks, and `intakeDraftApproverIds` can stay empty. The staff channel is still needed for sensitive-content alerts.
 
-- **Drafts** go to the staff channel with **Send**, **Edit** and **Reject** buttons. Only the Discord user IDs in `intakeDraftApproverIds` can press them. Send posts exactly the text shown (the button carries its hash); Edit changes the text and needs a fresh Send.
-- **Outbound safety, on every message** (threads and staff channels): invisible, bidirectional and look-alike characters are stripped; mentions are removed and never ping; link previews are off; task IDs, Paperclip and internal links, masked links and links to hosts outside `intakeAllowedLinkHosts` are refused; and per-channel, per-hour, in-a-row and repeat caps stop floods and loops (`intakeMaxBotMessages…`).
+- **Drafts** go to the staff channel with **Send**, **Edit** and **Reject** buttons. Only the Discord user IDs in `intakeDraftApproverIds` can press them. Send posts exactly the text shown (the button carries its hash); Edit changes the text and needs a fresh Send. Reject opens a small **Reject the reply** form with one optional box, "Why? The liaison reads this on the task"; submitting it rejects the draft, and the reason (or "No reason was given") is added as a comment on the intake task. A thread has at most one draft waiting: the liaison can't draft another until someone presses Send or rejects it, and it is woken either way to see the outcome.
+- **Reply results:** a sent reply tells the liaison the thread link and the exact text sent (a draft, the exact text drafted). If Discord refuses the tag, the text is still posted and the result says the tag could not be set and why.
+- **Outbound safety, on every message** (threads and staff channels): invisible, bidirectional and look-alike characters are stripped; mentions are removed and never ping; link previews are off; task IDs, Paperclip and internal links, masked links and links to sites outside `intakeAllowedLinkHosts` are refused; and per-channel, per-hour, in-a-row and repeat caps stop floods and loops (`intakeMaxBotMessages…`). `intakeAllowedLinkHosts` takes hostnames (`flippd.gg`, which also allows its subdomains); an entry written as a URL (`https://flippd.gg/help`) counts as its hostname, and an entry with no hostname is a settings error. The in-a-row cap (`intakeMaxBotRepliesInARow`, 3) counts bot posts with no answer from a person in between, and a run ends once the bot's last post is an hour old, so status updates days apart still go out. Escalation alerts may name the Paperclip task; nothing posted in a thread may.
 - **AI disclosure:** the bot's first reply to each person in a thread starts with the small-print line "Apron Card is an AI assistant for the Flippd team. People on the team make the decisions."
 - **Direct messages:** the community bot answers a person's first DM, once ever, with the approved pointer to the bug and feature forums (as channel links) and admin@flippd.gg. It needs both a bug and a feature forum configured, and never reads or stores the DM.
-- **Wakes:** only the reporter's and moderators' messages wake the liaison, at most once per thread every `intakeWakeCooldownMinutes` (10) and `intakeMaxWakesPerThreadPerDay` (6) times a day. Other members' messages are recorded for its next look. A reporter's or moderator's message on a task marked `done` sets it back to `todo` first, so "still broken" after a close reaches the liaison; `cancelled` and `backlog` tasks are left as they are.
+- **Wakes:** the reporter's and moderators' messages, a reporter's edit that changes their words (not a link preview Discord adds), and a person's Send or Reject on a draft wake the liaison, at most once per thread every `intakeWakeCooldownMinutes` (10) and `intakeMaxWakesPerThreadPerDay` (6) times a day. Only a wake Paperclip actually queued counts toward those limits; a refused one (a paused or over-budget agent) is logged as a warning. Other members' messages are recorded for its next look. A message on a task marked `done` sets it back to `todo` first, so "still broken" after a close reaches the liaison; `cancelled` and `backlog` tasks are left as they are. Paused and escalated threads never wake the liaison or reopen its task. Messages that arrive while the [kill switch](#the-kill-switch) is stopped are recorded, and each such thread is woken once the liaison can run again: `/community resume` leaves the liaison paused, so the wake is retried every 10 minutes (for up to six hours) and whenever another intake wake goes through, until Paperclip accepts it.
 - **Status reactions:** the bot keeps exactly one reaction of its own on each post's starter message, showing where the post stands; moving to a new status removes its previous one. It never touches anyone else's reactions.
 
   | Status | Reaction | Set when |
@@ -363,15 +364,16 @@ Triage and the public voice are separate. The **owner agent** triages the task; 
 
   A reply's own status wins over its tag's. Tags set by hand in Discord count too. The emoji live in one table (`src/post-status.ts`). Nothing changes while public replies are `off` or the kill switch is stopped. The current status is stored with the thread, so a restart doesn't lose it, and a reaction that went missing from Discord is put back the next time that status is set. Adding and removing are audited like sends (`status_reaction`); if Discord refuses (no Add Reactions permission, or the post is gone) a warning is logged and nothing else is held up. Drafts show the status reaction they set on send.
 - **Possible duplicates:** when a post is filed, the plugin compares its title and first message with the open posts in the same forum (filed threads whose task isn't `done` or `cancelled`) by the words they share, ignoring case, punctuation and common words; no model is called. Up to 3 posts that share at least two words and score 0.35 or more (Dice similarity) are listed on the new task under **Possible duplicates**, with their task, thread link and score. The plugin never tags or posts on its own: if one really is the same issue, the liaison replies with `kind: "duplicate"` and that task in the `duplicateOf` slot. Once sent, that reply sets the thread's Duplicate tag (unless the liaison names another tag), comments the link on both tasks, and keeps the post out of later suggestions.
-- **Triage form:** the liaison calls `discord_intake_triage` with a one-line summary, surface, severity and short details in its own words. The plugin files the owner's triage task under the intake task, quotes the reporter's exact messages (the numbers the liaison picks) in a labelled **Reporter's words** document, and leaves attachments in Discord for people to open.
+- **Triage form:** the liaison calls `discord_intake_triage` with a one-line summary, surface, severity and short details in its own words. The plugin files the owner's triage task under the intake task, quotes the reporter's exact messages (the numbers the liaison picks) in a labelled **Reporter's words** document, and leaves attachments in Discord for people to open. The task asks its owner to comment, when they decide, a `Verdict:` line (Triaged, Planned, In progress, Fixed, Won't do, or Duplicate of another report's intake task) and a `Public reason:` line the liaison can share. Once the triage task exists, calling the form again with the reporter's new message numbers adds them to its **Reporter's words** document, comments "The reporter added details: #n" there (never their words), reopens it if it was `done`, and wakes its owner.
+- **Escalation:** when a thread needs a person, the liaison calls `discord_intake_escalate` with a reason in plain words. The staff channel gets an alert with the reason, the thread link and the task, and the reason is commented on the intake task. Nothing reaches the community. From then on new messages in the thread are still recorded, but they no longer wake the liaison or reopen the task. If the alert can't be posted, nothing is escalated and the liaison is told so.
 - **Audit log:** every message the bot sends, edits or deletes is written to Paperclip's activity log with its channel, thread, kind, text hash, approver and time (never the text).
 
 #### The private route
 
 Each new post, reply and edit is screened before anything is stored. A match:
-- creates an empty stub task (no content, unassigned) instead of a real task, or adds a content-free note to the existing one;
+- creates an empty stub task (no content) instead of a real task, assigned to the forum's owner agent and woken so someone in Paperclip is told, or adds a content-free note to the existing one;
 - alerts the staff channel and `intakePrivateAlertChannelId`, with the thread link, and asks the moderators to hide the post where the route says so;
-- pauses the thread: nothing more is recorded and the liaison can't reply there;
+- pauses the thread: nothing more is recorded, the liaison isn't woken for it, and if it tries to reply it is told the thread is paused for the team and to finish its task;
 - posts the route's approved fixed reply, unless public replies are off:
 
   | Route | Reply | Moderators hide the post |
@@ -395,8 +397,8 @@ If it was a false alarm, a moderator runs `/community release thread:<thread>` t
 
 #### Deletions
 
-- A member who edits a message replaces the stored copy; deleting a message or the whole post purges it from the task documents, the triage report and plugin state.
-- For a deletion request, a moderator runs `/community forget user:<member>`. It purges everything stored from that member (the whole thread for posts they started), reads it all back, and says whether any copy is left.
+- A member who edits a message replaces the stored copy; deleting a message or the whole post purges it from the task documents, the triage report and plugin state. A purged post's **Discord thread** document stays, saying only "This Discord post was deleted, and its stored copy was removed."
+- For a deletion request, a moderator runs `/community forget user:<member>`. It purges everything stored from that member (the whole thread for posts they started), reads it all back, and says whether any copy is left. A document it couldn't delete or couldn't read back is listed as still stored, and running the command again retries.
 - Not covered: Discord itself, and anything an agent copied into its own comments or run logs.
 
 #### What the bot ignores
@@ -409,6 +411,8 @@ If it was a false alarm, a moderator runs `/community release thread:<thread>` t
 Rate limits are kept in memory, so a worker restart resets them. Discord's own forum slowmode is a useful second layer.
 
 Each post maps to exactly one task. The mapping is stored in plugin state and the task records the thread ID as its origin, so a restart, gateway resume or redelivered event never files a second task.
+
+Posts and replies made while the plugin was restarting (every upgrade restarts it) are picked up when it starts again. The bot looks through the open threads in the intake forums (`defaultGuildId` must be set). It files posts from the last 7 days that have no task, and records newer messages in threads it already filed, the same way it would have live. It reads at most 50 threads and 200 messages per thread. The per-person post and reply limits count by when each post or message was made, so days of backlog are not treated as a burst. It sends nothing of its own: only what filing the post or receiving the message live would have sent, such as the 👀 on a newly filed post. A post over the limit is not filed, and no notice is posted.
 
 ### Voice transcription setup
 
@@ -511,7 +515,8 @@ Not in this phase: text-to-speech output, per-agent voices, cost guards.
 | `register_custom_command` | 4 | Register a !command for Discord users |
 | `register_watch` | 5 | Register a watch condition for proactive suggestions |
 | `discord_intake_reply` | - | Reply (from a template or as a draft for approval), correct or delete the bot's post, and set the forum tag in an intake thread; only the forum's liaison agent, as its public-reply mode allows |
-| `discord_intake_triage` | - | File the owner's triage task for an intake thread from a fixed form; only the forum's liaison agent |
+| `discord_intake_triage` | - | File the owner's triage task for an intake thread from a fixed form, or add the reporter's later messages to it; only the forum's liaison agent |
+| `discord_intake_escalate` | - | Hand an intake thread to the team: a staff-channel alert with the liaison's reason, and the thread stops waking the liaison; only the forum's liaison agent |
 
 ## Credits
 

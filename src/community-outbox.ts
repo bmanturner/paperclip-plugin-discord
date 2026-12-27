@@ -59,12 +59,16 @@ export async function discordRequest<T>(
     const data = response.status === 204 ? null : ((await response.json()) as T);
     return { ok: true, status: response.status, data };
   } catch (error) {
+    // A status here is Discord's own answer (429, 5xx) that retrying could not
+    // get past in time; the request itself was refused, so nothing was sent.
+    const status = (error as { status?: unknown } | null)?.status;
     ctx.logger.warn("Discord intake: Discord API request errored", {
       method,
       path,
+      status: typeof status === "number" ? status : null,
       errorMessage: error instanceof Error ? error.message : String(error),
     });
-    return { ok: false, status: 0, data: null };
+    return { ok: false, status: typeof status === "number" ? status : 0, data: null };
   }
 }
 
@@ -307,5 +311,6 @@ function refusal(status: number): string {
   if (status === 423) return "The community bot is stopped (kill switch). Nothing was sent to Discord.";
   if (status === 403) return "Discord refused: the bot lacks permission in that channel.";
   if (status === 404) return "Discord could not find that channel or message.";
+  if (status === 429) return "Discord is rate limiting the bot right now, so nothing was sent to Discord.";
   return "Discord did not accept the message. Check the plugin logs before retrying.";
 }

@@ -29,12 +29,16 @@ function makeCtx() {
     agents: { pause: vi.fn(async (id: string) => ({ id, status: "paused" })) },
     http: { fetch: vi.fn(async () => new Response(JSON.stringify({ id: "1" }), { status: 200 })) },
   };
+  // Discord is called with the runtime's fetch (src/discord-api.ts).
+  vi.stubGlobal("fetch", fake.http.fetch);
   // Only what /community touches.
   return { ctx: fake as unknown as PluginContext, fake };
 }
 
 function makeIntake(
-  overrides: Partial<Record<"liaisonAgentIds" | "forgetUser" | "releaseThread" | "setupProblems" | "lastCatchUp" | "openPosts", unknown>> = {},
+  overrides: Partial<
+    Record<"liaisonAgentIds" | "forgetUser" | "releaseThread" | "wakeOwedThreads" | "setupProblems" | "lastCatchUp" | "openPosts", unknown>
+  > = {},
 ) {
   const fake = {
     lastCatchUp: null,
@@ -45,6 +49,7 @@ function makeIntake(
       async (): Promise<ForgetReport> => ({ threads: 2, threadsPurged: 1, messagesRemoved: 3, verified: true, problems: [] }),
     ),
     releaseThread: vi.fn(async () => "Released: filed as a normal report (FOG-9 in Paperclip)."),
+    wakeOwedThreads: vi.fn(async () => {}),
     ...overrides,
   };
   return { intake: fake as unknown as ForumIntake, fake };
@@ -100,6 +105,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   setDiscordSendGate(null);
+  vi.unstubAllGlobals();
 });
 
 describe("/community", () => {
