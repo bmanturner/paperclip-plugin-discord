@@ -89,6 +89,18 @@ describe("renderTemplate: the approved wording", () => {
     }
   });
 
+  it("fixed with the release it shipped in (FOG-170)", () => {
+    for (const version of ["1.4.2", "1.0.23+20", "2.0", " 1.4.2 "]) {
+      expect(ok(renderTemplate("status", { status: "fixed", version }, bug))).toBe(
+        `This is fixed in version ${version.trim()}, live now. If you still see it after refreshing the page or restarting the app, reply here.`,
+      );
+    }
+    // No version: the approved text above, unchanged.
+    expect(ok(renderTemplate("status", { status: "fixed", version: null }, feature))).toBe(
+      "This is fixed and live now. If you still see it after refreshing the page or restarting the app, reply here.",
+    );
+  });
+
   it("duplicate", () => {
     expect(ok(renderTemplate("duplicate", { duplicateOf: "FOG-9" }, bug))).toBe(
       `Thanks! This one's already being tracked here: ${DUP_URL}. Anything you add there helps.`,
@@ -118,6 +130,12 @@ describe("renderTemplate: refusals", () => {
     ["slots as an array", "status", ["triaged"], /must be an object with: status/],
     ["a safety message not on the list", "safety", { message: "Please call me" }, /one of: self_harm, threat/],
     ["safety without its slot", "safety", {}, /"message" slot is required/],
+    ["a version on another status", "status", { status: "in_progress", version: "1.4.2" }, /only goes with status fixed/],
+    ["a version with words", "status", { status: "fixed", version: "1.4.2, live now" }, /must be a version number such as 1\.4\.2/],
+    ["a v-prefixed version", "status", { status: "fixed", version: "v1.4.2" }, /must be a version number/],
+    ["a version shaped like an IP address", "status", { status: "fixed", version: "10.0.0.1" }, /must be a version number/],
+    ["a single number", "status", { status: "fixed", version: "142" }, /must be a version number/],
+    ["a numeric version", "status", { status: "fixed", version: 1.4 }, /must be a version number/],
   ];
   for (const [name, kind, slots, reason] of cases) {
     it(`refuses ${name}`, () => {

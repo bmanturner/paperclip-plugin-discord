@@ -1,5 +1,6 @@
 /**
- * The liaison's two agent tools, declared once for the manifest and the worker.
+ * The liaison's two agent tools and intake's scheduled sweep, declared once for
+ * the manifest and the worker.
  */
 import { describeTemplates, REPLY_KINDS, SURFACES } from "./community-templates.js";
 
@@ -29,7 +30,8 @@ export const INTAKE_REPLY_TOOL = {
       },
       slots: {
         type: "object",
-        description: "Fixed slots for missing_details, status, duplicate and safety (welcome and logged take none)",
+        description:
+          'Fixed slots for missing_details, status, duplicate and safety (welcome and logged take none). A fixed status may name its release: {"status": "fixed", "version": "1.4.2"}',
       },
       tag: {
         type: "string",
@@ -47,6 +49,15 @@ export const INTAKE_REPLY_TOOL = {
     },
     required: ["task"],
   },
+};
+
+/** Tells liaisons about fixes that shipped and archives quiet, finished threads (ForumIntake.sweep). */
+export const INTAKE_SWEEP_JOB = {
+  jobKey: "discord-intake-sweep",
+  displayName: "Discord Intake Sweep",
+  description:
+    "Wakes the community liaison when a triage task is labelled released, and archives intake threads tagged Fixed, Won't do or Duplicate after intakeArchiveAfterDays without a message.",
+  schedule: "*/15 * * * *",
 };
 
 export const INTAKE_TRIAGE_TOOL = {

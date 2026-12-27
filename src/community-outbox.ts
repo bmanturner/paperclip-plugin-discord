@@ -218,6 +218,19 @@ export class CommunityOutbox {
     return { ok: true };
   }
 
+  /**
+   * Archive a thread (never lock it: anyone can still reply, which reopens it).
+   * Refused while the bot is stopped; audited like a send, without text.
+   */
+  async archive(message: Omit<OutboxMessage, "text">): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const stopped = this.blocked();
+    if (stopped) return { ok: false, reason: stopped };
+    const result = await discordRequest(this.ctx, this.token, "PATCH", `/channels/${message.channelId}`, { archived: true });
+    if (!result.ok) return { ok: false, reason: refusal(result.status) };
+    await this.audit("archived", { ...message, text: "" }, message.channelId, null);
+    return { ok: true };
+  }
+
   private prepare(message: OutboxMessage): { ok: true; text: string; hash: string } | { ok: false; reason: string } {
     const stopped = this.blocked();
     if (stopped) return { ok: false, reason: stopped };
@@ -258,7 +271,7 @@ export class CommunityOutbox {
   }
 
   private async audit(
-    action: "sent" | "edited" | "deleted" | "reacted" | "unreacted",
+    action: "sent" | "edited" | "deleted" | "reacted" | "unreacted" | "archived",
     message: OutboxMessage,
     messageId: string,
     hash: string | null,
