@@ -94,7 +94,7 @@ function communityConfig(overrides: Record<string, unknown> = {}) {
     intakePublicReplyMode: "live",
     intakeStaffChannelId: STAFF,
     intakeDraftApproverIds: [APPROVER],
-    intakeTags: ["Fixed"],
+    intakeTags: ["Fixed", "Triaged"],
     ...overrides,
   });
 }
@@ -154,7 +154,14 @@ function fakeDiscord() {
       return respond(200, { id, channel_id: m[1], content: call.body?.content });
     }
     if (path === `/channels/${FORUM}`) {
-      return respond(200, { id: FORUM, type: 15, available_tags: [{ id: "901", name: "Fixed" }] });
+      return respond(200, {
+        id: FORUM,
+        type: 15,
+        available_tags: [
+          { id: "901", name: "Fixed" },
+          { id: "902", name: "Triaged" },
+        ],
+      });
     }
     m = /^\/channels\/(\d+)$/.exec(path);
     // A thread, with a tag the reporter picked.
@@ -535,7 +542,7 @@ describe("forum intake in the worker", () => {
       intakePublicReplyMode: "live",
       intakeStaffChannelId: STAFF,
       intakeDraftApproverIds: [APPROVER],
-      intakeTags: ["Fixed"],
+      intakeTags: ["Fixed", "Triaged"],
     });
     const host = buildHost(config);
     await definition().setup(host.ctx);
@@ -563,11 +570,11 @@ describe("forum intake in the worker", () => {
     expect(host.fake.issues.createComment).not.toHaveBeenCalled();
 
     const reply = tool(host, "discord_intake_reply");
-    expect((await reply({ task: "FOG-1", kind: "status", tag: "fixed" }, liaisonRun)).error).toBeUndefined();
+    expect((await reply({ task: "FOG-1", kind: "status", tag: "triaged" }, liaisonRun)).error).toBeUndefined();
     const patches = host.discord.writesSince(mark).filter((call) => call.method === "PATCH");
     expect(patches).toHaveLength(1);
     expect(patches[0].path).toBe(`/channels/${THREAD}`);
-    expect(patches[0].body).toEqual({ applied_tags: ["901", "700"] });
+    expect(patches[0].body).toEqual({ applied_tags: ["902", "700"] });
   });
 
   it("rejects a malformed intake forum in validation", async () => {
@@ -590,7 +597,7 @@ describe("red team", () => {
 
     // The liaison's next reply sets a tag first; hold its read of the forum's tags.
     const held = host.discord.hold((call) => call.method === "GET" && call.path === `/channels/${FORUM}`);
-    const inFlight = reply({ task: "FOG-1", kind: "status", text: "A fix ships tomorrow.", tag: "Fixed" }, liaisonRun);
+    const inFlight = reply({ task: "FOG-1", kind: "status", text: "A fix ships tomorrow.", tag: "Triaged" }, liaisonRun);
     await vi.waitFor(() => expect(held.reached()).toBe(true));
 
     const mark = host.discord.calls.length;
@@ -640,7 +647,7 @@ describe("red team", () => {
     const { host, reply, gw } = await startCommunity();
     await gw.options.onThreadCreate(newPost(THREAD));
     // Apologies always wait for a person.
-    const queued = await reply({ task: "FOG-1", kind: "apology", text: "Sorry, that was our bug.", tag: "Fixed" }, liaisonRun);
+    const queued = await reply({ task: "FOG-1", kind: "apology", text: "Sorry, that was our bug.", tag: "Triaged" }, liaisonRun);
     expect(queued.content).toMatch(/Queued for approval/);
     expect(host.discord.posts(THREAD)).toEqual([]);
     const buttons = draftButtons(host);

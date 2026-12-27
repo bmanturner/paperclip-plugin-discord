@@ -34,7 +34,7 @@ export const INTAKE_REPLY_TOOL = {
       slots: {
         type: "object",
         description:
-          'Fixed slots for status, duplicate and safety (welcome and logged take none). A fixed status may name its release: {"status": "fixed", "version": "1.4.2"}',
+          'Fixed slots for status, duplicate and safety (welcome and logged take none). {"status": "fixed"} goes out only once the team has labelled the triage task released; the bot names that version.',
       },
       tag: {
         type: "string",

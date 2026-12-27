@@ -177,7 +177,7 @@ describe("cleanOutboundText: whitespace and idempotence", () => {
     const duplicateUrl = `https://discord.com/channels/${GUILD}/300000000000000001`;
     const texts: string[] = [];
     for (const reportKind of ["bug", "feature"] as ReportKind[]) {
-      const ctx = { reportKind, duplicateUrl };
+      const ctx = { reportKind, duplicateUrl, release: "1.4.2+45" };
       const slotSets: [Parameters<typeof renderTemplate>[0], unknown][] = [
         ["welcome", {}],
         ["logged", {}],

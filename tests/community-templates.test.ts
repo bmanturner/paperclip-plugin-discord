@@ -51,9 +51,9 @@ describe("renderTemplate: the approved wording", () => {
       planned: "Update: this is now marked *Planned*. That isn't a date, but I'll post here when there's more to share.",
       in_progress: "Update: the team is working on this now. I'll post here once it's live.",
       fix_coming: "Update: the fix is done and will be in an upcoming release. I'll post here once it's out.",
-      fixed: "This is fixed and live now. If you still see it after refreshing the page or restarting the app, reply here.",
     };
-    expect(Object.keys(STATUS_VALUES)).toEqual(Object.keys(expected));
+    // fixed is covered below: it needs the release gate.
+    expect(Object.keys(STATUS_VALUES)).toEqual([...Object.keys(expected), "fixed"]);
     for (const [status, text] of Object.entries(expected)) {
       expect(ok(renderTemplate("status", { status }, bug))).toBe(text);
       expect(ok(renderTemplate("status", { status }, feature))).toBe(text);
@@ -71,8 +71,8 @@ describe("renderTemplate: the approved wording", () => {
     expect(ok(renderTemplate("status", { status: "in_progress" }, { ...bug, publicReason: "It only happens on tablets" }))).toBe(
       "Update: the team is working on this now. From the team: It only happens on tablets. I'll post here once it's live.",
     );
-    // A fixed status naming its release never carries an older reason.
-    expect(ok(renderTemplate("status", { status: "fixed", version: "1.4.2" }, { ...bug, publicReason }))).not.toContain("From the team");
+    // A fixed status names its release and never carries an older reason.
+    expect(ok(renderTemplate("status", { status: "fixed" }, { ...bug, publicReason, release: "1.4.2" }))).not.toContain("From the team");
   });
 
   it("fix_coming names the app from the triage form's surface (FOG-179)", () => {
@@ -91,16 +91,20 @@ describe("renderTemplate: the approved wording", () => {
     );
   });
 
-  it("fixed with the release it shipped in (FOG-170)", () => {
-    for (const version of ["1.4.2", "1.0.23+20", "2.0", " 1.4.2 "]) {
-      expect(ok(renderTemplate("status", { status: "fixed", version }, bug))).toBe(
-        `This is fixed in version ${version.trim()}, live now. If you still see it after refreshing the page or restarting the app, reply here.`,
+  it("fixed says live only with the release from the triage task's released label (FOG-170, FOG-185)", () => {
+    for (const release of ["1.4.2", "1.0.23+20", "2.0", " 1.4.2 "]) {
+      expect(ok(renderTemplate("status", { status: "fixed" }, { ...feature, release }))).toBe(
+        `This is fixed in version ${release.trim()}, live now. If you still see it after refreshing the page or restarting the app, reply here.`,
       );
     }
-    // No version: the approved text above, unchanged.
-    expect(ok(renderTemplate("status", { status: "fixed", version: null }, feature))).toBe(
-      "This is fixed and live now. If you still see it after refreshing the page or restarting the app, reply here.",
-    );
+    // A Fixed verdict with no released label never becomes "live now", whatever the team's reason says.
+    for (const release of [undefined, null, "", "  "]) {
+      const reason = refused(renderTemplate("status", { status: "fixed" }, { ...bug, release, publicReason: "It has been fixed." }));
+      expect(reason).toMatch(/labelled the triage task "released" .* no such label yet/);
+    }
+    for (const release of ["next week", "v1.4.2", "10.0.0.1", "142", "1.4.2, live now"]) {
+      expect(refused(renderTemplate("status", { status: "fixed" }, { ...bug, release }))).toMatch(/"released" label isn't a version number/);
+    }
   });
 
   it("duplicate", () => {
@@ -127,12 +131,8 @@ describe("renderTemplate: refusals", () => {
     ["slots as an array", "status", ["triaged"], /must be an object with: status/],
     ["a safety message not on the list", "safety", { message: "Please call me" }, /one of: self_harm, threat/],
     ["safety without its slot", "safety", {}, /"message" slot is required/],
-    ["a version on another status", "status", { status: "in_progress", version: "1.4.2" }, /only goes with status fixed/],
-    ["a version with words", "status", { status: "fixed", version: "1.4.2, live now" }, /must be a version number such as 1\.4\.2/],
-    ["a v-prefixed version", "status", { status: "fixed", version: "v1.4.2" }, /must be a version number/],
-    ["a version shaped like an IP address", "status", { status: "fixed", version: "10.0.0.1" }, /must be a version number/],
-    ["a single number", "status", { status: "fixed", version: "142" }, /must be a version number/],
-    ["a numeric version", "status", { status: "fixed", version: 1.4 }, /must be a version number/],
+    // The liaison can't name a release: only the triage task's label can (FOG-185).
+    ["a version slot", "status", { status: "fixed", version: "1.4.2" }, /no slot "version"\. Allowed slots: status/],
   ];
   for (const [name, kind, slots, reason] of cases) {
     it(`refuses ${name}`, () => {

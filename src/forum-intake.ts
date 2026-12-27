@@ -30,7 +30,9 @@
  *
  * Closing the loop (`sweep`, a scheduled job): once the owner's triage task
  * carries the `released` label with a version, the liaison is woken to post
- * the `fixed` status with it, and a thread tagged Fixed, Won't do or Duplicate
+ * the `fixed` status, which names that version. That label is the only thing
+ * that lets the bot say a fix is live or set the Fixed tag (FOG-185): a Fixed
+ * verdict alone is refused. A thread tagged Fixed, Won't do or Duplicate
  * that has been quiet for intakeArchiveAfterDays is archived (never locked).
  *
  * Trust boundary: community members never act in Paperclip. Their messages are
@@ -2641,6 +2643,11 @@ export class ForumIntake {
         return { error: `A fixed status sets the "${fixedTag}" tag, so it can't set "${tag}". Nothing changed in Discord.` };
       }
       tag = fixedTag;
+    } else if (tag && tag.toLowerCase() === FIXED_TAG.toLowerCase()) {
+      // The tag says "live" as loudly as the text, so it needs the same release gate (FOG-185).
+      return {
+        error: `The "${tag}" tag tells people the fix is live, so it comes only with a fixed status (kind status, slots {"status": "fixed"}), which the bot posts once the team has labelled the triage task released. Nothing changed in Discord.`,
+      };
     }
 
     const delivery: Delivery = {
@@ -2796,12 +2803,17 @@ export class ForumIntake {
       }
       const duplicateUrl = duplicateOf ? threadUrl(record.guildId, duplicateOf.threadId) : null;
       let team: { publicReason: string | null; surface: string | null } = { publicReason: null, surface: null };
-      if (kind === "status" && slotValue(slots, "version") === null) {
+      let release: string | null = null;
+      if (kind === "status" && slotValue(slots, "status") === "fixed") {
+        const found = await this.releaseLabel(record);
+        if (typeof found !== "object") return { error: `${found} Nothing changed in Discord.` };
+        release = found.release;
+      } else if (kind === "status") {
         const found = await this.teamWord(record, forum);
         if (typeof found === "string") return { error: `${found} Nothing changed in Discord.` };
         team = found;
       }
-      const rendered = renderTemplate(kind, slots ?? {}, { reportKind: forum.kind, duplicateUrl, ...team });
+      const rendered = renderTemplate(kind, slots ?? {}, { reportKind: forum.kind, duplicateUrl, release, ...team });
       if (!rendered.ok) return { error: `${rendered.reason} Nothing changed in Discord.` };
       const cleaned = cleanOutboundText(rendered.text, this.policy(DRAFT_TEXT_LIMIT));
       if (!cleaned.ok) return { error: cleaned.reason };
@@ -2812,6 +2824,25 @@ export class ForumIntake {
     const cleaned = cleanOutboundText(freeText, this.policy(DRAFT_TEXT_LIMIT));
     if (!cleaned.ok) return { error: `${cleaned.reason} Nothing changed in Discord.` };
     return { text: cleaned.text, fromTemplate: false, duplicateOf: null };
+  }
+
+  /**
+   * The release gate for a fixed status (FOG-185): the `released` label on the
+   * thread's newest triage task that has one, as the team set it once the
+   * release was confirmed live. The template checks it is a version. An error
+   * string when a triage task can't be read.
+   */
+  private async releaseLabel(record: IntakeThreadRecord): Promise<{ release: string | null } | string> {
+    try {
+      for (const link of [...(record.triage ?? [])].reverse()) {
+        const triage = await this.ctx.issues.get(link.issueId, this.companyId);
+        const label = (triage as (Issue & { kvLabels?: Record<string, string> }) | null)?.kvLabels?.[RELEASE_LABEL]?.trim();
+        if (label) return { release: label };
+      }
+    } catch (error) {
+      return `Could not read the triage task for its released label (${errorMessage(error)}).`;
+    }
+    return { release: null };
   }
 
   /**
@@ -4133,7 +4164,7 @@ export class ForumIntake {
         record.issueId,
         [
           `The fix shipped: ${taskLink(triage.identifier ?? null)} is labelled released in version **${label}**.`,
-          `Tell the reporter with \`discord_intake_reply\`: kind \`status\`, slots \`{"status": "fixed", "version": "${label}"}\`. That also sets the thread's Fixed tag.`,
+          `Tell the reporter with \`discord_intake_reply\`: kind \`status\`, slots \`{"status": "fixed"}\`. The bot names the version, and that also sets the thread's Fixed tag.`,
         ].join(" "),
       );
       await this.wakeIssue(record.issueId, `discord-intake-released:${triage.id}:${label}`);
@@ -4551,7 +4582,7 @@ function triageDescription(input: {
     "Verdict: <Triaged | Planned | In progress | Fix coming | Fixed | Won't do | Duplicate of ABC-123>",
     "Public reason: <one or two sentences the community can read>",
     "",
-    "Fix coming means the fix is done but not yet in a release people have; Fixed means it is live for them. The liaison quotes the public reason word for word in its update. For Duplicate, name the other report's Discord intake task (its community thread task, not a triage or engineering task). Never put task IDs, links or internal details in the public reason.",
+    "Fix coming means the fix is done but not yet in a release people have; Fixed means it is live for them, and the community hears it only once this task has the `released` label below. The liaison quotes the public reason word for word in its update. For Duplicate, name the other report's Discord intake task (its community thread task, not a triage or engineering task). Never put task IDs, links or internal details in the public reason.",
     "**To ask the reporter something**, check the code and data first. If neither answers it, comment a line `Question for reporter: <one or two short questions the community can read>`. The liaison asks it in the thread in its own words, and the answer comes back here as a follow-up. Same rules as the public reason: no task IDs, links or internal details.",
     `Once the fix is confirmed live, set the key-value label \`${RELEASE_LABEL}\` on this task to the version it shipped in (for example \`${RELEASE_LABEL}: 1.4.2\`). The plugin then wakes the liaison to tell the reporter. Never set it before the release is live.`,
   );

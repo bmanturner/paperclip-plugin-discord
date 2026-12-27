@@ -502,6 +502,15 @@ function reply(rig: Rig, input: Json) {
   return rig.intake.communityReply({ agentId: LIAISON, task: "FOG-1", ...input });
 }
 
+/** Files the intake task's triage task and labels it released: the gate a fixed status needs (FOG-185). */
+async function released(rig: Rig, version = "1.4.2", task = "FOG-1"): Promise<Json> {
+  const filed = (await rig.intake.fileTriage({ agentId: LIAISON, task, summary: "Crash when opening settings" })) as Json;
+  expect(filed.error).toBeUndefined();
+  const triage = rig.issues.filter((issue) => issue.originKind === TRIAGE_ORIGIN).at(-1)!;
+  triage.kvLabels = { released: version };
+  return triage;
+}
+
 function buttonIds(body: Json): Record<string, string> {
   const row = (body.components as Json[])[0]!;
   return Object.fromEntries((row.components as Json[]).map((b) => [b.label, b.custom_id]));
@@ -1165,6 +1174,7 @@ describe("status reactions: following the post", () => {
   it("✅ for fixed; a reporter reply afterwards puts back 👀, a moderator's does not", async () => {
     const rig = setup(modeConfig("live"));
     await post(rig);
+    await released(rig);
     await reply(rig, status("fixed"));
     expect(onPost(rig)).toEqual(["✅"]);
     await say(rig, "Confirmed fixed on our side", MODERATOR);
@@ -1191,11 +1201,11 @@ describe("status reactions: following the post", () => {
   it("follows status tags, from the liaison or set by hand, and ignores the echo of its own tag edit", async () => {
     const rig = setup(modeConfig("live"));
     await post(rig);
-    await reply(rig, { kind: "status", tag: "Fixed" });
-    expect(onPost(rig)).toEqual(["✅"]);
-    const fixed = rig.discord.threads.get(THREAD)!.applied_tags;
+    await reply(rig, { kind: "status", tag: "Duplicate" });
+    expect(onPost(rig)).toEqual(["🔁"]);
+    const duplicate = rig.discord.threads.get(THREAD)!.applied_tags;
     // Discord echoes the plugin's own tag edit as a thread update.
-    await rig.intake.handleThreadUpdate({ id: THREAD, name: "Crash on settings", applied_tags: fixed });
+    await rig.intake.handleThreadUpdate({ id: THREAD, name: "Crash on settings", applied_tags: duplicate });
     expect(rig.discord.reactions).toHaveLength(2);
 
     const wontDo = rig.discord.forumTags.get(BUG_FORUM)!.find((t) => t.name === "Won't do")!;
@@ -1230,6 +1240,7 @@ describe("status reactions: following the post", () => {
     const restarted = { ...rig, intake: makeIntake(rig.host, modeConfig("live")) };
     await reply(restarted, status("in_progress"));
     expect(onPost(rig)).toEqual(["🛠️"]);
+    await released(restarted);
     await reply(restarted, status("fixed"));
     expect(onPost(rig)).toEqual(["✅"]);
     expect(rig.discord.unreactions.at(-1)!.emoji).toBe("🛠️");
@@ -1248,6 +1259,7 @@ describe("status reactions: following the post", () => {
   it("logs a refused removal and still adds the new reaction; a deleted post crashes nothing", async () => {
     const rig = setup(modeConfig("live"));
     await post(rig);
+    await released(rig);
     rig.discord.unreactionError = 403;
     const result = await reply(rig, status("triaged"));
     expect((result as Json).content).toMatch(/Posted/);
@@ -1287,6 +1299,7 @@ describe("status reactions: following the post", () => {
       [THREAD, "seen"],
       [THREAD_B, "need_info"],
     ]);
+    await released(rig);
     await reply(rig, status("fixed"));
     expect((await rig.intake.openPosts()).map((p) => p.threadId)).toEqual([THREAD_B]);
     await rig.intake.handleThreadDelete({ id: THREAD_B, guild_id: GUILD, parent_id: BUG_FORUM });
@@ -1464,7 +1477,7 @@ describe("liaison replies by mode", () => {
     await post(rig);
     // Without access to the forum, its tags can't be read.
     rig.discord.channelErrors.set(BUG_FORUM, 403);
-    const result = (await reply(rig, { kind: "status", text: "Fixed in 1.4.3, see https://flippd.gg/changelog", tag: "Fixed" })) as Json;
+    const result = (await reply(rig, { kind: "status", text: "Fixed in 1.4.3, see https://flippd.gg/changelog", tag: "Planned" })) as Json;
     const sent = `${DISCLOSURE}\nFixed in 1.4.3, see <https://flippd.gg/changelog>`;
     expect(result).toEqual({
       content: `Posted in the Discord thread: https://discord.com/channels/${GUILD}/${THREAD}\nThe tag could not be set: Could not read the forum's tags from Discord.\nText sent:\n${sent}`,
@@ -1473,7 +1486,7 @@ describe("liaison replies by mode", () => {
     expect(rig.discord.tagNames(THREAD)).toEqual([]);
     expect(rig.commentsOn("issue-1").at(-1)).toMatch(/replied in the \[Discord thread\].*The tag could not be set/);
     // A tag-only reply that fails changes nothing.
-    expect(((await reply(rig, { kind: "status", tag: "Fixed" })) as Json).error).toMatch(/Could not read the forum's tags/);
+    expect(((await reply(rig, { kind: "status", tag: "Planned" })) as Json).error).toMatch(/Could not read the forum's tags/);
   });
 
   it("corrects and deletes the bot's own posts, and only those", async () => {
@@ -2788,7 +2801,6 @@ describe("closing the loop", () => {
   const THREAD_C = "500000000000000003";
   const DAY = 24 * 60 * 60 * 1000;
   const T0 = Date.parse("2026-12-01T12:00:00.000Z");
-  const FIXED_TEXT = "This is fixed and live now. If you still see it after refreshing the page or restarting the app, reply here.";
 
   /** The Discord id of a message sent at `ms`. */
   function snowflakeAt(ms: number): string {
@@ -2817,50 +2829,59 @@ describe("closing the loop", () => {
     return rig.issues.find((issue) => issue.originKind === TRIAGE_ORIGIN)!;
   }
 
-  it("fixed with a version posts the versioned text and sets the Fixed tag", async () => {
+  it("fixed names the version from the triage task's released label and sets the Fixed tag", async () => {
     const rig = setup(modeConfig("live"));
     await post(rig);
-    const result = await reply(rig, { kind: "status", slots: { status: "fixed", version: "1.4.2" } });
+    await released(rig, "1.4.2+45");
+    const result = await reply(rig, { kind: "status", slots: { status: "fixed" } });
     expect((result as Json).content).toMatch(/Posted in the Discord thread: .*\nSet the tag "Fixed"\./);
     expect(rig.discord.postsIn(THREAD)[0]!.body.content).toBe(
-      `${DISCLOSURE}\nThis is fixed in version 1.4.2, live now. If you still see it after refreshing the page or restarting the app, reply here.`,
+      `${DISCLOSURE}\nThis is fixed in version 1.4.2+45, live now. If you still see it after refreshing the page or restarting the app, reply here.`,
     );
     expect(rig.discord.tagNames(THREAD)).toEqual(["Fixed"]);
   });
 
-  it("fixed without a version posts today's text and still sets the Fixed tag", async () => {
+  it("never says live or tags Fixed until the triage task is labelled released (FOG-185)", async () => {
     const rig = setup(modeConfig("live"));
     await post(rig);
-    expect(((await reply(rig, { kind: "status", slots: { status: "fixed" } })) as Json).content).toMatch(/Set the tag "Fixed"\./);
-    expect(rig.discord.postsIn(THREAD)[0]!.body.content).toBe(`${DISCLOSURE}\n${FIXED_TEXT}`);
-    expect(rig.discord.tagNames(THREAD)).toEqual(["Fixed"]);
-  });
-
-  it("refuses fixed with a bad version with a clear message, posting and tagging nothing", async () => {
-    const rig = setup(modeConfig("live"));
-    await post(rig);
-    for (const version of ["1.4.2 is out", "v1.4.2", "10.0.0.1", "latest", 142]) {
-      const result = (await reply(rig, { kind: "status", slots: { status: "fixed", version } })) as Json;
-      expect(result.error).toMatch(/The "version" slot must be a version number such as 1\.4\.2 .*Nothing changed in Discord\./);
+    const fixed = { kind: "status", slots: { status: "fixed" } };
+    // No triage task yet, then a triage task whose team verdict is Fixed but has no label.
+    expect(((await reply(rig, fixed)) as Json).error).toMatch(/no such label yet.*Nothing changed in Discord\./);
+    const triage = await released(rig);
+    delete triage.kvLabels;
+    rig.commentAs(triage.id, "Verdict: Fixed\nPublic reason: It has been fixed.", { agentId: SKILLSHOT }, "2026-12-27T16:00:00.000Z");
+    expect(((await reply(rig, fixed)) as Json).error).toMatch(/no such label yet/);
+    // The liaison can't name a release itself, nor set the Fixed tag on any other reply.
+    expect(((await reply(rig, { ...fixed, slots: { status: "fixed", version: "1.4.2" } })) as Json).error).toMatch(/no slot "version"/);
+    for (const input of [
+      { kind: "status", tag: "Fixed" },
+      { kind: "status", slots: { status: "triaged" }, tag: "fixed" },
+      { kind: "other", text: "All sorted now.", tag: "Fixed" },
+    ]) {
+      expect(((await reply(rig, input)) as Json).error).toMatch(/"Fixed" tag tells people the fix is live.*Nothing changed in Discord\./i);
     }
-    const planned = (await reply(rig, { kind: "status", slots: { status: "planned", version: "1.4.2" } })) as Json;
-    expect(planned.error).toMatch(/only goes with status fixed/);
-    expect(rig.discord.posts).toEqual([]);
+    triage.kvLabels = { released: "next week" };
+    expect(((await reply(rig, fixed)) as Json).error).toMatch(/"released" label isn't a version number/);
+    expect(rig.discord.postsIn(THREAD)).toEqual([]);
     expect(rig.discord.patches).toEqual([]);
+
+    triage.kvLabels = { released: "1.4.2" };
+    expect(((await reply(rig, fixed)) as Json).content).toMatch(/Posted/);
+    expect(rig.discord.postsIn(THREAD)[0]!.body.content).toContain("This is fixed in version 1.4.2, live now.");
   });
 
   it("keeps the Fixed tag on a fixed status: another tag is refused, and a draft carries it", async () => {
     const rig = setup(modeConfig("draft"));
     await post(rig);
+    await released(rig);
     const clash = (await reply(rig, { kind: "status", slots: { status: "fixed" }, tag: "Planned" })) as Json;
     expect(clash.error).toMatch(/sets the "Fixed" tag, so it can't set "Planned"/);
-    expect(((await reply(rig, { kind: "status", slots: { status: "fixed", version: "1.4.2" } })) as Json).content).toMatch(
-      /Queued for approval/,
-    );
+    expect(((await reply(rig, { kind: "status", slots: { status: "fixed" } })) as Json).content).toMatch(/Queued for approval/);
     expect(drafts(rig)[0]).toMatchObject({ tag: "Fixed", text: expect.stringContaining("fixed in version 1.4.2") });
 
     const untagged = setup(modeConfig("live", { intakeTags: ["Planned"] }));
     await post(untagged);
+    await released(untagged);
     const refused = (await reply(untagged, { kind: "status", slots: { status: "fixed" } })) as Json;
     expect(refused.error).toMatch(/"Fixed" is not one of the intake tags/);
     expect(untagged.discord.posts).toEqual([]);
@@ -2880,7 +2901,7 @@ describe("closing the loop", () => {
       COMPANY,
       expect.objectContaining({ idempotencyKey: "discord-intake-released:issue-2:1.4.2" }),
     );
-    expect(rig.commentsOn("issue-1").at(-1)).toContain('slots `{"status": "fixed", "version": "1.4.2"}`');
+    expect(rig.commentsOn("issue-1").at(-1)).toContain('slots `{"status": "fixed"}`');
     // Once per version; the sweep itself says nothing in Discord.
     expect((await rig.intake.sweep()).released).toBe(0);
     expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);

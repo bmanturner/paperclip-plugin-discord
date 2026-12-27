@@ -298,7 +298,7 @@ export function verdictReply(verdict: Verdict): string {
 		case "fix_coming":
 			return 'reply kind status, slots {"status":"fix_coming"}, tag In progress (the bot names the app from the triage form)';
 		case "fixed":
-			return 'reply kind status, slots {"status":"fixed"}, tag Fixed';
+			return 'reply kind status, slots {"status":"fixed"}, tag Fixed. The bot posts it only once the team has labelled the triage task released, and names that version; if it refuses because there is no label yet, say so in your comment and wait: you are woken when the label is set';
 		case "wont_do":
 			return "reply kind wont_do with the public reason as text, tag Won't do";
 		case "duplicate":

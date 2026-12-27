@@ -18,6 +18,11 @@
  * sign-off, Dec 26, 2026), with the welcome reworded to promise no questions
  * (FOG-173, Brendan's approval, Dec 27, 2026). Changing any word needs a new
  * approval from Brendan.
+ *
+ * Only the release gate can make a template say a fix is live (FOG-185): the
+ * fixed status renders only with the version from the triage task's `released`
+ * label, which the team sets once the release is confirmed live. A Fixed
+ * verdict on its own is not enough, so it is never turned into "live now".
  * Templates never restate the problem and carry no pinball nod: both need a
  * person's judgment, so they appear only in drafts a person approves. The
  * plugin adds the AI disclosure line separately, so none appears here.
@@ -91,7 +96,7 @@ export const STATUS_VALUES: Record<string, string> = {
   planned: "the task is marked Planned (no date is given)",
   in_progress: "the team is working on it now",
   fix_coming: "the fix is done but not yet in a release people have; the bot names the app from the triage form",
-  fixed: "the fix is live; only once Backbox has confirmed the release is live",
+  fixed: "the fix is live; the bot posts it only once the team has labelled the triage task released with the version, and names that version itself",
 };
 
 /** The fixed safety messages the `safety` kind can draft. */
@@ -108,12 +113,18 @@ export interface TemplateContext {
   duplicateUrl?: string | null;
   /**
    * The team's "Public reason:" from the triage task, already checked by outbound
-   * safety. A status update quotes it word for word, except a fixed status naming
-   * its release (the reason predates the release).
+   * safety. A status update quotes it word for word, except fixed, which names
+   * its release instead (the reason predates the release).
    */
   publicReason?: string | null;
   /** The triage form's surface (a SURFACES key), for fix_coming. Anything else means not on record. */
   surface?: string | null;
+  /**
+   * The release gate: the triage task's `released` label, as the team set it
+   * once the release was confirmed live. A fixed status renders only when this
+   * is a release version, and names it.
+   */
+  release?: string | null;
 }
 
 export type RenderResult = { ok: true; text: string } | { ok: false; reason: string };
@@ -137,10 +148,6 @@ const STATUS_TEXT: Record<string, { news: string; close: string }> = {
   planned: { news: "Update: this is now marked *Planned*.", close: "That isn't a date, but I'll post here when there's more to share." },
   in_progress: { news: "Update: the team is working on this now.", close: "I'll post here once it's live." },
   fix_coming: { news: "", close: "I'll post here once it's out." },
-  fixed: {
-    news: "This is fixed and live now.",
-    close: "If you still see it after refreshing the page or restarting the app, reply here.",
-  },
 };
 
 /** Where a finished fix will reach people, by the triage form's surface (FOG-179, Brendan's wording). */
@@ -178,7 +185,7 @@ export function isReleaseVersion(value: unknown): value is string {
 const SLOTS: Record<SlottedKind, readonly string[]> = {
   welcome: [],
   logged: [],
-  status: ["status", "version"],
+  status: ["status"],
   duplicate: ["duplicateOf"],
   safety: ["message"],
 };
@@ -227,15 +234,23 @@ function render(kind: SlottedKind, slots: Record<string, unknown>, ctx: Template
       return LOGGED_TEXT[ctx.reportKind];
     case "status": {
       const status = pickKey(STATUS_VALUES, requireSlot(slots, "status", `one of: ${listKeys(STATUS_VALUES)}`), "status");
-      if (!isGiven(slots, "version")) {
-        const reason = ctx.publicReason?.trim();
-        return [statusNews(status, ctx), ...(reason ? [fromTheTeam(reason)] : []), STATUS_TEXT[status]!.close].join(" ");
+      if (status === "fixed") {
+        const release = ctx.release?.trim();
+        if (!release) {
+          throw new SlotError(
+            'A fixed status tells people the fix is live, so it goes out only once the team has labelled the triage task "released" with the version it shipped in, and it has no such label yet. Don\'t post fixed until then: you are woken when the label is set.',
+          );
+        }
+        if (!isReleaseVersion(release)) {
+          throw new SlotError(
+            `The triage task's "released" label isn't ${RELEASE_VERSION_HINT}, so fixed can't name its release and was not posted. Wait for the team to correct the label.`,
+          );
+        }
+        // The only text that says a fix is live: it names the release the team confirmed (FOG-170, Brendan's wording).
+        return `This is fixed in version ${release}, live now. If you still see it after refreshing the page or restarting the app, reply here.`;
       }
-      if (status !== "fixed") throw new SlotError(`The "version" slot only goes with status fixed.`);
-      const version = typeof slots.version === "string" ? slots.version.trim() : slots.version;
-      if (!isReleaseVersion(version)) throw new SlotError(`The "version" slot must be ${RELEASE_VERSION_HINT}.`);
-      // The fixed status naming its release (FOG-170, Brendan's wording).
-      return `This is fixed in version ${version}, live now. If you still see it after refreshing the page or restarting the app, reply here.`;
+      const reason = ctx.publicReason?.trim();
+      return [statusNews(status, ctx), ...(reason ? [fromTheTeam(reason)] : []), STATUS_TEXT[status]!.close].join(" ");
     }
     case "duplicate": {
       const ref = requireSlot(slots, "duplicateOf", "the thread or issue this duplicates");
@@ -256,7 +271,7 @@ function render(kind: SlottedKind, slots: Record<string, unknown>, ctx: Template
  * - unknown slot names → refuse; every value must be from the fixed lists above (exact key match);
  * - free text anywhere → refuse (a string that is not a listed key is free text);
  * - welcome, logged: no slots;
- *   status: required `status` (key of STATUS_VALUES), optional `version` with fixed only (isReleaseVersion);
+ *   status: required `status` (key of STATUS_VALUES); fixed renders only with a release version in ctx.release;
  *   duplicate: required `duplicateOf` (a string the plugin already resolved: refuse if ctx.duplicateUrl
  *   is empty); safety: required `message` (key of SAFETY_MESSAGES).
  * Reasons list the allowed values so the agent can retry.
@@ -295,7 +310,7 @@ export function describeTemplates(): string {
     "logged: only once the triage task exists. No slots.",
     `status: posts a status update. Required status, one of: ${Object.entries(STATUS_VALUES)
       .map(([key, meaning]) => `${key} (${meaning})`)
-      .join("; ")}. The bot adds the team's latest "Public reason:" from the triage task word for word (not to a fixed status naming its release); never retype it. "Won't do" is not a status: use wont_do. fixed takes an optional version, the release the fix shipped in: ${RELEASE_VERSION_HINT}. Posting fixed also sets the thread's Fixed tag.`,
+      .join("; ")}. The bot adds the team's latest "Public reason:" from the triage task word for word (not to fixed); never retype it. "Won't do" is not a status: use wont_do. fixed takes no other slot: the bot names the version from the triage task's released label, and refuses fixed until the team sets it. Posting fixed also sets the thread's Fixed tag, the only way to set that tag.`,
     "duplicate: points to the existing thread. Required duplicateOf: the open intake task this duplicates (e.g. one under Possible duplicates on the task, if it really is the same issue); the plugin turns it into the link, sets the Duplicate tag unless you pass another tag, and links the two tasks.",
     `safety: the fixed safety message; never write your own. Required message: self_harm | threat (threats of violence or child safety).`,
   ].join("\n");
