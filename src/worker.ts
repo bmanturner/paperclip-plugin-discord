@@ -41,7 +41,7 @@ import { dmRedirectKey, ForumIntake, parseIntakeSettings, type IntakeSettings } 
 import { CommunityOutbox } from "./community-outbox.js";
 import { dmRedirect } from "./approved-texts.js";
 import { COMMUNITY_COMMAND, handleCommunityCommand, isCommunityCommand } from "./community-command.js";
-import { INTAKE_REPLY_TOOL, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
+import { INTAKE_REPLY_TOOL, INTAKE_SWEEP_JOB, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
 import { KillSwitch } from "./kill-switch.js";
 import {
   handleAcpOutput,
@@ -3111,6 +3111,12 @@ const plugin = definePlugin({
         details: p.details,
         quote: p.quote,
       });
+    });
+
+    ctx.jobs.register(INTAKE_SWEEP_JOB.jobKey, async () => {
+      const rt = await ensureRuntime(ctx);
+      if (!rt?.intake) return;
+      await rt.intake.sweep();
     });
 
     ctx.jobs.register("check-watches", async () => {

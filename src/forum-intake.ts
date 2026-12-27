@@ -25,6 +25,11 @@
  * Everything goes out through one door (src/community-outbox.ts): kill
  * switch, outbound safety, send caps and the audit log.
  *
+ * Closing the loop (`sweep`, a scheduled job): once the owner's triage task
+ * carries the `released` label with a version, the liaison is woken to post
+ * the `fixed` status with it, and a thread tagged Fixed, Won't do or Duplicate
+ * that has been quiet for intakeArchiveAfterDays is archived (never locked).
+ *
  * Trust boundary: community members never act in Paperclip. Their messages are
  * untrusted data on their own thread's task; only the reporter and moderators
  * can wake the liaison, and not often.
@@ -36,10 +41,12 @@ import { INTAKE_DEFAULTS } from "./constants.js";
 import { CommunityOutbox, discordRequest, type DiscordResult } from "./community-outbox.js";
 import {
   SENSITIVE_KINDS,
+  isReleaseVersion,
   isReplyKind,
   isSlottedKind,
   isTemplateKind,
   renderTemplate,
+  RELEASE_VERSION_HINT,
   REPLY_KINDS,
   SURFACES,
   TEMPLATE_KINDS,
@@ -115,6 +122,16 @@ const DISCORD_MAX_APPLIED_TAGS = 5;
 const DISCORD_MAX_FORUM_TAGS = 20;
 const DISCORD_TAG_NAME_LIMIT = 20;
 const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+/** Discord snowflakes count milliseconds from the start of 2015. */
+const DISCORD_EPOCH_MS = 1420070400000n;
+/** The tag a `fixed` status sets, so the message and the tag never disagree. */
+const FIXED_TAG = "Fixed";
+/** Tags that mean the thread is finished, so a quiet one is archived. */
+const FINISHED_TAGS: ReadonlySet<string> = new Set(["fixed", "won't do", "duplicate"]);
+/** The key-value label on a triage task that says which release its fix shipped in. */
+export const RELEASE_LABEL = "released";
+const LIST_PAGE = 100;
 /** Discord message types a person writes: 0 is an ordinary message, 19 a reply. */
 const PERSON_MESSAGE_TYPES = new Set([0, 19]);
 const CACHE_LIMIT = 5000;
@@ -174,6 +191,8 @@ export interface IntakeSettings {
   wakeCooldownMs: number;
   /** 0 turns the cap off. */
   maxWakesPerThreadPerDay: number;
+  /** Days a finished thread stays open without a message before it is archived. 0 turns archiving off. */
+  archiveAfterDays: number;
   outboundLimits: OutboundLimits;
 }
 
@@ -361,6 +380,7 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
       staffNames: stringList(config.intakeStaffNames, "intakeStaffNames", [], errors),
       wakeCooldownMs: limitValue(config.intakeWakeCooldownMinutes, INTAKE_DEFAULTS.wakeCooldownMinutes) * 60 * 1000,
       maxWakesPerThreadPerDay: limitValue(config.intakeMaxWakesPerThreadPerDay, INTAKE_DEFAULTS.maxWakesPerThreadPerDay),
+      archiveAfterDays: limitValue(config.intakeArchiveAfterDays, INTAKE_DEFAULTS.archiveAfterDays),
       outboundLimits: {
         perChannelPerHour: limitValue(
           config.intakeMaxBotMessagesPerChannelPerHour,
@@ -525,6 +545,12 @@ export interface IntakeThreadRecord {
   disclosedTo?: string[];
   wakes?: { lastAt: number | null; day: string; count: number };
   triage?: TriageLink[];
+  /** When the bot archived the quiet, finished thread; cleared when someone posts in it again. */
+  archivedAt?: string | null;
+  /** The release the liaison was woken to announce, from the triage task's `released` label. */
+  release?: { version: string; triageIssueId: string; at: string } | null;
+  /** A `released` label value that is not a version, already pointed out on the triage task. */
+  releaseRefused?: string | null;
 }
 
 export interface ForumIntakeOptions {
@@ -555,6 +581,21 @@ interface DiscordForumTag {
 interface DiscordThreadChannel {
   applied_tags?: string[];
   thread_metadata?: { archived?: boolean };
+}
+
+/** A thread from the guild's active (unarchived) thread list. */
+interface DiscordActiveThread extends DiscordThreadChannel {
+  id: string;
+  parent_id?: string | null;
+  last_message_id?: string | null;
+}
+
+/** What one `sweep` did. */
+export interface SweepReport {
+  /** Intake tasks whose liaison was woken to announce a release. */
+  released: number;
+  /** Threads archived. */
+  archived: number;
 }
 
 interface DiscordStarterMessage {
@@ -815,6 +856,11 @@ export class ForumIntake {
       const channel = await this.discord("GET", `/channels/${channelId}`);
       if (!channel.ok) problems.push(channelProblem(label, channelId, channel.status));
     }
+    if (this.settings.archiveAfterDays > 0 && !this.guildId) {
+      problems.push(
+        "No server ID is set (defaultGuildId), so finished threads are never archived. Set it to the community server's ID, or set intakeArchiveAfterDays to 0.",
+      );
+    }
 
     this.setupProblems = problems;
     return problems;
@@ -877,6 +923,13 @@ export class ForumIntake {
     if (message.id === message.channel_id) return true;
     if (message.type !== undefined && !PERSON_MESSAGE_TYPES.has(message.type)) return true;
     if (record.state !== "filed" || !record.issueId) return true;
+    if (record.archivedAt) {
+      // Posting in an archived thread unarchives it in Discord; the reporter's
+      // reply then wakes the liaison (and reopens a done task) as usual.
+      record.archivedAt = null;
+      await this.saveRecord(record);
+      await this.note(record.issueId, "A new message reopened the Discord thread the bot had archived.");
+    }
     if (!message.content?.trim() && !message.attachments?.length) return true;
 
     if (!this.limiter.tryConsume(`reply:${message.author.id}`, this.settings.maxRepliesPerUserPerHour)) {
@@ -1407,6 +1460,20 @@ export class ForumIntake {
     const body = await this.replyBody(record, forum, kind, input.text, input.slots, action);
     if ("error" in body) return body;
     if (!body.text && !tag) return { error: "The reply is empty: give text, slots or a tag. Nothing changed in Discord." };
+
+    // A fixed status always carries the Fixed tag, so the thread never says one thing and shows another.
+    if (action === "post" && body.fromTemplate && kind === "status" && slotValue(input.slots, "status") === "fixed") {
+      const fixedTag = this.settings.tags.find((name) => name.toLowerCase() === FIXED_TAG.toLowerCase());
+      if (!fixedTag) {
+        return {
+          error: `A fixed status sets the thread's "${FIXED_TAG}" tag, but "${FIXED_TAG}" is not one of the intake tags (intakeTags). Nothing changed in Discord.`,
+        };
+      }
+      if (tag && tag !== fixedTag) {
+        return { error: `A fixed status sets the "${fixedTag}" tag, so it can't set "${tag}". Nothing changed in Discord.` };
+      }
+      tag = fixedTag;
+    }
 
     const delivery: Delivery = {
       kind,
@@ -2178,6 +2245,128 @@ export class ForumIntake {
     }
   }
 
+  // --- Closing the loop ---------------------------------------------------------
+
+  /**
+   * The scheduled sweep: tell liaisons about fixes that shipped, then archive
+   * quiet, finished threads. Does nothing while the kill switch is not running.
+   */
+  async sweep(): Promise<SweepReport> {
+    const report: SweepReport = { released: 0, archived: 0 };
+    if (this.outbox.blocked()) return report;
+    report.released = await this.announceReleases();
+    report.archived = await this.archiveQuietThreads();
+    if (report.released || report.archived) this.ctx.logger.info("Discord intake: sweep finished", { ...report });
+    return report;
+  }
+
+  /**
+   * Wake the liaison of every thread whose triage task gained a `released`
+   * label (set once the release is confirmed live) since it was last told.
+   * Only a version-shaped label counts: Fixed is never posted on a guess.
+   */
+  private async announceReleases(): Promise<number> {
+    let woken = 0;
+    for await (const triage of this.issuesByOrigin(this.triageOriginKind)) {
+      const label = (triage as Issue & { kvLabels?: Record<string, string> }).kvLabels?.[RELEASE_LABEL]?.trim();
+      if (!label || !triage.originId) continue;
+      const record = await this.threadRecord(triage.originId);
+      if (!record?.issueId || record.state !== "filed" || !record.triage?.some((t) => t.issueId === triage.id)) continue;
+      const forum = this.settings.forums.get(record.forumId);
+      if (!forum || forum.publicReplyMode === "off" || !forum.liaisonAgent) continue;
+
+      if (!isReleaseVersion(label)) {
+        if (record.releaseRefused === label) continue;
+        record.releaseRefused = label;
+        await this.saveRecord(record);
+        await this.note(
+          triage.id,
+          `The \`${RELEASE_LABEL}\` label isn't ${RELEASE_VERSION_HINT}, so the community liaison was not told. Set it to the version the fix shipped in.`,
+        );
+        continue;
+      }
+      if (record.release?.version === label) continue;
+      // Kept before the wake: a crash in between can miss one wake, never repeat it.
+      record.release = { version: label, triageIssueId: triage.id, at: new Date(this.now()).toISOString() };
+      record.releaseRefused = null;
+      await this.saveRecord(record);
+      await this.note(
+        record.issueId,
+        [
+          `The fix shipped: ${taskLink(triage.identifier ?? null)} is labelled released in version **${label}**.`,
+          `Tell the reporter with \`discord_intake_reply\`: kind \`status\`, slots \`{"status": "fixed", "version": "${label}"}\`. That also sets the thread's Fixed tag.`,
+        ].join(" "),
+      );
+      await this.wake(record.issueId, `discord-intake-released:${triage.id}:${label}`);
+      woken += 1;
+    }
+    return woken;
+  }
+
+  /**
+   * Archive (never lock) intake threads tagged Fixed, Won't do or Duplicate
+   * with no message for `archiveAfterDays`. Reads the guild's active threads,
+   * so a thread someone already archived is left alone.
+   */
+  private async archiveQuietThreads(): Promise<number> {
+    const days = this.settings.archiveAfterDays;
+    if (days <= 0 || !this.guildId) return 0;
+    const active = await this.discord<{ threads?: DiscordActiveThread[] }>("GET", `/guilds/${this.guildId}/threads/active`);
+    if (!active.ok) {
+      this.ctx.logger.warn("Discord intake: could not list the server's active threads, so none were archived", {
+        status: active.status,
+      });
+      return 0;
+    }
+    const cutoff = this.now() - days * DAY_MS;
+    let archived = 0;
+    for (const thread of active.data?.threads ?? []) {
+      if (!thread.parent_id || !this.settings.forums.has(thread.parent_id)) continue;
+      if (snowflakeTime(thread.last_message_id ?? thread.id) > cutoff) continue;
+      const record = await this.threadRecord(thread.id);
+      if (!record?.issueId || record.state !== "filed") continue;
+      const tag = await this.finishedTag(record.forumId, thread.applied_tags ?? []);
+      if (!tag) continue;
+      const done = await this.outbox.archive({
+        channelId: thread.id,
+        kind: "archive",
+        issueId: record.issueId,
+        threadId: thread.id,
+      });
+      if (!done.ok) {
+        this.ctx.logger.warn("Discord intake: could not archive a quiet thread", { threadId: thread.id, reason: done.reason });
+        // Stopped mid-sweep: the rest would be refused too.
+        if (this.outbox.blocked()) break;
+        continue;
+      }
+      record.archivedAt = new Date(this.now()).toISOString();
+      await this.saveRecord(record);
+      await this.note(
+        record.issueId,
+        `The bot archived the [Discord thread](${threadUrl(record.guildId, record.threadId)}), tagged **${escapeMarkdown(tag)}**, after ${days} ${days === 1 ? "day" : "days"} without a message. Anyone can still reply there, which reopens it.`,
+      );
+      archived += 1;
+    }
+    return archived;
+  }
+
+  /** The thread's tag that marks it finished, if any. */
+  private async finishedTag(forumId: string, appliedTags: readonly string[]): Promise<string | null> {
+    if (!appliedTags.length) return null;
+    const tags = await this.forumTagList(forumId);
+    const tag = tags?.find((t) => appliedTags.includes(t.id) && FINISHED_TAGS.has(t.name.toLowerCase()));
+    return tag?.name ?? null;
+  }
+
+  /** Every task filed under `originKind`, a page at a time. */
+  private async *issuesByOrigin(originKind: `plugin:${string}`): AsyncGenerator<Issue> {
+    for (let offset = 0; ; offset += LIST_PAGE) {
+      const page = await this.ctx.issues.list({ companyId: this.companyId, originKind, limit: LIST_PAGE, offset });
+      yield* page;
+      if (page.length < LIST_PAGE) return;
+    }
+  }
+
   // --- Tags ---------------------------------------------------------------------
 
   /** Swap the thread's intake tag for `tag`. Every other tag on the thread (the reporter's) stays. */
@@ -2428,6 +2617,18 @@ export class ForumIntake {
   }
 }
 
+/** A slot the agent passed, untrusted: only a string counts. */
+function slotValue(slots: unknown, name: string): string | null {
+  if (!slots || typeof slots !== "object" || !Object.hasOwn(slots, name)) return null;
+  const value = (slots as Record<string, unknown>)[name];
+  return typeof value === "string" ? value : null;
+}
+
+/** When a Discord snowflake (a message or thread id) was made, in ms since the epoch. */
+function snowflakeTime(id: string): number {
+  return Number((BigInt(id) >> 22n) + DISCORD_EPOCH_MS);
+}
+
 function emptyTranscript(threadId: string): Transcript {
   return { threadId, title: "", entries: [], nextNo: 1 };
 }
@@ -2464,6 +2665,7 @@ function triageDescription(input: {
     `**Community thread task:** ${taskLink(input.intakeIdentifier)} (the liaison relays your outcome to the community).`,
     "",
     'When you decide, add a line starting "Public reason:" that the liaison can share with the community. Never put task IDs, links or internal details in it.',
+    `Once the fix is confirmed live, set the key-value label \`${RELEASE_LABEL}\` on this task to the version it shipped in (for example \`${RELEASE_LABEL}: 1.4.2\`). The plugin then wakes the liaison to tell the reporter. Never set it before the release is live.`,
   );
   return lines.join("\n");
 }

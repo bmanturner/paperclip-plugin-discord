@@ -61,7 +61,10 @@ function snowflake(prefix: string): string {
 /** Just enough of Discord's REST API: forum threads, tags, and the bot's own messages. */
 class FakeDiscord {
   forumTags = new Map<string, Array<{ id: string; name: string }>>();
-  threads = new Map<string, { applied_tags: string[]; archived: boolean; name: string }>();
+  threads = new Map<
+    string,
+    { applied_tags: string[]; archived: boolean; name: string; parent_id: string; last_message_id: string | null }
+  >();
   starters = new Map<string, Json>();
   /** Every message the bot posted, with its id and exact request body. */
   posts: Array<{ channelId: string; id: string; body: Json }> = [];
@@ -113,7 +116,22 @@ class FakeDiscord {
     if ((match = path.match(/^\/channels\/(\d+)\/messages$/)) && method === "POST") {
       const id = snowflake("9000000000");
       this.posts.push({ channelId: match[1]!, id, body });
+      const thread = this.threads.get(match[1]!);
+      if (thread) thread.last_message_id = id;
       return respond(200, { id });
+    }
+    if ((match = path.match(/^\/guilds\/(\d+)\/threads\/active$/)) && method === "GET") {
+      // Discord lists only unarchived threads here.
+      const threads = [...this.threads.entries()]
+        .filter(([, thread]) => !thread.archived)
+        .map(([id, thread]) => ({
+          id,
+          parent_id: thread.parent_id,
+          applied_tags: thread.applied_tags,
+          last_message_id: thread.last_message_id,
+          thread_metadata: { archived: false },
+        }));
+      return respond(200, { threads, members: [] });
     }
     if ((match = path.match(/^\/channels\/(\d+)$/))) {
       const id = match[1]!;
@@ -152,7 +170,13 @@ class FakeDiscord {
   /** A new forum post: thread, starter message, and the THREAD_CREATE payload. */
   newPost(threadId: string, opts: { forum?: string; title?: string; content?: string; author?: Json; attachments?: Json[] } = {}) {
     const title = opts.title ?? "Crash on settings";
-    this.threads.set(threadId, { applied_tags: [], archived: false, name: title });
+    this.threads.set(threadId, {
+      applied_tags: [],
+      archived: false,
+      name: title,
+      parent_id: opts.forum ?? BUG_FORUM,
+      last_message_id: threadId,
+    });
     this.starters.set(threadId, {
       id: threadId,
       content: opts.content ?? "The app crashes when I open settings.",
@@ -221,7 +245,13 @@ function buildHost() {
         issues.push(issue);
         return issue;
       }),
-      list: vi.fn(async (input: Json) => issues.filter((i) => i.originKind === input.originKind && i.originId === input.originId)),
+      list: vi.fn(async (input: Json) => {
+        const found = issues.filter(
+          (i) => i.originKind === input.originKind && (input.originId === undefined || i.originId === input.originId),
+        );
+        const offset = input.offset ?? 0;
+        return found.slice(offset, input.limit === undefined ? undefined : offset + input.limit);
+      }),
       get: vi.fn(async (id: string) => issues.find((i) => i.id === id) ?? null),
       update: vi.fn(async (issueId: string, patch: Json) => {
         updates.push({ issueId, patch });
@@ -278,7 +308,11 @@ function buildHost() {
 }
 type Host = ReturnType<typeof buildHost>;
 
-function makeIntake(host: Host, config: Json = {}, opts: { killSwitch?: KillSwitch; now?: () => number } = {}) {
+function makeIntake(
+  host: Host,
+  config: Json = {},
+  opts: { killSwitch?: KillSwitch; now?: () => number; guildId?: string | null } = {},
+) {
   const { settings, errors } = parseIntakeSettings({
     intakeForums: [
       { channelId: BUG_FORUM, kind: "bug" },
@@ -297,7 +331,7 @@ function makeIntake(host: Host, config: Json = {}, opts: { killSwitch?: KillSwit
     killSwitch: opts.killSwitch ?? null,
     issuePrefix: "FOG",
     internalHosts: ["paperclip.example.com"],
-    guildId: GUILD,
+    guildId: opts.guildId === undefined ? GUILD : opts.guildId,
     now: opts.now ?? (() => Date.now()),
     sleep: async () => {},
   });
@@ -1447,6 +1481,216 @@ describe("liaisonAgentIds", () => {
     expect(await rig.intake.liaisonAgentIds()).toEqual([LIAISON]);
     rig.ctx.agents.list.mockRejectedValueOnce(new Error("host down"));
     await expect(rig.intake.liaisonAgentIds()).rejects.toThrow("host down");
+  });
+});
+
+describe("closing the loop", () => {
+  const THREAD_C = "500000000000000003";
+  const DAY = 24 * 60 * 60 * 1000;
+  const T0 = Date.parse("2026-12-01T12:00:00.000Z");
+  const FIXED_TEXT = "This is fixed and live now. If you still see it after refreshing the page or restarting the app, reply here.";
+
+  /** The Discord id of a message sent at `ms`. */
+  function snowflakeAt(ms: number): string {
+    return String((BigInt(ms) - 1420070400000n) << 22n);
+  }
+
+  /** Give the thread one forum tag in Discord, and its last message at `lastMessageAt`. */
+  function finishedThread(rig: Rig, threadId: string, tagName: string, lastMessageAt: number) {
+    const tags = rig.discord.forumTags.get(BUG_FORUM)!;
+    let tag = tags.find((t) => t.name === tagName);
+    if (!tag) {
+      tag = { id: String(810 + tags.length), name: tagName };
+      tags.push(tag);
+    }
+    const thread = rig.discord.threads.get(threadId)!;
+    thread.applied_tags = [tag.id];
+    thread.last_message_id = snowflakeAt(lastMessageAt);
+  }
+
+  /** A filed post with its triage task; returns the triage task. */
+  async function triaged(rig: Rig): Promise<Json> {
+    await post(rig);
+    const filed = await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "Crash when opening settings" });
+    expect((filed as Json).content).toMatch(/Filed the triage task FOG-2/);
+    rig.ctx.issues.requestWakeup.mockClear();
+    return rig.issues.find((issue) => issue.originKind === TRIAGE_ORIGIN)!;
+  }
+
+  it("fixed with a version posts the versioned text and sets the Fixed tag", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    const result = await reply(rig, { kind: "status", slots: { status: "fixed", version: "1.4.2" } });
+    expect((result as Json).content).toMatch(/Posted to the Discord thread and set the tag "Fixed"/);
+    expect(rig.discord.postsIn(THREAD)[0]!.body.content).toBe(
+      `${DISCLOSURE}\nThis is fixed in version 1.4.2, live now. If you still see it after refreshing the page or restarting the app, reply here.`,
+    );
+    expect(rig.discord.tagNames(THREAD)).toEqual(["Fixed"]);
+  });
+
+  it("fixed without a version posts today's text and still sets the Fixed tag", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    expect(((await reply(rig, { kind: "status", slots: { status: "fixed" } })) as Json).content).toMatch(/set the tag "Fixed"/);
+    expect(rig.discord.postsIn(THREAD)[0]!.body.content).toBe(`${DISCLOSURE}\n${FIXED_TEXT}`);
+    expect(rig.discord.tagNames(THREAD)).toEqual(["Fixed"]);
+  });
+
+  it("refuses fixed with a bad version with a clear message, posting and tagging nothing", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    for (const version of ["1.4.2 is out", "v1.4.2", "10.0.0.1", "latest", 142]) {
+      const result = (await reply(rig, { kind: "status", slots: { status: "fixed", version } })) as Json;
+      expect(result.error).toMatch(/The "version" slot must be a version number such as 1\.4\.2 .*Nothing changed in Discord\./);
+    }
+    const planned = (await reply(rig, { kind: "status", slots: { status: "planned", version: "1.4.2" } })) as Json;
+    expect(planned.error).toMatch(/only goes with status fixed/);
+    expect(rig.discord.posts).toEqual([]);
+    expect(rig.discord.patches).toEqual([]);
+  });
+
+  it("keeps the Fixed tag on a fixed status: another tag is refused, and a draft carries it", async () => {
+    const rig = setup(modeConfig("draft"));
+    await post(rig);
+    const clash = (await reply(rig, { kind: "status", slots: { status: "fixed" }, tag: "Planned" })) as Json;
+    expect(clash.error).toMatch(/sets the "Fixed" tag, so it can't set "Planned"/);
+    expect(((await reply(rig, { kind: "status", slots: { status: "fixed", version: "1.4.2" } })) as Json).content).toMatch(
+      /Queued for approval/,
+    );
+    expect(drafts(rig)[0]).toMatchObject({ tag: "Fixed", text: expect.stringContaining("fixed in version 1.4.2") });
+
+    const untagged = setup(modeConfig("live", { intakeTags: ["Planned"] }));
+    await post(untagged);
+    const refused = (await reply(untagged, { kind: "status", slots: { status: "fixed" } })) as Json;
+    expect(refused.error).toMatch(/"Fixed" is not one of the intake tags/);
+    expect(untagged.discord.posts).toEqual([]);
+  });
+
+  it("wakes the liaison once per release when the triage task is labelled released", async () => {
+    const rig = setup(modeConfig("live"));
+    const triage = await triaged(rig);
+    expect(triage.description).toContain("set the key-value label `released` on this task");
+    expect(await rig.intake.sweep()).toEqual({ released: 0, archived: 0 });
+    expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
+
+    triage.kvLabels = { released: "1.4.2" };
+    expect((await rig.intake.sweep()).released).toBe(1);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledWith(
+      "issue-1",
+      COMPANY,
+      expect.objectContaining({ idempotencyKey: "discord-intake-released:issue-2:1.4.2" }),
+    );
+    expect(rig.commentsOn("issue-1").at(-1)).toContain('slots `{"status": "fixed", "version": "1.4.2"}`');
+    // Once per version; the sweep itself says nothing in Discord.
+    expect((await rig.intake.sweep()).released).toBe(0);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
+    expect(rig.discord.posts).toEqual([]);
+
+    triage.kvLabels = { released: "1.4.3" };
+    expect((await rig.intake.sweep()).released).toBe(1);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(2);
+  });
+
+  it("never wakes the liaison on a released label that isn't a version, and says so on the triage task once", async () => {
+    const rig = setup(modeConfig("live"));
+    const triage = await triaged(rig);
+    triage.kvLabels = { released: "next week" };
+    await rig.intake.sweep();
+    await rig.intake.sweep();
+    expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
+    expect(rig.commentsOn(triage.id).filter((body) => body.includes("`released` label"))).toHaveLength(1);
+  });
+
+  it("does nothing while the kill switch is stopped", async () => {
+    const host = buildHost();
+    const killSwitch = new KillSwitch();
+    await killSwitch.load(host.ctx, COMPANY);
+    const rig = { ...host, host, intake: makeIntake(host, modeConfig("live"), { killSwitch }) };
+    const triage = await triaged(rig);
+    triage.kvLabels = { released: "1.4.2" };
+    finishedThread(rig, THREAD, "Fixed", Date.now() - 30 * DAY);
+    await killSwitch.stop(host.ctx, COMPANY, MODERATOR.id);
+    rig.discord.fetch.mockClear();
+    expect(await rig.intake.sweep()).toEqual({ released: 0, archived: 0 });
+    expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
+    expect(rig.discord.fetch).not.toHaveBeenCalled();
+  });
+
+  it("archives quiet Fixed and Duplicate threads, not one with a message inside the window", async () => {
+    const now = T0;
+    const rig = setup(modeConfig("live"), { now: () => now });
+    await post(rig, THREAD);
+    await post(rig, THREAD_B);
+    await post(rig, THREAD_C);
+    finishedThread(rig, THREAD, "Fixed", now - 8 * DAY);
+    finishedThread(rig, THREAD_B, "Duplicate", now - 8 * DAY);
+    finishedThread(rig, THREAD_C, "Won't do", now - 6 * DAY);
+    expect(await rig.intake.sweep()).toEqual({ released: 0, archived: 2 });
+    expect(rig.discord.patches).toEqual([
+      { channelId: THREAD, body: { archived: true } },
+      { channelId: THREAD_B, body: { archived: true } },
+    ]);
+    expect(rig.discord.threads.get(THREAD_C)!.archived).toBe(false);
+    expect(record(rig, THREAD).archivedAt).toBe(new Date(now).toISOString());
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/archived the \[Discord thread\]\(.*\), tagged \*\*Fixed\*\*, after 7 days/);
+    expect(rig.ctx.activity.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: "discord.community_message.archived",
+        entityId: "issue-1",
+        metadata: expect.objectContaining({ kind: "archive", threadId: THREAD }),
+      }),
+    );
+    // Won't do counts as finished too, once it has been quiet long enough.
+    finishedThread(rig, THREAD_C, "Won't do", now - 8 * DAY);
+    expect((await rig.intake.sweep()).archived).toBe(1);
+    expect(rig.discord.threads.get(THREAD_C)!.archived).toBe(true);
+  });
+
+  it("leaves open statuses, untagged threads and threads a moderator already archived alone", async () => {
+    const now = T0;
+    const rig = setup(modeConfig("live"), { now: () => now });
+    await post(rig, THREAD);
+    await post(rig, THREAD_B);
+    await post(rig, THREAD_C);
+    finishedThread(rig, THREAD, "Planned", now - 30 * DAY);
+    finishedThread(rig, THREAD_B, "Fixed", now - 30 * DAY);
+    rig.discord.threads.get(THREAD_B)!.archived = true;
+    rig.discord.threads.get(THREAD_C)!.last_message_id = snowflakeAt(now - 30 * DAY);
+    expect((await rig.intake.sweep()).archived).toBe(0);
+    expect(rig.discord.patches).toEqual([]);
+    expect(record(rig, THREAD_B).archivedAt).toBeUndefined();
+  });
+
+  it("archives nothing at 0 days, and reports a missing server ID when archiving is on", async () => {
+    const now = T0;
+    const off = setup(modeConfig("live", { intakeArchiveAfterDays: 0 }), { now: () => now });
+    await post(off);
+    finishedThread(off, THREAD, "Fixed", now - 30 * DAY);
+    off.discord.fetch.mockClear();
+    expect((await off.intake.sweep()).archived).toBe(0);
+    expect(off.discord.fetch).not.toHaveBeenCalled();
+
+    const host = buildHost();
+    const noGuild = makeIntake(host, modeConfig("live"), { guildId: null });
+    expect(await noGuild.checkSetup()).toContain(
+      "No server ID is set (defaultGuildId), so finished threads are never archived. Set it to the community server's ID, or set intakeArchiveAfterDays to 0.",
+    );
+  });
+
+  it("a reporter reply in an archived thread reopens it through the usual wake", async () => {
+    let now = T0;
+    const rig = setup(modeConfig("live"), { now: () => now });
+    await post(rig);
+    finishedThread(rig, THREAD, "Fixed", now - 8 * DAY);
+    expect((await rig.intake.sweep()).archived).toBe(1);
+    rig.issues[0]!.status = "done";
+    rig.ctx.issues.requestWakeup.mockClear();
+    now += 60 * 60 * 1000;
+    await say(rig, "Still broken for me after updating");
+    expect(record(rig).archivedAt).toBeNull();
+    expect(rig.commentsOn("issue-1")).toContain("A new message reopened the Discord thread the bot had archived.");
+    expect(rig.updates.at(-1)).toEqual({ issueId: "issue-1", patch: { status: "todo" } });
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
   });
 });
 

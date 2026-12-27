@@ -9,7 +9,7 @@ import {
   WEBHOOK_KEYS,
 } from "./constants.js";
 import { TEMPLATE_KINDS } from "./community-templates.js";
-import { INTAKE_REPLY_TOOL, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
+import { INTAKE_REPLY_TOOL, INTAKE_SWEEP_JOB, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
@@ -449,6 +449,14 @@ const manifest: PaperclipPluginManifestV1 = {
         default: INTAKE_DEFAULTS.maxWakesPerThreadPerDay,
         minimum: 0,
       },
+      intakeArchiveAfterDays: {
+        type: "number",
+        title: "Forum intake: archive finished threads after days",
+        description:
+          "A thread tagged Fixed, Won't do or Duplicate with no new message for this many days is archived, not locked: any reply reopens it. Needs the server ID (defaultGuildId). 0 turns archiving off.",
+        default: INTAKE_DEFAULTS.archiveAfterDays,
+        minimum: 0,
+      },
       intakeMaxBotMessagesPerChannelPerHour: {
         type: "number",
         title: "Forum intake: bot messages per channel per hour",
@@ -538,6 +546,7 @@ const manifest: PaperclipPluginManifestV1 = {
         "Hourly job that checks if the current UTC hour matches configured digest times and sends a summary.",
       schedule: "0 * * * *",
     },
+    INTAKE_SWEEP_JOB,
   ],
   tools: [
     {

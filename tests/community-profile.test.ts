@@ -141,13 +141,13 @@ afterEach(() => {
 });
 
 describe("community install", () => {
-  it("registers only the liaison's reply and triage tools, and no jobs, actions, data handlers or Paperclip events", async () => {
+  it("registers only the liaison's reply and triage tools and the intake sweep, and no actions, data handlers or Paperclip events", async () => {
     const { ctx } = await start("community", everythingOn());
     expect(ctx.tools.register.mock.calls.map((call: any[]) => call[0])).toEqual([
       "discord_intake_reply",
       "discord_intake_triage",
     ]);
-    expect(ctx.jobs.register).not.toHaveBeenCalled();
+    expect(ctx.jobs.register.mock.calls.map((call: any[]) => call[0])).toEqual(["discord-intake-sweep"]);
     expect(ctx.actions.register).not.toHaveBeenCalled();
     expect(ctx.data.register).not.toHaveBeenCalled();
     expect(ctx.events.on.mock.calls.map((call: any[]) => call[0])).toEqual(["plugin.stopping"]);
@@ -277,7 +277,7 @@ describe("community install", () => {
   it("is a separate plugin that declares only the intake surface", () => {
     expect(communityManifest.id).not.toBe(fullManifest.id);
     expect(communityManifest.webhooks).toEqual([]);
-    expect(communityManifest.jobs).toEqual([]);
+    expect(communityManifest.jobs?.map((job) => job.jobKey)).toEqual(["discord-intake-sweep"]);
     expect(communityManifest.tools?.map((tool) => tool.name)).toEqual(["discord_intake_reply", "discord_intake_triage"]);
     // What intake, the outbox audit, purges and the kill switch need, and nothing that runs agents.
     expect(communityManifest.capabilities).toEqual(
@@ -287,6 +287,7 @@ describe("community install", () => {
         "issue.documents.write",
         "agents.pause",
         "activity.log.write",
+        "jobs.schedule",
       ]),
     );
     for (const capability of [
@@ -295,7 +296,6 @@ describe("community install", () => {
       "agent.sessions.create",
       "agent.sessions.send",
       "webhooks.receive",
-      "jobs.schedule",
       "events.emit",
       "issue.comments.read",
     ]) {
