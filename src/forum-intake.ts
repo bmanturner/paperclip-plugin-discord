@@ -110,7 +110,6 @@ const SNOWFLAKE = /^\d{17,20}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** Discord channel types whose posts arrive as new threads: forum and media channels. */
 const POST_CHANNEL_TYPES: ReadonlySet<number> = new Set([15, 16]);
-const WHOLE_ISSUE_IDENTIFIER = /^[A-Z][A-Z0-9]*-\d+$/i;
 const DISCORD_MESSAGE_LIMIT = 2000;
 const DISCORD_MAX_APPLIED_TAGS = 5;
 const DISCORD_MAX_FORUM_TAGS = 20;
@@ -724,7 +723,8 @@ export class ForumIntake {
   /** Per-thread work queue: transcript writes, tag edits and sends never race on one thread. */
   private readonly threadQueues = new Map<string, Promise<unknown>>();
   private readonly threadCache = new BoundedCache<string, IntakeThreadRecord | null>(CACHE_LIMIT);
-  private readonly issueCache = new BoundedCache<string, string | null>(CACHE_LIMIT);
+  /** Task id or identifier -> its thread, for tasks known to be intake tasks. */
+  private readonly taskThreads = new BoundedCache<string, string>(CACHE_LIMIT);
   private readonly forumTags = new Map<string, DiscordForumTag[]>();
   private readonly tagWarnings = new Set<string>();
   /** Wakes held back by the cooldown, one timer per thread. */
@@ -2520,13 +2520,20 @@ export class ForumIntake {
     await this.ctx.state.set(this.scope(draftKey(draft.id)), draft);
   }
 
-  /** The record for a task named by identifier (`ABC-123`) or id. */
+  /**
+   * The record for a task named by identifier (`ABC-123`) or id. The task's own
+   * origin names its thread, so nothing else has to be stored to find it again
+   * after a restart.
+   */
   private async recordForTask(ref: string): Promise<IntakeThreadRecord | null> {
-    if (WHOLE_ISSUE_IDENTIFIER.test(ref)) {
-      const threadId = await this.ctx.state.get(this.scope(identifierKey(ref)));
-      if (typeof threadId === "string") return this.threadRecord(threadId);
-    }
-    return this.issueRecord(ref);
+    const known = this.taskThreads.get(ref);
+    if (known) return this.threadRecord(known);
+    const issue = await this.ctx.issues.get(ref, this.companyId);
+    if (issue?.originKind !== this.originKind || !issue.originId) return null;
+    const record = await this.threadRecord(issue.originId);
+    if (record?.issueId !== issue.id) return null;
+    this.taskThreads.set(ref, record.threadId);
+    return record;
   }
 
   private async agentName(agentId: string): Promise<string> {
@@ -2534,25 +2541,9 @@ export class ForumIntake {
     return agents.find((agent) => agent.id === agentId)?.name ?? "The community liaison";
   }
 
-  private async issueRecord(issueId: string): Promise<IntakeThreadRecord | null> {
-    let threadId = this.issueCache.get(issueId);
-    if (threadId === undefined) {
-      threadId = ((await this.ctx.state.get(this.scope(issueKey(issueId)))) as string | null) ?? null;
-      this.issueCache.set(issueId, threadId);
-    }
-    return threadId ? this.threadRecord(threadId) : null;
-  }
-
   private async saveRecord(record: IntakeThreadRecord): Promise<void> {
     await this.ctx.state.set(this.scope(threadKey(record.threadId)), record);
     this.threadCache.set(record.threadId, record);
-    if (record.issueId && this.issueCache.get(record.issueId) !== record.threadId) {
-      await this.ctx.state.set(this.scope(issueKey(record.issueId)), record.threadId);
-      this.issueCache.set(record.issueId, record.threadId);
-      if (record.identifier) {
-        await this.ctx.state.set(this.scope(identifierKey(record.identifier)), record.threadId);
-      }
-    }
   }
 }
 
@@ -2615,14 +2606,6 @@ function userKey(userId: string): string {
 
 function draftKey(draftId: string): string {
   return `intake_draft_${draftId}`;
-}
-
-function issueKey(issueId: string): string {
-  return `intake_issue_${issueId}`;
-}
-
-function identifierKey(identifier: string): string {
-  return `intake_identifier_${identifier.toUpperCase()}`;
 }
 
 function errorMessage(error: unknown): string {

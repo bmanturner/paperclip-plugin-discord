@@ -42,6 +42,7 @@ import { CommunityOutbox } from "./community-outbox.js";
 import { dmRedirect } from "./approved-texts.js";
 import { COMMUNITY_COMMAND, handleCommunityCommand, isCommunityCommand } from "./community-command.js";
 import { INTAKE_REPLY_TOOL, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
+import { withExactState } from "./plugin-state.js";
 import { KillSwitch } from "./kill-switch.js";
 import {
   handleAcpOutput,
@@ -2437,7 +2438,8 @@ async function ensureRuntime(
 const plugin = definePlugin({
   async setup(hostCtx) {
     // The community install registers only its allowlisted handlers (src/profile.ts).
-    const ctx = restrictRegistrations(hostCtx, activeProfile);
+    // State reads back exactly what was saved (src/plugin-state.ts).
+    const ctx = withExactState(restrictRegistrations(hostCtx, activeProfile));
     _pluginCtx = ctx;
 
     // Handlers are registered unconditionally.

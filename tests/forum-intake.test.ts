@@ -9,6 +9,7 @@ import {
 } from "../src/approved-texts.js";
 import { dmRedirectKey, ForumIntake, parseIntakeSettings, SlidingWindowLimiter } from "../src/forum-intake.js";
 import { KillSwitch } from "../src/kill-switch.js";
+import { readStateLikeHost } from "./host-fidelity.js";
 import type { MessageCreateEvent } from "../src/gateway.js";
 
 const COMPANY = "11111111-1111-1111-1111-111111111111";
@@ -197,7 +198,7 @@ function buildHost() {
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
     http: { fetch: discord.fetch },
     state: {
-      get: vi.fn(async (key: Json) => state.get(stateKey(key)) ?? null),
+      get: vi.fn(async (key: Json) => readStateLikeHost(state.get(stateKey(key)))),
       set: vi.fn(async (key: Json, value: unknown) => {
         state.set(stateKey(key), structuredClone(value));
       }),
@@ -229,7 +230,8 @@ function buildHost() {
             (input.status === undefined || i.status === input.status),
         ),
       ),
-      get: vi.fn(async (id: string) => issues.find((i) => i.id === id) ?? null),
+      // The host takes an id or an identifier.
+      get: vi.fn(async (ref: string) => issues.find((i) => i.id === ref || i.identifier === ref) ?? null),
       update: vi.fn(async (issueId: string, patch: Json) => {
         updates.push({ issueId, patch });
         const issue = issues.find((i) => i.id === issueId);

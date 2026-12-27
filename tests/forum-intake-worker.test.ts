@@ -47,6 +47,7 @@ vi.mock("../src/gateway.js", () => ({
 import { _resetRuntimeForTests, _getRuntimeForTests, usePluginProfile } from "../src/worker.js";
 import { _resetCompanyIdCache } from "../src/company-resolver.js";
 import { discordFetch } from "../src/discord-api.js";
+import { readStateLikeHost } from "./host-fidelity.js";
 
 const COMPANY = "11111111-1111-1111-1111-111111111111";
 const SECRET_ID = "33333333-3333-3333-3333-333333333333";
@@ -184,6 +185,7 @@ function buildHost(config: Record<string, unknown> = storedConfig()) {
   const documents = new Map<string, { body: string; revision: number }>();
   let documentRevision = 0;
   let issueCount = 0;
+  const issues: Array<Record<string, unknown>> = [];
   const discord = fakeDiscord();
   /** Replaces the kill switch's saved-state read when set. */
   const killSwitchRead: { hook: (() => Promise<unknown>) | null } = { hook: null };
@@ -196,7 +198,7 @@ function buildHost(config: Record<string, unknown> = storedConfig()) {
     state: {
       get: vi.fn(async (key: { scopeId?: string; stateKey: string }) => {
         if (key.stateKey === KILL_SWITCH_KEY && killSwitchRead.hook) return killSwitchRead.hook();
-        return state.get(stateKey(key)) ?? null;
+        return readStateLikeHost(state.get(stateKey(key)));
       }),
       set: vi.fn(async (key: { scopeId?: string; stateKey: string }, value: unknown) => {
         // Stored as JSON, like the host: no shared references.
@@ -226,10 +228,15 @@ function buildHost(config: Record<string, unknown> = storedConfig()) {
     },
     issues: {
       list: vi.fn(async () => []),
-      get: vi.fn(async (id: string) => ({ id, status: "todo", assigneeAgentId: "agent-1" })),
+      get: vi.fn(
+        async (ref: string) =>
+          issues.find((issue) => issue.id === ref || issue.identifier === ref) ?? { id: ref, status: "todo", assigneeAgentId: "agent-1" },
+      ),
       create: vi.fn(async (input: Record<string, unknown>) => {
         issueCount += 1;
-        return { ...input, id: `issue-${issueCount}`, identifier: `FOG-${issueCount}` };
+        const issue = { ...input, id: `issue-${issueCount}`, identifier: `FOG-${issueCount}` };
+        issues.push(issue);
+        return issue;
       }),
       update: vi.fn(async (id: string, patch: Record<string, unknown>) => ({ id, ...patch })),
       listComments: vi.fn(async () => []),
@@ -399,6 +406,24 @@ describe("forum intake in the worker", () => {
       "-# Apron Card is an AI assistant for the Flippd team. People on the team make the decisions.\nFixed in 1.5",
     );
     expect(posted[0].body).toMatchObject({ allowed_mentions: { parse: [] }, flags: 4 });
+  });
+
+  // FOG-165: the host altered the saved task -> thread link, so after a restart the
+  // liaison's tools said every task "is not a Discord forum intake task".
+  it("still finds a task's thread after the worker restarts", async () => {
+    const { host, gw } = await startCommunity();
+    await gw.options.onThreadCreate(newPost(THREAD));
+
+    _resetRuntimeForTests();
+    usePluginProfile("community");
+    host.fake.tools.register.mockClear();
+    await definition().setup(host.ctx);
+    await definition().onConfigChanged(communityConfig(), { companyId: COMPANY });
+
+    const reply = tool(host, "discord_intake_reply");
+    expect(await reply({ task: "issue-1", kind: "welcome" }, liaisonRun)).toEqual({ content: expect.stringContaining("Posted") });
+    expect(await reply({ task: "FOG-1", kind: "logged" }, liaisonRun)).toEqual({ content: expect.stringContaining("Posted") });
+    expect(host.discord.posts(THREAD)).toHaveLength(2);
   });
 
   it("refuses the reply tool to every agent but the forum's liaison", async () => {
