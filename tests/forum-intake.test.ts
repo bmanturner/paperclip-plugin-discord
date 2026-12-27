@@ -784,6 +784,21 @@ describe("liaison replies by mode", () => {
     expect(rig.commentsOn("issue-1").at(-1)).toMatch(/waiting for a person's approval/);
   });
 
+  it("welcome and logged with no text or slots use their fixed template in draft and live modes", async () => {
+    const welcomeText = "Thanks for the report. I'm getting it ready for the team and may ask a couple of quick questions first.";
+    const drafted = setup(modeConfig("draft"));
+    await post(drafted);
+    expect(((await reply(drafted, { kind: "welcome" })) as Json).content).toMatch(/Queued for approval/);
+    expect(drafted.discord.postsIn(STAFF)[0]!.body.content).toContain(`>>> ${welcomeText}`);
+
+    const live = setup(modeConfig("live"));
+    await post(live);
+    expect(((await reply(live, { kind: "welcome" })) as Json).content).toMatch(/Posted/);
+    expect(live.discord.postsIn(THREAD)[0]!.body.content).toBe(`${DISCLOSURE}\n${welcomeText}`);
+    // A correction still needs its new text.
+    expect(((await reply(live, { action: "correct", message: 2, kind: "welcome" })) as Json).error).toMatch(/The reply is empty/);
+  });
+
   it("templates: enabled kinds send from slots; free text is refused; other template kinds draft", async () => {
     const rig = setup(modeConfig("templates"));
     await post(rig);

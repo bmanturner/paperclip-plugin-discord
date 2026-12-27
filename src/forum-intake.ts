@@ -1475,14 +1475,21 @@ export class ForumIntake {
           'Safety replies are fixed, approved wording: never write your own. Pass slots {"message": "self_harm"} or {"message": "threat"}. Nothing changed in Discord.',
       };
     }
-    if (hasSlots || kind === "safety" || (forum.publicReplyMode === "templates" && isTemplateKind(kind) && action === "post")) {
+    // welcome and logged take no slots, so posting one with no text means its template in every mode.
+    const noSlotTemplate = !freeText && action === "post" && (kind === "welcome" || kind === "logged");
+    if (
+      hasSlots ||
+      kind === "safety" ||
+      noSlotTemplate ||
+      (forum.publicReplyMode === "templates" && isTemplateKind(kind) && action === "post")
+    ) {
       if (!isSlottedKind(kind)) {
         return { error: `"${kind}" has no template: write it as text instead. Template kinds: ${TEMPLATE_KINDS.join(", ")}.` };
       }
       if (freeText) {
         return { error: `In templates mode, ${kind} replies use the server-side template: pass slots, not text. Nothing changed in Discord.` };
       }
-      if (!hasSlots && forum.publicReplyMode === "templates" && kind !== "welcome" && kind !== "logged") {
+      if (!hasSlots && !noSlotTemplate && forum.publicReplyMode === "templates") {
         return { error: `${kind} needs slots in templates mode.` };
       }
       let duplicateUrl: string | null = null;
