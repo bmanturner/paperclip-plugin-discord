@@ -84,7 +84,25 @@ export async function discordFetch(
   if (options.body) {
     init.body = JSON.stringify(options.body);
   }
-  return ctx.http.fetch(url, init);
+  try {
+    return await ctx.http.fetch(url, init);
+  } catch (error) {
+    const status = nullBodyStatus(error);
+    if (status === null) throw error;
+    // The host made the request and Discord answered with no body (204 for a
+    // reaction, a deleted message, a typing indicator…). The plugin SDK then
+    // rebuilds that answer as `new Response("", { status })`, which throws for
+    // a no-body status, so the success arrives here as an error. Rebuild it.
+    return new Response(null, { status });
+  }
+}
+
+/** The no-body status in the SDK's failed attempt to rebuild a host response, or null for any other error. */
+function nullBodyStatus(error: unknown): number | null {
+  if (!(error instanceof TypeError)) return null;
+  const match = /invalid response status code (\d{3})/i.exec(error.message);
+  const status = match ? Number(match[1]) : null;
+  return status === 204 || status === 205 || status === 304 ? status : null;
 }
 
 function normalizeDiscordPathId(id: string | number): string {
@@ -132,7 +150,7 @@ export async function postEmbed(
     return true;
   } catch (error) {
     ctx.logger.error("Discord notification delivery failed", {
-      error: error instanceof Error ? error.message : String(error),
+      errorMessage: error instanceof Error ? error.message : String(error),
     });
     await ctx.metrics.write(METRIC_NAMES.failed, 1);
     return false;
@@ -184,7 +202,7 @@ export async function postEmbedWithId(
     return messageId;
   } catch (error) {
     ctx.logger.error("Discord notification delivery failed", {
-      error: error instanceof Error ? error.message : String(error),
+      errorMessage: error instanceof Error ? error.message : String(error),
     });
     await ctx.metrics.write(METRIC_NAMES.failed, 1);
     return null;
@@ -223,7 +241,7 @@ export async function registerSlashCommands(
     return true;
   } catch (error) {
     ctx.logger.error("Slash command registration failed", {
-      error: error instanceof Error ? error.message : String(error),
+      errorMessage: error instanceof Error ? error.message : String(error),
     });
     return false;
   }

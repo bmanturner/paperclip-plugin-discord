@@ -438,7 +438,7 @@ export async function runWorkflow(opts: WorkflowRunOptions): Promise<{
         workflow: workflow.name,
         step: i,
         type: step.type,
-        error: result.error,
+        errorMessage: result.error,
       });
       return { ok: false, stepsCompleted: i, error: result.error };
     }

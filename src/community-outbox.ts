@@ -62,7 +62,7 @@ export async function discordRequest<T>(
     ctx.logger.warn("Discord intake: Discord API request errored", {
       method,
       path,
-      error: error instanceof Error ? error.message : String(error),
+      errorMessage: error instanceof Error ? error.message : String(error),
     });
     return { ok: false, status: 0, data: null };
   }
@@ -267,7 +267,7 @@ export class CommunityOutbox {
     } catch (error) {
       this.ctx.logger.error("Discord community bot: could not write the audit log entry", {
         ...entry,
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
     }
   }

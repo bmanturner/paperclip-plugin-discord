@@ -49,7 +49,7 @@ export class DiscordAdapter implements PlatformAdapter {
       return data.id;
     } catch (error) {
       this.ctx.logger.error("sendText error", {
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
       return null;
     }
@@ -82,7 +82,7 @@ export class DiscordAdapter implements PlatformAdapter {
       return data.id;
     } catch (error) {
       this.ctx.logger.error("sendButtons error", {
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
       return null;
     }
@@ -119,7 +119,7 @@ export class DiscordAdapter implements PlatformAdapter {
       return true;
     } catch (error) {
       this.ctx.logger.error("editMessage error", {
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
       return false;
     }

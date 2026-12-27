@@ -88,7 +88,7 @@ export async function transcribeAudio(
     return (result as { runId: string }).runId ? "Transcription started — results will appear when ready." : null;
   } catch (err) {
     ctx.logger.warn("Whisper transcription invoke failed", {
-      error: err instanceof Error ? err.message : String(err),
+      errorMessage: err instanceof Error ? err.message : String(err),
     });
     return null;
   }
@@ -109,7 +109,7 @@ export async function routeToBriefAgent(
     return (result as { runId: string }).runId ?? null;
   } catch (err) {
     ctx.logger.warn("Brief agent invoke failed", {
-      error: err instanceof Error ? err.message : String(err),
+      errorMessage: err instanceof Error ? err.message : String(err),
     });
     return null;
   }

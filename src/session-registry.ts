@@ -297,7 +297,7 @@ export async function spawnAgentInThread(
   } catch (nativeErr) {
     ctx.logger.warn("Native session create failed, trying ACP fallback", {
       agentName,
-      error: nativeErr instanceof Error ? nativeErr.message : String(nativeErr),
+      errorMessage: nativeErr instanceof Error ? nativeErr.message : String(nativeErr),
     });
 
     // ACP fallback: emit acp-spawn event
@@ -313,7 +313,7 @@ export async function spawnAgentInThread(
       });
     } catch (acpErr) {
       ctx.logger.error("ACP fallback also failed", {
-        error: acpErr instanceof Error ? acpErr.message : String(acpErr),
+        errorMessage: acpErr instanceof Error ? acpErr.message : String(acpErr),
       });
       return { ok: false, error: "Failed to create agent session via native or ACP transport." };
     }
@@ -390,7 +390,7 @@ export async function closeAgentInThread(
   } catch (err) {
     ctx.logger.warn("Failed to close underlying session", {
       sessionId: target.sessionId,
-      error: err instanceof Error ? err.message : String(err),
+      errorMessage: err instanceof Error ? err.message : String(err),
     });
   }
 
@@ -513,7 +513,7 @@ export async function routeMessageToAgent(
   } catch (err) {
     ctx.logger.error("Failed to route message to agent", {
       sessionId: target.sessionId,
-      error: err instanceof Error ? err.message : String(err),
+      errorMessage: err instanceof Error ? err.message : String(err),
     });
     return false;
   }
@@ -666,7 +666,7 @@ export async function createAgentThread(
     return threadId;
   } catch (error) {
     ctx.logger.error("Failed to create agent thread", {
-      error: error instanceof Error ? error.message : String(error),
+      errorMessage: error instanceof Error ? error.message : String(error),
     });
     return null;
   }
