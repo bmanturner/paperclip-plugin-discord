@@ -355,11 +355,9 @@ export async function connectGateway(
     return { close: () => {} };
   }
 
-  const gatewayUrl = await getGatewayUrl(ctx, token);
-  if (!gatewayUrl) {
-    ctx.logger.warn("Could not get Gateway URL, interactions will only work via webhook");
-    return { close: () => {} };
-  }
+  // Throws when Discord gives no address: the caller must see a failed
+  // connection, not a handle that silently never receives anything.
+  const gatewayUrl = await getGatewayUrl(token);
 
   const policy = options.reconnectPolicy ?? new ReconnectPolicy();
 
@@ -936,21 +934,26 @@ export async function connectGateway(
   return handle;
 }
 
-async function getGatewayUrl(ctx: PluginContext, token: string): Promise<string | null> {
-  try {
-    const response = await ctx.http.fetch(`${DISCORD_API_BASE}/gateway/bot`, {
-      headers: { Authorization: `Bot ${token}` },
-    });
-    if (!response.ok) {
-      ctx.logger.warn("Failed to get Gateway URL", { status: response.status });
-      return null;
-    }
-    const data = (await response.json()) as { url: string };
-    return data.url;
-  } catch (error) {
-    ctx.logger.error("Gateway URL fetch failed", {
-      error: error instanceof Error ? error.message : String(error),
-    });
-    return null;
+/**
+ * Discord's gateway address for this bot.
+ *
+ * Uses native fetch, not ctx.http.fetch: the worker opens the gateway outside
+ * any host invocation (see rootAsyncScope in worker.ts), and the host denies a
+ * call without an invocation while one is in flight — which the configChanged
+ * call starting the gateway always is. Through the host this read failed with
+ * "Missing or unknown invocation scope" on every start, and the bot never
+ * connected.
+ */
+async function getGatewayUrl(token: string): Promise<string> {
+  const response = await fetch(`${DISCORD_API_BASE}/gateway/bot`, {
+    headers: { Authorization: `Bot ${token}` },
+  });
+  if (!response.ok) {
+    throw new Error(`Discord answered ${response.status} when asked for the gateway address`);
   }
+  const data = (await response.json()) as { url?: unknown };
+  if (typeof data.url !== "string" || data.url === "") {
+    throw new Error("Discord returned no gateway address");
+  }
+  return data.url;
 }
