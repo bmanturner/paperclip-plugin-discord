@@ -183,6 +183,24 @@ export class CommunityOutbox {
     return { ok: true };
   }
 
+  /**
+   * Add the bot's own reaction to a message. A PUT, so the kill switch gate
+   * blocks it while the bot is stopped. Audited like a send, without text.
+   */
+  async react(
+    message: Omit<OutboxMessage, "text"> & { messageId: string; emoji: string },
+  ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const result = await discordRequest(
+      this.ctx,
+      this.token,
+      "PUT",
+      `/channels/${message.channelId}/messages/${message.messageId}/reactions/${encodeURIComponent(message.emoji)}/@me`,
+    );
+    if (!result.ok) return { ok: false, reason: refusal(result.status) };
+    await this.audit("reacted", { ...message, text: "" }, message.messageId, null);
+    return { ok: true };
+  }
+
   private prepare(message: OutboxMessage): { ok: true; text: string; hash: string } | { ok: false; reason: string } {
     const stopped = this.blocked();
     if (stopped) return { ok: false, reason: stopped };
@@ -223,7 +241,7 @@ export class CommunityOutbox {
   }
 
   private async audit(
-    action: "sent" | "edited" | "deleted",
+    action: "sent" | "edited" | "deleted" | "reacted",
     message: OutboxMessage,
     messageId: string,
     hash: string | null,

@@ -436,8 +436,10 @@ describe("forum intake in the worker", () => {
     await definition().setup(host.ctx);
     await definition().onConfigChanged(config, { companyId: COMPANY });
     await gateway().options.onThreadCreate(newPost(THREAD));
-    // Filing reads the starter message and writes nothing to Discord.
-    expect(host.discord.writesSince(0)).toEqual([]);
+    // Filing reads the starter message and writes only the pickup reaction.
+    expect(host.discord.writesSince(0).map((w) => `${w.method} ${w.path}`)).toEqual([
+      `PUT /channels/${THREAD}/messages/${THREAD}/reactions/%F0%9F%91%80/@me`,
+    ]);
     const mark = host.discord.calls.length;
     host.fake.issues.createComment.mockClear();
 
