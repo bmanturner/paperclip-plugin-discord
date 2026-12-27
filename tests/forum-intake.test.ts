@@ -221,7 +221,14 @@ function buildHost() {
         issues.push(issue);
         return issue;
       }),
-      list: vi.fn(async (input: Json) => issues.filter((i) => i.originKind === input.originKind && i.originId === input.originId)),
+      list: vi.fn(async (input: Json) =>
+        issues.filter(
+          (i) =>
+            i.originKind === input.originKind &&
+            (input.originId === undefined || i.originId === input.originId) &&
+            (input.status === undefined || i.status === input.status),
+        ),
+      ),
       get: vi.fn(async (id: string) => issues.find((i) => i.id === id) ?? null),
       update: vi.fn(async (issueId: string, patch: Json) => {
         updates.push({ issueId, patch });
@@ -954,6 +961,158 @@ describe("liaison replies by mode", () => {
     const draft = rig.discord.postsIn(STAFF)[0]!;
     expect((await click(rig, buttonIds(draft.body).Send!)).data.content).toMatch(/stopped/);
     expect(rig.discord.postsIn(THREAD)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe("possible duplicates", () => {
+  const THREAD_C = "500000000000000003";
+  const THREAD_D = "500000000000000004";
+  const THREAD_E = "500000000000000005";
+  const THREAD_F = "500000000000000006";
+  const THREAD_G = "500000000000000007";
+  const CRASH = { title: "Crash on settings", content: "The app crashes when I open settings." };
+  const CRASH_AGAIN = { title: "Settings page crashed", content: "Opening the settings page crashes every time." };
+  /** A different poster each time, so the per-user post limit never applies. */
+  const member = (n: number) => ({ id: `30000000000000010${n}`, username: `member${n}`, global_name: null });
+  const description = (rig: Rig, identifier: string) => rig.issues.find((i) => i.identifier === identifier)!.description as string;
+
+  it("lists open posts in the same forum that share many words, and acts on none of them", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD, { ...CRASH, author: member(1) });
+    await post(rig, THREAD_B, { title: "Dark mode", content: "Please add a dark theme to the website.", author: member(2) });
+    await post(rig, THREAD_C, { ...CRASH_AGAIN, author: member(3) });
+
+    const listed = description(rig, "FOG-3");
+    expect(listed).toContain("**Possible duplicates**");
+    expect(listed).toMatch(
+      new RegExp(`- \\[FOG-1\\]\\(/FOG/issues/FOG-1\\), \\[Discord thread\\]\\(https://discord\\.com/channels/${GUILD}/${THREAD}\\) \\(score 0\\.75\\)`),
+    );
+    expect(listed).not.toContain("FOG-2");
+    expect(listed).toContain('slots `{"duplicateOf": "FOG-1"}`');
+    // Only identifiers, links and scores: never the members' words.
+    expect(rig.paperclipText()).not.toMatch(/crashes every time|dark theme/);
+    expect(rig.discord.tagNames(THREAD_C)).toEqual([]);
+    expect(rig.discord.postsIn(THREAD_C)).toEqual([]);
+    expect(rig.comments.filter((c) => c.issueId === "issue-1")).toEqual([]);
+  });
+
+  it("adds no section with no open posts or none above the threshold", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD, { ...CRASH, author: member(1) });
+    await post(rig, THREAD_B, { title: "Dark mode", content: "Please add a dark theme to the website.", author: member(2) });
+    // One shared word ("settings") is not enough.
+    await post(rig, THREAD_C, { title: "Settings icon", content: "The settings icon looks blurry.", author: member(3) });
+    for (const identifier of ["FOG-1", "FOG-2", "FOG-3"]) {
+      expect(description(rig, identifier)).not.toContain("Possible duplicates");
+    }
+  });
+
+  it("never matches short titles on one shared word", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD, { title: "bug", content: "help", author: member(1) });
+    await post(rig, THREAD_B, { title: "Bug!", content: "Help please", author: member(2) });
+    await post(rig, THREAD_C, { title: "Login broken", content: "help", author: member(3) });
+    await post(rig, THREAD_D, { title: "Login slow", content: "help!!", author: member(4) });
+    for (const identifier of ["FOG-2", "FOG-3", "FOG-4"]) {
+      expect(description(rig, identifier)).not.toContain("Possible duplicates");
+    }
+  });
+
+  it("never suggests a post in another forum or server, or one closed, paused or deleted", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD, { ...CRASH, forum: FEATURE_FORUM, author: member(1) });
+    await rig.intake.handleThreadCreate({ ...rig.discord.newPost(THREAD_B, { ...CRASH, author: member(2) }), guild_id: "100000000000000009" });
+    await post(rig, THREAD_C, { ...CRASH, author: member(3) });
+    await post(rig, THREAD_D, { ...CRASH, author: member(4) });
+    await post(rig, THREAD_E, { ...CRASH, author: member(5) });
+    await post(rig, THREAD_F, { ...CRASH, author: member(6) });
+    rig.issues.find((i) => i.originId === THREAD_C)!.status = "done";
+    rig.issues.find((i) => i.originId === THREAD_D)!.status = "cancelled";
+    await say(rig, "there is a sql injection on login", member(5), THREAD_E);
+    expect(record(rig, THREAD_E).state).toBe("paused");
+    await rig.intake.handleThreadDelete({ id: THREAD_F, guild_id: GUILD });
+
+    await post(rig, THREAD_G, { ...CRASH_AGAIN, author: member(7) });
+    expect(rig.issues.at(-1)!.originId).toBe(THREAD_G);
+    expect(rig.issues.at(-1)!.description).not.toContain("Possible duplicates");
+  });
+
+  it("never suggests a post as a duplicate of itself", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD, { ...CRASH, author: member(1) });
+    await post(rig, THREAD_B, { ...CRASH_AGAIN, author: member(2) });
+    // THREAD's first task (FOG-1) is still open when the post is filed again, as after a private route and release.
+    rig.state.set(`company:${COMPANY}:intake_thread_${THREAD}`, { ...record(rig), state: "paused", issueId: null, identifier: null });
+    const again = makeIntake(rig.host, modeConfig("live"));
+    expect(await again.releaseThread(THREAD)).toMatch(/^Released: filed as a normal report \(FOG-3/);
+
+    const listed = description(rig, "FOG-3");
+    expect(listed).toContain("[FOG-2](/FOG/issues/FOG-2)");
+    expect(listed).not.toContain("FOG-1");
+  });
+
+  it("a duplicate reply sets the Duplicate tag, links both tasks and leaves the post out of later suggestions", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD, { ...CRASH, author: member(1) });
+    await post(rig, THREAD_B, { ...CRASH_AGAIN, author: member(2) });
+    expect(description(rig, "FOG-2")).toContain("[FOG-1](/FOG/issues/FOG-1)");
+
+    const result = (await reply(rig, { task: "FOG-2", kind: "duplicate", slots: { duplicateOf: "FOG-1" } })) as Json;
+    expect(result.content).toMatch(/Posted to the Discord thread and set the tag "Duplicate"/);
+    expect(rig.discord.tagNames(THREAD_B)).toEqual(["Duplicate"]);
+    expect(rig.commentsOn("issue-2").at(-1)).toMatch(/^Marked as a duplicate of \[FOG-1\]\(\/FOG\/issues\/FOG-1\)/);
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/^\[FOG-2\]\(\/FOG\/issues\/FOG-2\) .* was marked as a duplicate of this task/);
+    expect(record(rig, THREAD_B).duplicateOf).toEqual({ issueId: "issue-1", identifier: "FOG-1" });
+
+    // Saying it again keeps the one tag.
+    await reply(rig, { task: "FOG-2", kind: "duplicate", slots: { duplicateOf: "FOG-1" } });
+    expect(rig.discord.tagNames(THREAD_B)).toEqual(["Duplicate"]);
+
+    await post(rig, THREAD_C, { ...CRASH_AGAIN, author: member(3) });
+    expect(description(rig, "FOG-3")).toContain("[FOG-1](/FOG/issues/FOG-1)");
+    expect(description(rig, "FOG-3")).not.toContain("FOG-2");
+  });
+
+  it("a duplicate reply keeps a tag the liaison names", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD, { ...CRASH, author: member(1) });
+    await post(rig, THREAD_B, { ...CRASH_AGAIN, author: member(2) });
+    await reply(rig, { task: "FOG-2", kind: "duplicate", slots: { duplicateOf: "FOG-1" }, tag: "Triaged" });
+    expect(rig.discord.tagNames(THREAD_B)).toEqual(["Triaged"]);
+  });
+
+  it("a drafted duplicate reply links the tasks and tags the thread only when an approver sends it", async () => {
+    const rig = setup(modeConfig("draft"));
+    await post(rig, THREAD, { ...CRASH, author: member(1) });
+    await post(rig, THREAD_B, { ...CRASH_AGAIN, author: member(2) });
+    expect(((await reply(rig, { task: "FOG-2", kind: "duplicate", slots: { duplicateOf: "FOG-1" } })) as Json).content).toMatch(/Queued/);
+    expect(rig.discord.tagNames(THREAD_B)).toEqual([]);
+    expect(rig.commentsOn("issue-1")).toEqual([]);
+    expect(record(rig, THREAD_B).duplicateOf).toBeUndefined();
+
+    const draft = rig.discord.postsIn(STAFF)[0]!;
+    expect((await click(rig, buttonIds(draft.body).Send!)).data.content).toMatch(/Sent/);
+    expect(rig.discord.tagNames(THREAD_B)).toEqual(["Duplicate"]);
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/was marked as a duplicate of this task/);
+    expect(record(rig, THREAD_B).duplicateOf).toEqual({ issueId: "issue-1", identifier: "FOG-1" });
+  });
+
+  it("files the post without suggestions when the open tasks can't be read", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD, { ...CRASH, author: member(1) });
+    const list = rig.ctx.issues.list.getMockImplementation();
+    rig.ctx.issues.list.mockImplementation(async (input: Json) => {
+      if (input.status) throw new Error("host down");
+      return list(input);
+    });
+    await post(rig, THREAD_B, { ...CRASH_AGAIN, author: member(2) });
+    expect(description(rig, "FOG-2")).not.toContain("Possible duplicates");
+    expect(rig.ctx.logger.warn).toHaveBeenCalledWith(
+      "Discord intake: could not look for duplicate posts; filing without suggestions",
+      expect.objectContaining({ threadId: THREAD_B }),
+    );
   });
 });
 

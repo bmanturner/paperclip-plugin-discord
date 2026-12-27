@@ -26,6 +26,8 @@ export interface IntakeDraft {
   /** textHash of `text` (or of the tag for a tag-only draft). */
   hash: string;
   tag: string | null;
+  /** For a `duplicate` reply: the intake task it points to, linked when the draft is sent. */
+  duplicateOf?: { issueId: string; identifier: string | null; threadId: string } | null;
   status: DraftStatus;
   /** The liaison agent that wrote it. */
   agentId: string;
