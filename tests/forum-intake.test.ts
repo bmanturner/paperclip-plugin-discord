@@ -69,6 +69,10 @@ class FakeDiscord {
   messageDeletes: Array<{ channelId: string; messageId: string }> = [];
   /** Edits to threads (tags, archiving). */
   patches: Array<{ channelId: string; body: Json }> = [];
+  /** Text channels the bot can open. */
+  textChannels = new Set<string>([STAFF, PRIVATE_ALERTS]);
+  /** What Discord answers instead for a channel, e.g. 403 when the bot can't see it. */
+  channelErrors = new Map<string, number>();
   private nextTagId = 900;
 
   constructor() {
@@ -104,14 +108,17 @@ class FakeDiscord {
     }
     if ((match = path.match(/^\/channels\/(\d+)$/))) {
       const id = match[1]!;
+      const error = this.channelErrors.get(id);
+      if (error) return respond(error, { message: "Missing Access" });
       const forum = this.forumTags.get(id);
       if (forum) {
         if (method === "PATCH") {
           const tags = (body.available_tags as Json[]).map((tag) => ({ id: tag.id ?? String(this.nextTagId++), name: tag.name }));
           this.forumTags.set(id, tags);
         }
-        return respond(200, { id, available_tags: this.forumTags.get(id) });
+        return respond(200, { id, type: 15, available_tags: this.forumTags.get(id) });
       }
+      if (this.textChannels.has(id) && method === "GET") return respond(200, { id, type: 0 });
       const thread = this.threads.get(id);
       if (!thread) return respond(404, { message: "Unknown Channel" });
       if (method === "PATCH") {
@@ -443,6 +450,26 @@ describe("filing a forum post", () => {
     expect(rig.issues[0]!.assigneeAgentId).toBe(LIAISON);
     expect(rig.issues[0]!.title).toBe("Community feature request from Discord");
     expect(rig.issues[0]!.description).toContain("discord_intake_triage");
+  });
+
+  it("files for the owner, with no public replies, when the liaison name matches no agent", async () => {
+    const rig = setup(modeConfig("live", { intakeLiaisonAgent: "Apron" }));
+    await post(rig);
+    expect(rig.issues[0]!.assigneeAgentId).toBe(SKILLSHOT);
+    expect(rig.issues[0]!.description).not.toContain("discord_intake_triage");
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores a thread the bot only joined, and logs each new post as it arrives", async () => {
+    const rig = setup();
+    await rig.intake.handleThreadCreate({ ...rig.discord.newPost(THREAD), newly_created: undefined });
+    expect(rig.issues).toHaveLength(0);
+    await post(rig, THREAD_B);
+    expect(rig.issues).toHaveLength(1);
+    expect(rig.ctx.logger.info).toHaveBeenCalledWith("Discord intake: new post in the bug forum", {
+      threadId: THREAD_B,
+      forumId: BUG_FORUM,
+    });
   });
 
   it("files once however often Discord delivers the post", async () => {
@@ -1243,6 +1270,45 @@ describe("red team", () => {
     expect(rig.doc("issue-3", "discord-report")).toContain("The app crashes when I open settings.");
     expect(record(rig, THREAD_B).state).toBe("deleted");
     expect(rig.paperclipText()).not.toMatch(/Drew's first|Drew's edited|Drew's own map/);
+  });
+});
+
+describe("checkSetup", () => {
+  it("finds nothing wrong with a working setup", async () => {
+    const rig = setup(modeConfig("live"));
+    expect(await rig.intake.checkSetup()).toEqual([]);
+    expect(rig.intake.setupProblems).toEqual([]);
+  });
+
+  it("reports agent names that match no agent once each, suggesting the agent meant", async () => {
+    const rig = setup(modeConfig("live", { intakeLiaisonAgent: "Apron", intakeOwnerAgent: "Nobody" }));
+    const problems = await rig.intake.checkSetup();
+    expect(problems).toEqual([
+      'The owner agent "Nobody" matches no agent, so posts are filed with nobody assigned and nobody is woken. Use the agent\'s exact name or URL key.',
+      'The liaison agent "Apron" matches no agent, so posts go to the owner agent and get no public reply. Use the agent\'s exact name or URL key, such as "Apron Card".',
+    ]);
+    expect(rig.intake.setupProblems).toEqual(problems);
+  });
+
+  it("reports a forum or channel the bot can't open, and a forum channel that is not a forum", async () => {
+    const rig = setup(modeConfig("live"));
+    rig.discord.channelErrors.set(BUG_FORUM, 403);
+    rig.discord.forumTags.delete(FEATURE_FORUM);
+    rig.discord.textChannels.add(FEATURE_FORUM);
+    rig.discord.channelErrors.set(STAFF, 404);
+    expect(await rig.intake.checkSetup()).toEqual([
+      `The bot can't open the bug forum (channel ${BUG_FORUM}). Give it View Channel there, plus the other permissions in the install steps.`,
+      `Channel ${FEATURE_FORUM}, set as the feature forum, is not a forum channel, so nothing posted there files a task.`,
+      `Discord has no channel ${STAFF}, which is set as the staff channel. Check the channel ID.`,
+    ]);
+  });
+
+  it("reports an unreadable agent list instead of throwing", async () => {
+    const rig = setup();
+    rig.ctx.agents.list.mockRejectedValueOnce(new Error("host down"));
+    expect(await rig.intake.checkSetup()).toEqual([
+      "Could not read the agent list, so the owner and liaison agents went unchecked: host down.",
+    ]);
   });
 });
 

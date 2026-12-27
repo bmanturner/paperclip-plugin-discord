@@ -9,6 +9,7 @@ interface Definition {
   setup(ctx: PluginContext): Promise<void>;
   onConfigChanged(config: Record<string, unknown>, context: { companyId: string }): Promise<void>;
   onValidateConfig(config: Record<string, unknown>): Promise<{ ok: boolean; errors: string[] }>;
+  onHealth(): Promise<{ status: string; message?: string }>;
 }
 
 interface GatewayRecord {
@@ -147,7 +148,7 @@ function fakeDiscord() {
       return respond(200, { id, channel_id: m[1], content: call.body?.content });
     }
     if (path === `/channels/${FORUM}`) {
-      return respond(200, { id: FORUM, available_tags: [{ id: "901", name: "Fixed" }] });
+      return respond(200, { id: FORUM, type: 15, available_tags: [{ id: "901", name: "Fixed" }] });
     }
     m = /^\/channels\/(\d+)$/.exec(path);
     // A thread, with a tag the reporter picked.
@@ -336,6 +337,19 @@ afterEach(() => {
 });
 
 describe("forum intake in the worker", () => {
+  it("starts healthy when its forums, channels and agents check out", async () => {
+    await startCommunity();
+    expect(await definition().onHealth()).toEqual({ status: "ok" });
+  });
+
+  it("reports a liaison name that matches no agent in plugin health when it starts", async () => {
+    await startCommunity(communityConfig({ intakeLiaisonAgent: "Apron" }));
+    const health = await definition().onHealth();
+    expect(health.status).toBe("degraded");
+    expect(health.message).toContain('The liaison agent "Apron" matches no agent');
+    expect(health.message).toContain('such as "Apron Card"');
+  });
+
   it("stays off without intake forums", async () => {
     const host = buildHost();
     await definition().setup(host.ctx);

@@ -216,6 +216,13 @@ describe("/community", () => {
     expect((await run(command("status"), { killSwitch: unread })).data.content).toMatch(/could not read its saved state/);
   });
 
+  it("status: lists the setup problems found when the bot started", async () => {
+    const misnamed = makeIntake({ setupProblems: ['The liaison agent "Apron" matches no agent.'] });
+    const content = (await run(command("status"), { intake: misnamed.intake })).data.content;
+    expect(content).toMatch(/^The community bot is running\./);
+    expect(content).toContain('\nSetup problems found when the bot started:\n- The liaison agent "Apron" matches no agent.');
+  });
+
   it("forget: defers, purges, and edits the verified result into the private reply, even while stopped", async () => {
     await run(command("stop"));
     const response = await run(command("forget", MODERATOR, [{ name: "user", value: MEMBER }]));

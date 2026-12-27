@@ -104,6 +104,8 @@ const KIND_LABELS: Record<IntakeKind, { title: string; noun: string }> = {
 
 const SNOWFLAKE = /^\d{17,20}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Discord channel types whose posts arrive as new threads: forum and media channels. */
+const POST_CHANNEL_TYPES: ReadonlySet<number> = new Set([15, 16]);
 const WHOLE_ISSUE_IDENTIFIER = /^[A-Z][A-Z0-9]*-\d+$/i;
 const DISCORD_MESSAGE_LIMIT = 2000;
 const DISCORD_MAX_APPLIED_TAGS = 5;
@@ -605,6 +607,52 @@ function ephemeral(content: string): unknown {
   return { type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } };
 }
 
+/** The fields of a Paperclip agent that intake settings can name it by. */
+interface AgentSummary {
+  id: string;
+  name: string;
+  urlKey?: string | null;
+  status: string;
+}
+
+/** The live agent a setting names, by id, name or URL key (case-insensitive). */
+function findAgent(agents: readonly AgentSummary[], ref: string): AgentSummary | null {
+  const needle = ref.toLowerCase();
+  return (
+    agents.find(
+      (agent) =>
+        agent.status !== "terminated" &&
+        (agent.id === ref || agent.name.toLowerCase() === needle || agent.urlKey?.toLowerCase() === needle),
+    ) ?? null
+  );
+}
+
+/** How to fix an agent name that matches nobody, naming the agents it most likely means. */
+function agentNameHint(agents: readonly AgentSummary[], ref: string): string {
+  const needle = ref.toLowerCase();
+  const near = agents
+    .filter(
+      (agent) =>
+        agent.status !== "terminated" &&
+        (agent.name.toLowerCase().includes(needle) || Boolean(agent.urlKey?.toLowerCase().includes(needle))),
+    )
+    .slice(0, 3)
+    .map((agent) => `"${agent.name}"`);
+  return near.length
+    ? `Use the agent's exact name or URL key, such as ${near.join(" or ")}.`
+    : "Use the agent's exact name or URL key.";
+}
+
+/** Why the bot couldn't open a channel it needs, with the fix. */
+function channelProblem(label: string, channelId: string, status: number): string {
+  if (status === 403) {
+    return `The bot can't open the ${label} (channel ${channelId}). Give it View Channel there, plus the other permissions in the install steps.`;
+  }
+  if (status === 404) return `Discord has no channel ${channelId}, which is set as the ${label}. Check the channel ID.`;
+  const answer = status ? `Discord answered ${status}` : "Discord could not be reached";
+  return `Could not check the ${label} (channel ${channelId}): ${answer}.`;
+}
+
 export class ForumIntake {
   private ctx: PluginContext;
   private companyId: string;
@@ -632,6 +680,8 @@ export class ForumIntake {
   private readonly tagWarnings = new Set<string>();
   /** Wakes held back by the cooldown, one timer per thread. */
   private readonly wakeTimers = new Map<string, NodeJS.Timeout>();
+  /** What the last `checkSetup` found wrong; empty when nothing was, or before the first check. */
+  setupProblems: readonly string[] = [];
 
   constructor(options: ForumIntakeOptions) {
     this.ctx = options.ctx;
@@ -707,15 +757,84 @@ export class ForumIntake {
     return [...ids];
   }
 
+  /**
+   * Find what would make posts go nowhere without a trace: an owner or liaison
+   * name that matches no agent, a forum the bot can't open or that isn't a
+   * forum, and a staff or alert channel the bot can't open. Each problem is one
+   * sentence saying what breaks and how to fix it. The result is kept in
+   * `setupProblems`. Never throws.
+   */
+  async checkSetup(): Promise<readonly string[]> {
+    const problems: string[] = [];
+    const forums = [...this.settings.forums.values()];
+
+    let agents: AgentSummary[] | null = null;
+    try {
+      agents = await this.ctx.agents.list({ companyId: this.companyId });
+    } catch (error) {
+      problems.push(`Could not read the agent list, so the owner and liaison agents went unchecked: ${errorMessage(error)}.`);
+    }
+    if (agents) {
+      const checked = new Set<string>();
+      for (const forum of forums) {
+        for (const [role, ref] of [
+          ["owner", forum.ownerAgent],
+          ["liaison", forum.liaisonAgent],
+        ] as const) {
+          if (!ref || checked.has(`${role}:${ref}`)) continue;
+          checked.add(`${role}:${ref}`);
+          if (findAgent(agents, ref)) continue;
+          const effect =
+            role === "liaison"
+              ? "so posts go to the owner agent and get no public reply"
+              : "so posts are filed with nobody assigned and nobody is woken";
+          problems.push(`The ${role} agent "${ref}" matches no agent, ${effect}. ${agentNameHint(agents, ref)}`);
+        }
+      }
+    }
+
+    for (const forum of forums) {
+      const label = `${forum.kind} forum`;
+      const channel = await this.discord<{ type?: number }>("GET", `/channels/${forum.channelId}`);
+      if (!channel.ok) {
+        problems.push(channelProblem(label, forum.channelId, channel.status));
+      } else if (!POST_CHANNEL_TYPES.has(channel.data?.type ?? -1)) {
+        problems.push(
+          `Channel ${forum.channelId}, set as the ${label}, is not a forum channel, so nothing posted there files a task.`,
+        );
+      }
+    }
+    for (const [label, channelId] of [
+      ["staff channel", this.settings.staffChannelId],
+      ["private alert channel", this.settings.privateAlertChannelId],
+    ] as const) {
+      if (!channelId) continue;
+      const channel = await this.discord("GET", `/channels/${channelId}`);
+      if (!channel.ok) problems.push(channelProblem(label, channelId, channel.status));
+    }
+
+    this.setupProblems = problems;
+    return problems;
+  }
+
   // --- Discord → Paperclip ------------------------------------------------
 
   /** A new forum post files one task (or takes the private route), however often Discord delivers it. */
   handleThreadCreate(thread: ThreadCreateEvent): Promise<void> {
-    if (!thread.parent_id || thread.newly_created !== true) return Promise.resolve();
-    const forum = this.settings.forums.get(thread.parent_id);
+    const forum = thread.parent_id ? this.settings.forums.get(thread.parent_id) : undefined;
     if (!forum) return Promise.resolve();
+    // Discord also sends THREAD_CREATE when the bot joins a thread that already exists.
+    if (thread.newly_created !== true) {
+      this.ctx.logger.debug("Discord intake: ignored a thread event for an existing post", { threadId: thread.id });
+      return Promise.resolve();
+    }
     const inFlight = this.filing.get(thread.id);
     if (inFlight) return inFlight;
+    // Logged on arrival, so the log shows that Discord delivered a post even if filing it goes wrong.
+    this.ctx.logger.info(`Discord intake: new post in the ${forum.kind} forum`, {
+      threadId: thread.id,
+      forumId: forum.channelId,
+    });
     const work = this.fileThread(forum, thread).finally(() => this.filing.delete(thread.id));
     this.filing.set(thread.id, work);
     return work;
@@ -937,14 +1056,25 @@ export class ForumIntake {
     previous?: IntakeThreadRecord,
   ): Promise<IntakeThreadRecord | null> {
     const link = threadUrl(guildId, threadId);
-    const liaisonOwns = forum.publicReplyMode !== "off" && Boolean(forum.liaisonAgent);
-    const assigneeRef = liaisonOwns && forum.liaisonAgent ? forum.liaisonAgent : forum.ownerAgent;
+    let liaisonOwns = forum.publicReplyMode !== "off" && Boolean(forum.liaisonAgent);
     let issue: Issue;
     try {
-      const assigneeId = await this.resolveAgentId(assigneeRef);
+      let assigneeId = await this.resolveAgentId(liaisonOwns && forum.liaisonAgent ? forum.liaisonAgent : forum.ownerAgent);
+      if (!assigneeId && liaisonOwns) {
+        // A liaison name that matches no agent can't reply anyway: the liaison
+        // gate refuses every caller. The owner triages the post as with replies off.
+        this.ctx.logger.error("Discord intake: the liaison agent matches no agent; filing the task for the owner agent", {
+          threadId,
+          liaison: forum.liaisonAgent,
+          owner: forum.ownerAgent,
+        });
+        liaisonOwns = false;
+        assigneeId = await this.resolveAgentId(forum.ownerAgent);
+      }
       if (!assigneeId) {
-        this.ctx.logger.warn("Discord intake: assignee agent not found; filing the task unassigned", {
-          agent: assigneeRef,
+        this.ctx.logger.error("Discord intake: the owner agent matches no agent; filing the task unassigned, so nobody is woken", {
+          threadId,
+          owner: forum.ownerAgent,
         });
       }
       issue = await this.ctx.issues.create({
@@ -2115,14 +2245,8 @@ export class ForumIntake {
 
   private async resolveAgentId(ref: string): Promise<string | null> {
     if (UUID.test(ref)) return ref;
-    const needle = ref.toLowerCase();
     const agents = await this.ctx.agents.list({ companyId: this.companyId });
-    const match = agents.find(
-      (agent) =>
-        agent.status !== "terminated" &&
-        (agent.name.toLowerCase() === needle || agent.urlKey?.toLowerCase() === needle),
-    );
-    return match?.id ?? null;
+    return findAgent(agents, ref)?.id ?? null;
   }
 
   private discord<T>(method: string, path: string, body?: unknown): Promise<DiscordResult<T>> {
