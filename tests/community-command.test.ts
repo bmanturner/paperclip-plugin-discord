@@ -33,8 +33,12 @@ function makeCtx() {
   return { ctx: fake as unknown as PluginContext, fake };
 }
 
-function makeIntake(overrides: Partial<Record<"liaisonAgentIds" | "forgetUser" | "releaseThread" | "openPosts", unknown>> = {}) {
+function makeIntake(
+  overrides: Partial<Record<"liaisonAgentIds" | "forgetUser" | "releaseThread" | "setupProblems" | "lastCatchUp" | "openPosts", unknown>> = {},
+) {
   const fake = {
+    lastCatchUp: null,
+    catchUp: vi.fn(async () => {}),
     liaisonAgentIds: vi.fn(async () => ["agent-2"]),
     openPosts: vi.fn(async (): Promise<OpenPost[]> => []),
     forgetUser: vi.fn(
@@ -195,8 +199,10 @@ describe("/community", () => {
     expect(ks.current).toBe("running");
     expect(ks.gate("POST", `/channels/${THREAD}/messages`)).toBeNull();
     expect(response.data.content).toContain("can send again");
+    expect(response.data.content).toContain("filing forum posts it missed while stopped or offline");
     expect(response.data.content).toContain("stays paused");
     expect(host.fake.agents.pause).not.toHaveBeenCalled();
+    expect(intake.fake.catchUp).toHaveBeenCalledTimes(1);
   });
 
   it("resume: a failed save leaves the bot stopped", async () => {
@@ -205,6 +211,7 @@ describe("/community", () => {
     const response = await run(command("resume"));
     expect(ks.current).toBe("stopped");
     expect(response.data.content).toContain("stays stopped");
+    expect(intake.fake.catchUp).not.toHaveBeenCalled();
   });
 
   it("status: running, stopped (with who and when), and unreadable", async () => {
@@ -216,6 +223,32 @@ describe("/community", () => {
 
     const unread = new KillSwitch();
     expect((await run(command("status"), { killSwitch: unread })).data.content).toMatch(/could not read its saved state/);
+  });
+
+  it("status: says what the last check for posts made while offline found", async () => {
+    expect((await run(command("status"))).data.content).toBe(
+      "The community bot is running.\nPosts made while the bot was offline: not checked yet since it started.\n\nNo open forum posts are tracked.",
+    );
+    const checked = makeIntake({
+      lastCatchUp: {
+        at: "2026-12-27T05:00:00.000Z",
+        pickedUp: 25,
+        waiting: 3,
+        problems: ["The bot can't open the bug forum (channel 200000000000000001)."],
+      },
+    });
+    expect((await run(command("status"), { intake: checked.intake })).data.content).toBe(
+      [
+        "The community bot is running.",
+        "Posts made while the bot was offline: last checked 2026-12-27T05:00:00.000Z, 25 picked up.",
+        "3 more are waiting: the next check files them, after the bot reconnects or a moderator runs /community resume.",
+        "Problems in that check:",
+        "- The bot can't open the bug forum (channel 200000000000000001).",
+        "",
+        "No open forum posts are tracked.",
+      ].join("\n"),
+    );
+    expect((await run(command("status"), { intake: null })).data.content).toBe("The community bot is running.");
   });
 
   it("status: lists the setup problems found when the bot started", async () => {

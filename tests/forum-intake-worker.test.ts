@@ -18,6 +18,7 @@ interface GatewayRecord {
   options: {
     listenForMessages: boolean;
     onThreadCreate: (thread: Record<string, unknown>) => Promise<void>;
+    onSessionReady?: () => Promise<void> | void;
     onMessageUpdate?: (event: Record<string, unknown>) => Promise<void>;
     onMessageDelete?: (event: Record<string, unknown>) => Promise<void>;
   };
@@ -113,6 +114,8 @@ function fakeDiscord() {
     [THREAD_2, "Export button does nothing"],
     [THREAD_3, "im 12 and the app keeps crashing"],
   ]);
+  /** Open forum posts, as the server's active-thread list returns them. */
+  const active: Array<Record<string, unknown>> = [];
   let nextMessage = 900000000000000001n;
 
   function respond(status: number, data?: unknown): Response {
@@ -155,12 +158,21 @@ function fakeDiscord() {
     if (m && method === "GET") return respond(200, { id: m[1], applied_tags: ["700"] });
     if (m && method === "PATCH") return respond(200, { id: m[1], ...call.body });
     if (path.startsWith("/webhooks/")) return respond(200, { id: "1" });
+    if (method === "GET" && path === `/guilds/${GUILD}/threads/active`) return respond(200, { threads: active, members: [] });
+    if (method === "GET" && path.startsWith(`/channels/${FORUM}/threads/archived/public?`)) {
+      return respond(200, { threads: [], members: [], has_more: false });
+    }
     return respond(404, { message: "Unknown" });
   }
 
   return {
     calls,
     fetch: vi.fn(fetch),
+    /** A post made in the forum that no live event delivered. */
+    missedPost(threadId: string, content: string) {
+      starters.set(threadId, content);
+      active.push({ id: threadId, guild_id: GUILD, parent_id: FORUM, name: "Crash", owner_id: REPORTER });
+    },
     /** Hold the next request matching `match` until the returned release runs. */
     hold(match: (call: DiscordCall) => boolean) {
       const { promise, resolve } = Promise.withResolvers<void>();
@@ -291,6 +303,11 @@ async function startCommunity(config = communityConfig()) {
   await definition().setup(host.ctx);
   await definition().onConfigChanged(config, { companyId: COMPANY });
   return { host, reply: tool(host, "discord_intake_reply"), gw: gateway() };
+}
+
+/** A Discord ID made at `ms`: the time is in its top bits. */
+function idAt(ms: number, sequence = 1): string {
+  return String(((BigInt(ms) - 1_420_070_400_000n) << 22n) + BigInt(sequence));
 }
 
 function newPost(threadId: string) {
@@ -641,6 +658,35 @@ describe("red team", () => {
 
     await gw.onInteraction(community("resume"));
     expect((await reply({ task: "FOG-1", kind: "status", text: "Thanks for the report." }, liaisonRun)).content).toMatch(/Posted/);
+  });
+
+  it("files posts made while it was offline when a new session starts, and those made while stopped on /community resume", async () => {
+    const { host, gw } = await startCommunity();
+    const missed = idAt(Date.now() + 1000, 1);
+    host.discord.missedPost(missed, "Saving crashed while the bot was away");
+    await gw.options.onSessionReady!();
+    expect(host.fake.issues.create).toHaveBeenCalledTimes(1);
+    expect(host.fake.issues.create).toHaveBeenCalledWith(expect.objectContaining({ originId: missed, assigneeAgentId: "agent-2" }));
+    expect(host.discord.calls.some((call) => call.method === "PUT" && call.path.startsWith(`/channels/${missed}/messages/${missed}/reactions/`))).toBe(true);
+    expect(host.fake.issues.requestWakeup).toHaveBeenCalledTimes(1);
+
+    // Stopped: a new session files and sends nothing.
+    await gw.onInteraction(community("stop"));
+    const whileStopped = idAt(Date.now() + 1000, 2);
+    host.discord.missedPost(whileStopped, "Export does nothing");
+    const mark = host.discord.calls.length;
+    await gw.options.onSessionReady!();
+    expect(host.fake.issues.create).toHaveBeenCalledTimes(1);
+    expect(host.discord.writesSince(mark)).toEqual([]);
+
+    const resumed = (await gw.onInteraction(community("resume"))) as InteractionReply;
+    expect(resumed.data?.content).toContain("filing forum posts it missed");
+    await vi.waitFor(() => expect(host.fake.issues.create).toHaveBeenCalledTimes(2));
+    expect(host.fake.issues.create).toHaveBeenLastCalledWith(expect.objectContaining({ originId: whileStopped }));
+    await vi.waitFor(async () => {
+      const status = (await gw.onInteraction(community("status"))) as InteractionReply;
+      expect(status.data?.content).toMatch(/Posts made while the bot was offline: last checked .+, 1 picked up\./);
+    });
   });
 
   it("a draft button from a non-approver or with a forged custom_id does nothing", async () => {

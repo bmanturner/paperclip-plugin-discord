@@ -185,6 +185,56 @@ describe("gateway happy path", () => {
   });
 });
 
+describe("new sessions", () => {
+  it("calls onSessionReady after READY but not after RESUMED, without holding up dispatch", async () => {
+    // A catch-up that is still running must not stop events from arriving.
+    const onSessionReady = vi.fn(() => new Promise<void>(() => {}));
+    const onThreadCreate = vi.fn(async () => {});
+    await openGateway({ onSessionReady, onThreadCreate });
+    const first = FakeWebSocket.instances[0];
+    await handshake(first);
+    await first.ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onSessionReady).toHaveBeenCalledTimes(1);
+    const thread = { id: "t1", parent_id: "forum-1", name: "Crash", newly_created: true };
+    await first.serverMessage({ op: 0, d: thread, s: 2, t: "THREAD_CREATE" });
+    expect(onThreadCreate).toHaveBeenCalledWith(thread);
+
+    // A resumed session gets what it missed replayed: no catch-up.
+    await first.serverMessage({ op: 7, d: null, s: null, t: null });
+    await vi.advanceTimersByTimeAsync(2_500);
+    const second = FakeWebSocket.instances[1];
+    await handshake(second);
+    await second.resumed();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onSessionReady).toHaveBeenCalledTimes(1);
+
+    // A session that could not be resumed is a new one.
+    await second.serverMessage({ op: 9, d: false, s: null, t: null });
+    while (FakeWebSocket.instances.length < 3) await vi.advanceTimersByTimeAsync(1_000);
+    const third = FakeWebSocket.instances[2];
+    await handshake(third);
+    expect(third.identifies()).toBe(1);
+    await third.ready("sess-2");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onSessionReady).toHaveBeenCalledTimes(2);
+  });
+
+  it("logs a failing onSessionReady and stays connected", async () => {
+    const { ctx } = await openGateway({
+      onSessionReady: async () => {
+        throw new Error("catch-up broke");
+      },
+    });
+    const sock = FakeWebSocket.instances[0];
+    await handshake(sock);
+    await sock.ready();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ctx.logger.error).toHaveBeenCalledWith("Gateway session ready handler error", { error: "catch-up broke" });
+    expect(sock.closeCalls).toEqual([]);
+  });
+});
+
 describe("reconnect-storm regression (loop multiplication)", () => {
   it("op 7 reconnect: the superseded socket's close/handlers can never spawn a second loop", async () => {
     await openGateway();
