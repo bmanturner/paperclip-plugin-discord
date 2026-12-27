@@ -32,6 +32,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Issue, PluginContext, ToolResult } from "@paperclipai/plugin-sdk";
 import { DISCLOSURE_LINE } from "./approved-texts.js";
+import { hostAccess } from "./host-access.js";
 import { INTAKE_DEFAULTS } from "./constants.js";
 import { matchWords, rankDuplicates } from "./duplicate-match.js";
 import { CommunityOutbox, discordRequest, type DiscordResult } from "./community-outbox.js";
@@ -945,6 +946,9 @@ export class ForumIntake {
     const entry = await this.serial(record.threadId, async () => {
       const transcript = await this.loadTranscript(record.threadId);
       if (!transcript) return null;
+      // Delivered twice (a gateway replay, or the catch-up after start racing
+      // the live event): already recorded, nothing more to do.
+      if (transcript.entries.some((stored) => stored.messageId === message.id)) return null;
       const added = this.appendEntry(transcript, record, {
         messageId: message.id,
         author: message.author,
@@ -1053,6 +1057,101 @@ export class ForumIntake {
     const record = await this.threadRecord(event.id);
     if (!record || record.state === "deleted") return;
     await this.purgeThread(record, "The Discord post was deleted");
+  }
+
+  // --- Catch-up after start -------------------------------------------------
+
+  /**
+   * Recover what was posted while nothing was listening: every upgrade restarts
+   * the worker, and the gateway does not replay a closed session's events.
+   *
+   * Lists the server's active threads in the intake forums, newest first, and
+   * - files a post that has no record and is at most a week old through the
+   *   normal filing path (screening, rate limits, dedupe by the task's origin,
+   *   the 👀 pickup, the owner's wake);
+   * - feeds a filed thread's messages newer than the newest one ever stored
+   *   through the normal message path (screening, transcript, task comment,
+   *   capped wake).
+   * It posts nothing of its own and is bounded by `limits`. The caller runs it
+   * as background work (src/host-access.ts). Never throws for one thread.
+   */
+  async catchUp(limits: CatchUpLimits = CATCH_UP_LIMITS): Promise<CatchUpSummary> {
+    const summary: CatchUpSummary = { threads: 0, posts: 0, messages: 0, tooOld: 0, failed: 0 };
+    if (!this.guildId) {
+      this.ctx.logger.warn("Discord intake: no catch-up after start, because defaultGuildId is not set");
+      return summary;
+    }
+    const listed = await this.discord<{ threads?: ThreadCreateEvent[] }>("GET", `/guilds/${this.guildId}/threads/active`);
+    if (!listed.ok) {
+      this.ctx.logger.warn("Discord intake: no catch-up after start, because the active threads could not be listed", {
+        status: listed.status,
+      });
+      return summary;
+    }
+    const threads = (listed.data?.threads ?? [])
+      .filter((thread) => thread.parent_id && this.settings.forums.has(thread.parent_id))
+      .sort((a, b) => compareSnowflakes(b.id, a.id))
+      .slice(0, limits.maxThreads);
+    const oldest = this.now() - limits.maxPostAgeMs;
+    for (const thread of threads) {
+      summary.threads += 1;
+      try {
+        const record = await this.threadRecord(thread.id);
+        if (!record) {
+          if (snowflakeTime(thread.id) < oldest) {
+            summary.tooOld += 1;
+            continue;
+          }
+          await this.handleThreadCreate({ ...thread, guild_id: thread.guild_id ?? this.guildId, newly_created: true });
+          if (await this.threadRecord(thread.id)) summary.posts += 1;
+          continue;
+        }
+        if (record.state === "filed" && record.issueId) {
+          summary.messages += await this.catchUpMessages(record, limits.maxMessagesPerThread);
+        }
+      } catch (error) {
+        summary.failed += 1;
+        this.ctx.logger.warn("Discord intake: the catch-up after start skipped a thread", {
+          threadId: thread.id,
+          errorMessage: errorMessage(error),
+        });
+      }
+    }
+    this.ctx.logger.info(
+      `Discord intake: catch-up after start checked ${summary.threads} active thread${summary.threads === 1 ? "" : "s"}: ` +
+        `${summary.posts} missed post${summary.posts === 1 ? "" : "s"} picked up, ${summary.messages} missed message${summary.messages === 1 ? "" : "s"} handled, ` +
+        `${summary.tooOld} unrecorded post${summary.tooOld === 1 ? "" : "s"} older than ${Math.round(limits.maxPostAgeMs / DAY_MS)} days left alone, ${summary.failed} failed`,
+      { ...summary },
+    );
+    return summary;
+  }
+
+  /** Feed a filed thread's messages newer than the newest one stored through the normal message path. Returns how many. */
+  private async catchUpMessages(record: IntakeThreadRecord, max: number): Promise<number> {
+    const transcript = await this.loadTranscript(record.threadId);
+    if (!transcript) return 0;
+    // The newest message ever stored, even one purged since: a purged message
+    // (a member's deletion request) must not come back from Discord.
+    let after = transcript.seenThrough ?? record.threadId;
+    for (const entry of transcript.entries) if (compareSnowflakes(entry.messageId, after) > 0) after = entry.messageId;
+    const page = await this.discord<MessageCreateEvent[]>(
+      "GET",
+      `/channels/${record.threadId}/messages?after=${after}&limit=${max}`,
+    );
+    if (!page.ok || !Array.isArray(page.data)) {
+      this.ctx.logger.warn("Discord intake: the catch-up after start could not read a thread's newer messages", {
+        threadId: record.threadId,
+        status: page.status,
+      });
+      return 0;
+    }
+    const messages = page.data
+      .filter((message) => compareSnowflakes(message.id, after) > 0 && !message.author?.bot)
+      .sort((a, b) => compareSnowflakes(a.id, b.id));
+    for (const message of messages) {
+      await this.handleMessage({ ...message, channel_id: record.threadId, guild_id: record.guildId || this.guildId || undefined });
+    }
+    return messages.length;
   }
 
   private async fileThread(forum: IntakeForum, thread: ThreadCreateEvent): Promise<void> {
@@ -1330,6 +1429,9 @@ export class ForumIntake {
     };
     transcript.entries.push(entry);
     transcript.nextNo += 1;
+    if (!transcript.seenThrough || compareSnowflakes(entry.messageId, transcript.seenThrough) > 0) {
+      transcript.seenThrough = entry.messageId;
+    }
     return entry;
   }
 
@@ -2264,7 +2366,12 @@ export class ForumIntake {
       if (!this.wakeTimers.has(threadId)) {
         const timer = setTimeout(() => {
           this.wakeTimers.delete(threadId);
-          void this.maybeWake(threadId, `discord-intake-deferred:${threadId}:${wakes.lastAt}`);
+          // Background work: it must not run while an agent's tool call does (src/host-access.ts).
+          void hostAccess
+            .background("a deferred wake", () => this.maybeWake(threadId, `discord-intake-deferred:${threadId}:${wakes.lastAt}`))
+            .catch((error) => {
+              this.ctx.logger.error("Discord intake: a deferred wake failed", { threadId, errorMessage: errorMessage(error) });
+            });
         }, wait);
         timer.unref?.();
         this.wakeTimers.set(threadId, timer);
@@ -2585,6 +2692,42 @@ function triageDescription(input: {
     'When you decide, add a line starting "Public reason:" that the liaison can share with the community. Never put task IDs, links or internal details in it.',
   );
   return lines.join("\n");
+}
+
+/** Bounds on the catch-up after start. */
+export interface CatchUpLimits {
+  /** Newest active intake threads looked at. */
+  maxThreads: number;
+  /** Newer messages read per filed thread. */
+  maxMessagesPerThread: number;
+  /** An unrecorded post older than this is left alone. */
+  maxPostAgeMs: number;
+}
+
+export interface CatchUpSummary {
+  threads: number;
+  /** Unrecorded posts handed to the filing path. */
+  posts: number;
+  /** Newer messages handed to the message path. */
+  messages: number;
+  tooOld: number;
+  failed: number;
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+export const CATCH_UP_LIMITS: CatchUpLimits = { maxThreads: 50, maxMessagesPerThread: 25, maxPostAgeMs: 7 * DAY_MS };
+const DISCORD_EPOCH_MS = 1_420_070_400_000n;
+
+/** When Discord made the object with this snowflake id (epoch ms). */
+function snowflakeTime(id: string): number {
+  return Number((BigInt(id) >> 22n) + DISCORD_EPOCH_MS);
+}
+
+/** Order two snowflake ids by age: negative when `a` is older. */
+function compareSnowflakes(a: string, b: string): number {
+  const x = BigInt(a);
+  const y = BigInt(b);
+  return x < y ? -1 : x > y ? 1 : 0;
 }
 
 function threadKey(threadId: string): string {

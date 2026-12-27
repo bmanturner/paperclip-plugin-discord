@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   initiateHandoff,
   handleHandoffButton,
@@ -17,7 +17,7 @@ let discordFetchCalls: Array<{ url: string; init: RequestInit }> = [];
 function makeCtx(overrides: Record<string, unknown> = {}) {
   stateStore.clear();
   discordFetchCalls = [];
-  return {
+  const ctx = {
     metrics: { write: vi.fn().mockResolvedValue(undefined) },
     logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
     agents: {
@@ -54,7 +54,14 @@ function makeCtx(overrides: Record<string, unknown> = {}) {
     events: { emit: vi.fn(), on: vi.fn() },
     ...overrides,
   } as any;
+  // Discord is called with the runtime's fetch (src/discord-api.ts).
+  vi.stubGlobal("fetch", ctx.http.fetch);
+  return ctx;
 }
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 const TOKEN = "test-bot-token";
 /** Discord user IDs of the moderators pressing the buttons. */

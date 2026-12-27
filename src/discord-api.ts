@@ -1,5 +1,6 @@
 import type { PluginContext } from "@paperclipai/plugin-sdk";
 import { DISCORD_API_BASE, METRIC_NAMES } from "./constants.js";
+import { hostAccess } from "./host-access.js";
 import { withRetry } from "./retry.js";
 
 export interface DiscordEmbed {
@@ -58,8 +59,29 @@ export function setDiscordSendGate(gate: DiscordSendGate | null): void {
 /** HTTP status of a request the send gate refused. Not retryable. */
 export const SEND_BLOCKED_STATUS = 423;
 
+/** The longest one Discord request may take. */
+const DISCORD_REQUEST_TIMEOUT_MS = 30_000;
+
+/**
+ * One Discord REST request, made directly with the runtime's fetch.
+ *
+ * Not through `ctx.http.fetch`: that is a worker→host call, and while an
+ * agent's tool call is running the host refuses every such call that does not
+ * carry the tool call's invocation id, and refuses one that names no company
+ * during any invocation. Gateway events and timers carry no invocation id, so a
+ * Discord request made through the host from one of them was refused whenever
+ * the liaison happened to be inside `reply` (src/host-access.ts). Discord needs
+ * nothing from the host. Native fetch also hands back Discord's no-body answers
+ * (204 for a reaction or a delete) as they are.
+ *
+ * A request is abandoned after `DISCORD_REQUEST_TIMEOUT_MS` (the bound the
+ * host's RPC timeout used to give it), and inside a tool call at the tool
+ * call's Discord deadline, so the tool answers before the host gives up on it.
+ *
+ * `ctx` stays in the signature for the many callers that pass it.
+ */
 export async function discordFetch(
-  ctx: PluginContext,
+  _ctx: PluginContext,
   token: string,
   path: string,
   options: { method?: string; body?: unknown } = {},
@@ -84,25 +106,10 @@ export async function discordFetch(
   if (options.body) {
     init.body = JSON.stringify(options.body);
   }
-  try {
-    return await ctx.http.fetch(url, init);
-  } catch (error) {
-    const status = nullBodyStatus(error);
-    if (status === null) throw error;
-    // The host made the request and Discord answered with no body (204 for a
-    // reaction, a deleted message, a typing indicator…). The plugin SDK then
-    // rebuilds that answer as `new Response("", { status })`, which throws for
-    // a no-body status, so the success arrives here as an error. Rebuild it.
-    return new Response(null, { status });
-  }
-}
-
-/** The no-body status in the SDK's failed attempt to rebuild a host response, or null for any other error. */
-function nullBodyStatus(error: unknown): number | null {
-  if (!(error instanceof TypeError)) return null;
-  const match = /invalid response status code (\d{3})/i.exec(error.message);
-  const status = match ? Number(match[1]) : null;
-  return status === 204 || status === 205 || status === 304 ? status : null;
+  const deadline = hostAccess.toolDeadline();
+  const timeoutMs = deadline === null ? DISCORD_REQUEST_TIMEOUT_MS : Math.max(1, deadline - Date.now());
+  init.signal = AbortSignal.timeout(Math.min(timeoutMs, DISCORD_REQUEST_TIMEOUT_MS));
+  return fetch(url, init);
 }
 
 function normalizeDiscordPathId(id: string | number): string {

@@ -256,7 +256,7 @@ function buildWorkerHost(options: { issuePrefix?: string | null; denyCompaniesGe
   const config = workerConfig();
   let messageCounter = 0;
 
-  const discordFetch = vi.fn(async () => ({
+  const discordFetch = vi.fn(async (_url: string, _init?: RequestInit) => ({
     ok: true,
     json: async () => ({ id: `msg-${++messageCounter}` }),
     text: async () => "",
@@ -310,6 +310,12 @@ function buildWorkerHost(options: { issuePrefix?: string | null; denyCompaniesGe
     http: { fetch: discordFetch },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
   } as any;
+  // Discord is called with the runtime's fetch (src/discord-api.ts); the
+  // Paperclip API keeps whatever fetch the test installed.
+  const paperclipFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    String(url).startsWith("https://discord.com/") ? discordFetch(url, init) : paperclipFetch(url, init),
+  );
 
   return { ctx, eventHandlers, discordFetch };
 }
@@ -352,6 +358,10 @@ function postedButtonUrls(discordFetch: ReturnType<typeof vi.fn>): string[] {
 describe("worker wiring: notifications carry prefixed deep links", () => {
   beforeEach(() => {
     _resetCompanyPrefixCache();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it("issue.created links into the company dashboard", async () => {
@@ -401,8 +411,7 @@ describe("worker wiring: notifications carry prefixed deep links", () => {
   });
 
   it("still notifies, with prefix-less links, when the prefix cannot be resolved", async () => {
-    const originalFetch = global.fetch;
-    global.fetch = vi.fn(async () => new Response("Unauthorized", { status: 401 })) as any;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("Unauthorized", { status: 401 })));
     try {
       const { ctx, eventHandlers, discordFetch } = buildWorkerHost({ denyCompaniesGet: true });
       await mountWorker(ctx);
@@ -419,15 +428,14 @@ describe("worker wiring: notifications carry prefixed deep links", () => {
 
       expect(postedButtonUrls(discordFetch)).toContain(`${API_BASE}/issues/iss-3`);
     } finally {
-      global.fetch = originalFetch;
+      vi.unstubAllGlobals();
     }
   });
 
   it("recovers the prefix from the API when the host denies the scoped read", async () => {
-    const originalFetch = global.fetch;
-    global.fetch = vi.fn(async () =>
+    vi.stubGlobal("fetch", vi.fn(async () =>
       new Response(JSON.stringify({ id: COMPANY_ID, issuePrefix: "SOO" }), { status: 200 }),
-    ) as any;
+    ));
     try {
       const { ctx, eventHandlers, discordFetch } = buildWorkerHost({ denyCompaniesGet: true });
       await mountWorker(ctx);
@@ -444,7 +452,7 @@ describe("worker wiring: notifications carry prefixed deep links", () => {
 
       expect(postedButtonUrls(discordFetch)).toContain(`${API_BASE}/SOO/issues/iss-4`);
     } finally {
-      global.fetch = originalFetch;
+      vi.unstubAllGlobals();
     }
   });
 });

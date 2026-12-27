@@ -125,6 +125,12 @@ function buildHost(state = new Map<string, unknown>()) {
     issues: { list: vi.fn(async () => []), get: vi.fn(async () => null) },
     http: { fetch: vi.fn(fetch) },
   };
+  // Discord is called with the runtime's fetch (src/discord-api.ts); anything
+  // else keeps the fetch the test installed.
+  const otherFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    String(url).startsWith(API) ? fake.http.fetch(url, init) : otherFetch(url, init),
+  );
   return {
     ctx: fake as unknown as PluginContext,
     fake,

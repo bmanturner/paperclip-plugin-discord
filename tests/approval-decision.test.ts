@@ -1,4 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+// Discord is called with the runtime's fetch (src/discord-api.ts).
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 // ---------------------------------------------------------------------------
 // Regression tests for approval.approved / approval.rejected event handling.
@@ -168,6 +173,11 @@ function buildPluginContext(configOverrides: Record<string, unknown> = {}) {
     },
     http: { fetch: mockDiscordFetch },
   } as any;
+  // The Paperclip API keeps whatever fetch was there.
+  const otherFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    String(url).startsWith("https://discord.com/") ? mockDiscordFetch(url, init) : otherFetch(url, init),
+  );
 
   return { ctx, eventHandlers, editedMessages, stateStore };
 }

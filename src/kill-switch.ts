@@ -80,6 +80,15 @@ export class KillSwitch {
   }
 
   /**
+   * Refuse every send from this moment, in memory only. For a moderator's
+   * `/community stop` that has to wait before it can run (src/host-access.ts):
+   * the block must not wait with it. `stop` then saves it and records who.
+   */
+  halt(): void {
+    this.state = "stopped";
+  }
+
+  /**
    * Stop sending. Takes effect in memory before anything else, so a send
    * racing this call is refused even while the state is still being saved.
    * Resolves to whether the stop was saved (a restart keeps it).
