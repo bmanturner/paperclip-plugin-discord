@@ -279,7 +279,7 @@ export function describeTemplates(): string {
     `status: posts a status update. Required status, one of: ${Object.entries(STATUS_VALUES)
       .map(([key, meaning]) => `${key} (${meaning})`)
       .join("; ")}. "Won't do" is not a status: use wont_do. fixed takes an optional version, the release the fix shipped in: ${RELEASE_VERSION_HINT}. Posting fixed also sets the thread's Fixed tag.`,
-    "duplicate: points to the existing thread. Required duplicateOf: the thread or issue this duplicates; the plugin turns it into the link.",
+    "duplicate: points to the existing thread. Required duplicateOf: the open intake task this duplicates (e.g. one under Possible duplicates on the task, if it really is the same issue); the plugin turns it into the link, sets the Duplicate tag unless you pass another tag, and links the two tasks.",
     `safety: the fixed safety message; never write your own. Required message: self_harm | threat (threats of violence or child safety).`,
   ].join("\n");
 }
