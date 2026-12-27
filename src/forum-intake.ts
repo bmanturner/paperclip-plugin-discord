@@ -103,6 +103,7 @@ import { imitatedName } from "./lookalike-names.js";
 import { cleanOutboundText, OutboundLimiter, type OutboundLimits, type OutboundPolicy } from "./outbound-safety.js";
 import { screenSensitive, SENSITIVE_ROUTES, type SensitiveCategory } from "./sensitive-screen.js";
 import { stripInvisible, textHash } from "./text-safety.js";
+import { commentFields, isTeamComment, teamPublicReason, type TeamAuthors, type TriageComment } from "./triage-verdict.js";
 import {
   POST_STATUSES,
   sameEmoji,
@@ -235,6 +236,11 @@ export interface IntakeSettings {
   approveSensitiveReplies: boolean;
   /** Discord user IDs of moderators: verified in transcripts, may wake the liaison and run /community. */
   moderatorIds: ReadonlySet<string>;
+  /**
+   * Paperclip user IDs whose "Verdict:" and "Public reason:" on a triage task count,
+   * besides the forum's owner agent (see src/triage-verdict.ts).
+   */
+  teamUserIds: ReadonlySet<string>;
   /** Template kinds that send on their own in templates mode. */
   templateKinds: ReadonlySet<TemplateKind>;
   allowedLinkHosts: readonly string[];
@@ -458,6 +464,7 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
       approverIds,
       approveSensitiveReplies,
       moderatorIds: snowflakeList(config.moderatorUserIds, "moderatorUserIds", errors),
+      teamUserIds: new Set(stringList(config.intakeTeamUserIds, "intakeTeamUserIds", [], errors)),
       templateKinds: templateKinds(config.intakeTemplateKinds, errors),
       allowedLinkHosts: linkHosts(config.intakeAllowedLinkHosts, errors),
       staffNames: stringList(config.intakeStaffNames, "intakeStaffNames", [], errors),
@@ -643,6 +650,8 @@ export interface TriageLink {
   identifier: string | null;
   /** Transcript numbers quoted in its report document. */
   quotedNos: number[];
+  /** The triage form's surface; absent on tasks filed before FOG-179 (read from the description then). */
+  surface?: string;
 }
 
 export interface IntakeThreadRecord {
@@ -2553,7 +2562,13 @@ export class ForumIntake {
         duplicateOf = resolved;
       }
       const duplicateUrl = duplicateOf ? threadUrl(record.guildId, duplicateOf.threadId) : null;
-      const rendered = renderTemplate(kind, slots ?? {}, { reportKind: forum.kind, duplicateUrl });
+      let team: { publicReason: string | null; surface: string | null } = { publicReason: null, surface: null };
+      if (kind === "status" && slotValue(slots, "version") === null) {
+        const found = await this.teamWord(record, forum);
+        if (typeof found === "string") return { error: `${found} Nothing changed in Discord.` };
+        team = found;
+      }
+      const rendered = renderTemplate(kind, slots ?? {}, { reportKind: forum.kind, duplicateUrl, ...team });
       if (!rendered.ok) return { error: `${rendered.reason} Nothing changed in Discord.` };
       const cleaned = cleanOutboundText(rendered.text, this.policy(DRAFT_TEXT_LIMIT));
       if (!cleaned.ok) return { error: cleaned.reason };
@@ -2564,6 +2579,76 @@ export class ForumIntake {
     const cleaned = cleanOutboundText(freeText, this.policy(DRAFT_TEXT_LIMIT));
     if (!cleaned.ok) return { error: `${cleaned.reason} Nothing changed in Discord.` };
     return { text: cleaned.text, fromTemplate: false, duplicateOf: null };
+  }
+
+  /**
+   * What a status update adds from the triage task (FOG-179): the team's public
+   * reason, checked by outbound safety, and the triage form's surface. A reason
+   * that can't go out (a link, a mention, too long) refuses the update with why:
+   * it is never sent without the reason. An error string when it can't be read.
+   */
+  private async teamWord(
+    record: IntakeThreadRecord,
+    forum: IntakeForum,
+  ): Promise<{ publicReason: string | null; surface: string | null } | string> {
+    const links = record.triage ?? [];
+    if (links.length === 0) return { publicReason: null, surface: null };
+    const comments: TriageComment[] = [];
+    let surface: string | null = links.at(-1)!.surface ?? null;
+    try {
+      for (const link of links) comments.push(...(await this.ctx.issues.listComments(link.issueId, this.companyId)));
+      if (!surface) {
+        const triage = await this.ctx.issues.get(links.at(-1)!.issueId, this.companyId);
+        surface = /^- \*\*Surface:\*\* (\w+)$/m.exec(triage?.description ?? "")?.[1] ?? null;
+      }
+    } catch (error) {
+      return `Could not read the triage task for the team's public reason (${errorMessage(error)}).`;
+    }
+    const reason = teamPublicReason(comments, await this.teamAuthors(forum));
+    if (!reason) return { publicReason: null, surface };
+    if (MENTION_RE.test(reason)) {
+      return "The team's public reason on the triage task has a mention in it, so the update was not sent. Ask the team to reword the public reason without it.";
+    }
+    if (LINK_RE.test(reason)) {
+      return "The team's public reason on the triage task has a link in it, so the update was not sent. Ask the team to reword the public reason without it.";
+    }
+    const cleaned = cleanOutboundText(reason, this.policy(PUBLIC_REASON_LIMIT));
+    if (!cleaned.ok) {
+      return `The team's public reason on the triage task can't be posted: ${cleaned.reason.replace(/^The reply/, "It")} Ask the team to reword the public reason.`;
+    }
+    return { publicReason: cleaned.text, surface };
+  }
+
+  /** Whose comments on a triage task count: the forum's owner agent and intakeTeamUserIds. */
+  private async teamAuthors(forum: IntakeForum): Promise<TeamAuthors> {
+    const ownerId = await this.resolveAgentId(forum.ownerAgent).catch(() => null);
+    return { agentIds: new Set(ownerId ? [ownerId] : []), userIds: this.settings.teamUserIds };
+  }
+
+  /**
+   * A comment was added to a task (the host's issue.comment.created event). When
+   * the task is a thread's triage task and the comment is the team's "Verdict:",
+   * the thread's liaison is woken to relay it (FOG-179). Returns whether it was.
+   * Like the release sweep, it does nothing while the kill switch is not running.
+   */
+  async handleTriageComment(issueId: string, commentId: string | null): Promise<boolean> {
+    if (!issueId || !commentId || this.outbox.blocked()) return false;
+    const triage = await this.ctx.issues.get(issueId, this.companyId);
+    if (!triage || triage.originKind !== this.triageOriginKind || !triage.originId) return false;
+    const record = await this.threadRecord(triage.originId);
+    if (!record?.issueId || record.state !== "filed" || record.escalated) return false;
+    if (!record.triage?.some((t) => t.issueId === issueId)) return false;
+    const forum = this.settings.forums.get(record.forumId);
+    if (!forum || forum.publicReplyMode === "off" || !forum.liaisonAgent) return false;
+    const comment = (await this.ctx.issues.listComments(issueId, this.companyId)).find((c) => c.id === commentId);
+    if (!comment || !isTeamComment(comment, await this.teamAuthors(forum))) return false;
+    if (commentFields(comment.body).verdict === undefined) return false;
+    await this.note(
+      record.issueId,
+      `The team posted a verdict on ${taskLink(triage.identifier ?? null)}. Call \`read_triage\` and relay it to the reporter.`,
+    );
+    const woken = await this.wakeIssue(record.issueId, `discord-intake-verdict:${commentId}`);
+    return woken.queued;
   }
 
   /** The `duplicateOf` slot names another open intake task in the same server; an error says why it can't. */
@@ -3041,7 +3126,7 @@ export class ForumIntake {
     } catch (error) {
       return { error: `The triage task could not be filed: ${errorMessage(error)}` };
     }
-    record.triage = [{ issueId: issue.id, identifier: issue.identifier ?? null, quotedNos }];
+    record.triage = [{ issueId: issue.id, identifier: issue.identifier ?? null, quotedNos, surface }];
     await this.saveRecord(record);
     const written = await this.serial(record.threadId, async () => {
       const current = (await this.loadTranscript(record.threadId)) ?? transcript;
@@ -3953,6 +4038,13 @@ export class ForumIntake {
 }
 
 /** A slot the agent passed, untrusted: only a string counts. */
+/** Longest public reason a status update quotes. */
+const PUBLIC_REASON_LIMIT = 600;
+/** A Discord user, role or channel mention, or @everyone / @here: never quoted from the team. */
+const MENTION_RE = /<(?:@[!&]?|#)\d+>|@(?:everyone|here)\b/i;
+/** Any link: a public reason is quoted without one. */
+const LINK_RE = /https?:\/\/|\bwww\./i;
+
 function slotValue(slots: unknown, name: string): string | null {
   if (!slots || typeof slots !== "object" || !Object.hasOwn(slots, name)) return null;
   const value = (slots as Record<string, unknown>)[name];
@@ -4016,10 +4108,10 @@ function triageDescription(input: {
     "",
     "**When you decide**, comment exactly these two lines, each at the start of its own line and without formatting. The liaison reads the latest pair and tells the community:",
     "",
-    "Verdict: <Triaged | Planned | In progress | Fixed | Won't do | Duplicate of ABC-123>",
+    "Verdict: <Triaged | Planned | In progress | Fix coming | Fixed | Won't do | Duplicate of ABC-123>",
     "Public reason: <one or two sentences the community can read>",
     "",
-    "For Duplicate, name the other report's Discord intake task (its community thread task, not a triage or engineering task). Never put task IDs, links or internal details in the public reason.",
+    "Fix coming means the fix is done but not yet in a release people have; Fixed means it is live for them. The liaison quotes the public reason word for word in its update. For Duplicate, name the other report's Discord intake task (its community thread task, not a triage or engineering task). Never put task IDs, links or internal details in the public reason.",
     `Once the fix is confirmed live, set the key-value label \`${RELEASE_LABEL}\` on this task to the version it shipped in (for example \`${RELEASE_LABEL}: 1.4.2\`). The plugin then wakes the liaison to tell the reporter. Never set it before the release is live.`,
   );
   return lines.join("\n");

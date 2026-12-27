@@ -427,6 +427,14 @@ const manifest: PaperclipPluginManifestV1 = {
         items: { type: "string" },
         default: [],
       },
+      intakeTeamUserIds: {
+        type: "array",
+        title: "Forum intake: team user IDs",
+        description:
+          "Paperclip user IDs whose \"Verdict:\" and \"Public reason:\" comments on a triage task count, besides the forum's owner agent. A verdict from one of them wakes the liaison, and status updates quote the latest public reason.",
+        items: { type: "string" },
+        default: [],
+      },
       intakeStaffNames: {
         type: "array",
         title: "Forum intake: staff names",

@@ -18,6 +18,7 @@ const CAPABILITIES: PaperclipPluginManifestV1["capabilities"] = [
   "issues.read",
   "issues.create",
   "issues.update",
+  "issue.comments.read",
   "issue.comments.create",
   "issue.documents.read",
   "issue.documents.write",

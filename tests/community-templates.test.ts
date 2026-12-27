@@ -80,13 +80,45 @@ describe("renderTemplate: the approved wording", () => {
       triaged: "Update: the team has reviewed this and it's on their list. There's no date yet; I'll post here when that changes.",
       planned: "Update: this is now marked *Planned*. That isn't a date, but I'll post here when there's more to share.",
       in_progress: "Update: the team is working on this now. I'll post here once it's live.",
+      fix_coming: "Update: the fix is done and will be in an upcoming release. I'll post here once it's out.",
       fixed: "This is fixed and live now. If you still see it after refreshing the page or restarting the app, reply here.",
     };
     expect(Object.keys(STATUS_VALUES)).toEqual(Object.keys(expected));
     for (const [status, text] of Object.entries(expected)) {
       expect(ok(renderTemplate("status", { status }, bug))).toBe(text);
       expect(ok(renderTemplate("status", { status }, feature))).toBe(text);
+      // No public reason on the triage task: the plain template.
+      expect(ok(renderTemplate("status", { status }, { ...bug, publicReason: null }))).toBe(text);
     }
+  });
+
+  it("status quotes the team's public reason between its news and its closing line (FOG-179)", () => {
+    const publicReason = "You can already set a venue by editing the score from its ⋮ menu.";
+    expect(ok(renderTemplate("status", { status: "planned" }, { ...bug, publicReason }))).toBe(
+      `Update: this is now marked *Planned*. From the team: ${publicReason} That isn't a date, but I'll post here when there's more to share.`,
+    );
+    // A reason without closing punctuation still ends as a sentence.
+    expect(ok(renderTemplate("status", { status: "in_progress" }, { ...bug, publicReason: "It only happens on tablets" }))).toBe(
+      "Update: the team is working on this now. From the team: It only happens on tablets. I'll post here once it's live.",
+    );
+    // A fixed status naming its release never carries an older reason.
+    expect(ok(renderTemplate("status", { status: "fixed", version: "1.4.2" }, { ...bug, publicReason }))).not.toContain("From the team");
+  });
+
+  it("fix_coming names the app from the triage form's surface (FOG-179)", () => {
+    const fixComing = (surface: string | null) => ok(renderTemplate("status", { status: "fix_coming" }, { ...bug, surface }));
+    expect(fixComing("android")).toBe(
+      "Update: the fix is done and will be in an upcoming release of the Android app. I'll post here once it's out.",
+    );
+    expect(fixComing("iphone")).toBe("Update: the fix is done and will be in an upcoming release of the iPhone app. I'll post here once it's out.");
+    expect(fixComing("web")).toBe("Update: the fix is done and will be in an upcoming update of the web app. I'll post here once it's out.");
+    expect(fixComing("tv_board")).toBe("Update: the fix is done and will be in an upcoming update of the TV Board. I'll post here once it's out.");
+    for (const none of [null, "unknown", "constructor"]) {
+      expect(fixComing(none)).toBe("Update: the fix is done and will be in an upcoming release. I'll post here once it's out.");
+    }
+    expect(ok(renderTemplate("status", { status: "fix_coming" }, { ...bug, surface: "android", publicReason: "Until then, use the web app." }))).toBe(
+      "Update: the fix is done and will be in an upcoming release of the Android app. From the team: Until then, use the web app. I'll post here once it's out.",
+    );
   });
 
   it("fixed with the release it shipped in (FOG-170)", () => {
@@ -116,7 +148,7 @@ describe("renderTemplate: the approved wording", () => {
 describe("renderTemplate: refusals", () => {
   const cases: Array<[string, SlottedKind, unknown, RegExp]> = [
     ["a slot on welcome", "welcome", { surface: "web" }, /no slot "surface"\. Allowed slots: none/],
-    ["free text in a slot", "status", { status: "shipping Friday" }, /got free text; it must be one of: triaged, planned, in_progress, fixed/],
+    ["free text in a slot", "status", { status: "shipping Friday" }, /got free text; it must be one of: triaged, planned, in_progress, fix_coming, fixed/],
     ["the retired fixed_live status", "status", { status: "fixed_live" }, /got free text/],
     ["a wrong-case value", "status", { status: "Triaged" }, /got free text/],
     ["a prototype key", "status", { status: "constructor" }, /got free text/],
