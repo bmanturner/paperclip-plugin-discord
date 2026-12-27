@@ -86,6 +86,9 @@ import { cleanOutboundText, OutboundLimiter, type OutboundLimits, type OutboundP
 import { screenSensitive, SENSITIVE_ROUTES, type SensitiveCategory } from "./sensitive-screen.js";
 import { stripInvisible, textHash } from "./text-safety.js";
 
+/** The reaction that tells a reporter the team has their post. */
+const PICKUP_EMOJI = "👀";
+
 export type IntakeKind = "bug" | "feature";
 
 /**
@@ -1130,8 +1133,34 @@ export class ForumIntake {
       issueId: issue.id,
       identifier: issue.identifier,
     });
+    // Only a first filing reacts: a post released from a private route stays quiet.
+    if (issue.assigneeAgentId && !previous) await this.reactPickup(forum, record);
     if (issue.assigneeAgentId) await this.maybeWake(threadId, `discord-intake-post:${threadId}`);
     return record;
+  }
+
+  /**
+   * Mark a newly filed post as picked up with 👀 on its starter message (a
+   * forum thread's starter message shares the thread's id). Failure, such as a
+   * missing Add Reactions permission, never blocks filing.
+   */
+  private async reactPickup(forum: IntakeForum, record: IntakeThreadRecord): Promise<void> {
+    if (forum.publicReplyMode === "off") return;
+    if (this.killSwitch && this.killSwitch.current !== "running") return;
+    const reacted = await this.outbox.react({
+      channelId: record.threadId,
+      messageId: record.threadId,
+      emoji: PICKUP_EMOJI,
+      kind: "pickup_reaction",
+      issueId: record.issueId,
+      threadId: record.threadId,
+    });
+    if (!reacted.ok) {
+      this.ctx.logger.warn("Discord intake: could not add the pickup reaction to a post", {
+        threadId: record.threadId,
+        reason: reacted.reason,
+      });
+    }
   }
 
   private async startTranscript(
@@ -2121,6 +2150,14 @@ export class ForumIntake {
   }
 
   private async wake(issueId: string, idempotencyKey: string): Promise<void> {
+    try {
+      // A reply on a closed task ("still broken") reopens it so the owner wakes.
+      // Cancelled and backlog tasks stay as they are.
+      const issue = await this.ctx.issues.get(issueId, this.companyId);
+      if (issue?.status === "done") await this.ctx.issues.update(issueId, { status: "todo" }, this.companyId);
+    } catch (error) {
+      this.ctx.logger.warn("Discord intake: could not reopen a closed task", { issueId, error: errorMessage(error) });
+    }
     try {
       await this.ctx.issues.requestWakeup(issueId, this.companyId, {
         reason: "discord_forum_intake",

@@ -67,6 +67,10 @@ class FakeDiscord {
   posts: Array<{ channelId: string; id: string; body: Json }> = [];
   messageEdits: Array<{ channelId: string; messageId: string; body: Json }> = [];
   messageDeletes: Array<{ channelId: string; messageId: string }> = [];
+  /** Reactions the bot added: channel, message and decoded emoji. */
+  reactions: Array<{ channelId: string; messageId: string; emoji: string }> = [];
+  /** What Discord answers for a reaction instead, e.g. 403 without Add Reactions. */
+  reactionError: number | null = null;
   /** Edits to threads (tags, archiving). */
   patches: Array<{ channelId: string; body: Json }> = [];
   /** Text channels the bot can open. */
@@ -86,6 +90,11 @@ class FakeDiscord {
     const body = init.body ? (JSON.parse(String(init.body)) as Json) : {};
     let match: RegExpMatchArray | null;
 
+    if ((match = path.match(/^\/channels\/(\d+)\/messages\/(\d+)\/reactions\/([^/]+)\/@me$/)) && method === "PUT") {
+      if (this.reactionError) return respond(this.reactionError, { message: "Missing Permissions" });
+      this.reactions.push({ channelId: match[1]!, messageId: match[2]!, emoji: decodeURIComponent(match[3]!) });
+      return respond(204, null);
+    }
     if ((match = path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/))) {
       const [, channelId, messageId] = match as unknown as [string, string, string];
       if (method === "GET") {
@@ -643,6 +652,29 @@ describe("waking the liaison", () => {
     expect(wake).toHaveBeenCalledTimes(2);
   });
 
+  it("reopens a done task when the reporter replies, then wakes its owner", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    rig.issues[0]!.status = "done";
+    await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+    await say(rig, "still broken");
+    expect(rig.ctx.issues.update).toHaveBeenCalledWith(rig.issues[0]!.id, { status: "todo" }, COMPANY);
+    expect(rig.issues[0]!.status).toBe("todo");
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(2);
+    const reopenOrder = rig.ctx.issues.update.mock.invocationCallOrder.at(-1)!;
+    expect(reopenOrder).toBeLessThan(rig.ctx.issues.requestWakeup.mock.invocationCallOrder.at(-1)!);
+  });
+
+  it("leaves a cancelled task cancelled when the reporter replies", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    rig.issues[0]!.status = "cancelled";
+    await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+    await say(rig, "hello?");
+    expect(rig.ctx.issues.update).not.toHaveBeenCalledWith(expect.anything(), { status: "todo" }, expect.anything());
+    expect(rig.issues[0]!.status).toBe("cancelled");
+  });
+
   it("wakes nobody while the kill switch is not running", async () => {
     const host = buildHost();
     const killSwitch = new KillSwitch();
@@ -657,6 +689,62 @@ describe("waking the liaison", () => {
 });
 
 // ---------------------------------------------------------------------------
+
+describe("pickup reaction", () => {
+  it("reacts 👀 on the starter message of a newly filed post, once, and audits it", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    expect(rig.discord.reactions).toEqual([{ channelId: THREAD, messageId: THREAD, emoji: "👀" }]);
+    expect(rig.ctx.activity.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: "discord.community_message.reacted",
+        entityType: "issue",
+        entityId: rig.issues[0]!.id,
+        metadata: expect.objectContaining({ kind: "pickup_reaction", threadId: THREAD, textHash: null }),
+      }),
+    );
+    // Redelivery of the same thread files nothing new and reacts no more.
+    await post(rig);
+    expect(rig.discord.reactions).toHaveLength(1);
+  });
+
+  it("does not react while public replies are off", async () => {
+    const rig = setup();
+    await post(rig);
+    expect(rig.issues).toHaveLength(1);
+    expect(rig.discord.reactions).toEqual([]);
+  });
+
+  it("does not react while the kill switch is stopped", async () => {
+    const host = buildHost();
+    const killSwitch = new KillSwitch();
+    await killSwitch.load(host.ctx, COMPANY);
+    await killSwitch.stop(host.ctx, COMPANY, MODERATOR.id);
+    const rig = { ...host, host, intake: makeIntake(host, modeConfig("live"), { killSwitch }) };
+    await post(rig);
+    expect(rig.issues).toHaveLength(1);
+    expect(rig.discord.reactions).toEqual([]);
+  });
+
+  it("does not react to a post routed privately", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD, { title: "app is broken", content: "honestly I want to die, nothing works" });
+    expect(rig.discord.reactions).toEqual([]);
+  });
+
+  it("still files and wakes when Discord refuses the reaction", async () => {
+    const rig = setup(modeConfig("live"));
+    rig.discord.reactionError = 403;
+    await post(rig);
+    expect(rig.issues).toHaveLength(1);
+    expect(rig.discord.reactions).toEqual([]);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
+    expect(rig.ctx.logger.warn).toHaveBeenCalledWith(
+      "Discord intake: could not add the pickup reaction to a post",
+      expect.objectContaining({ threadId: THREAD }),
+    );
+  });
+});
 
 describe("liaison replies by mode", () => {
   it("refuses everything while public replies are off", async () => {
