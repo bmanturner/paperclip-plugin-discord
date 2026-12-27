@@ -8,7 +8,7 @@ import {
   SLOT_IDS,
   WEBHOOK_KEYS,
 } from "./constants.js";
-import { TEMPLATE_KINDS } from "./community-templates.js";
+import { ROUTINE_KINDS } from "./community-templates.js";
 import { INTAKE_ESCALATE_TOOL, INTAKE_REPLY_TOOL, INTAKE_SWEEP_JOB, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
 
 const manifest: PaperclipPluginManifestV1 = {
@@ -414,9 +414,9 @@ const manifest: PaperclipPluginManifestV1 = {
       },
       intakeTemplateKinds: {
         type: "array",
-        title: "Forum intake: template kinds that send on their own",
-        description: `In templates mode, these kinds send without approval. Choose from: ${TEMPLATE_KINDS.join(", ")}.`,
-        items: { type: "string", enum: [...TEMPLATE_KINDS] },
+        title: "Forum intake: routine kinds that send on their own",
+        description: `In templates mode, these kinds send without approval: missing_details as the liaison's own questions, the others from their fixed templates. Choose from: ${ROUTINE_KINDS.join(", ")}.`,
+        items: { type: "string", enum: [...ROUTINE_KINDS] },
         default: [...INTAKE_DEFAULTS.templateKinds],
       },
       intakeAllowedLinkHosts: {

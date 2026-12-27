@@ -626,10 +626,10 @@ describe("parseIntakeSettings", () => {
     ]);
   });
 
-  it("rejects unknown template kinds", () => {
+  it("rejects kinds in intakeTemplateKinds that aren't routine", () => {
     const { settings, errors } = parseIntakeSettings({ intakeForums: forums, intakeTemplateKinds: ["status", "apology"] });
     expect([...settings!.templateKinds]).toEqual(["status"]);
-    expect(errors.join("\n")).toMatch(/"apology" is not a template kind/);
+    expect(errors.join("\n")).toMatch(/"apology" is not a routine kind/);
   });
 });
 
@@ -1123,7 +1123,7 @@ describe("status reactions: pickup", () => {
 describe("status reactions: following the post", () => {
   const onPost = (rig: Rig, threadId = THREAD) => rig.discord.botReactions.get(threadId) ?? [];
   const status = (value: string) => ({ kind: "status", slots: { status: value } });
-  const missing = { kind: "missing_details", slots: { fields: ["app_version"] } };
+  const missing = { kind: "missing_details", text: "Which app version is it?" };
 
   it("keeps exactly one bot reaction: 👀, then 🛠️ for triaged, ❓ while asking, and back to 🛠️ when the reporter answers", async () => {
     const rig = setup(modeConfig("live"));
@@ -1346,7 +1346,7 @@ describe("liaison replies by mode", () => {
     expect(((await reply(live, { action: "correct", message: 2, kind: "welcome" })) as Json).error).toMatch(/The reply is empty/);
   });
 
-  it("templates: enabled kinds send from slots; free text is refused; other template kinds draft", async () => {
+  it("templates: enabled templates send from slots; missing_details sends its own questions; the rest draft", async () => {
     const rig = setup(modeConfig("templates"));
     await post(rig);
     const welcome = await reply(rig, { kind: "welcome", slots: {} });
@@ -1358,15 +1358,18 @@ describe("liaison replies by mode", () => {
 
     const freeText = await reply(rig, { kind: "logged", text: "Logged it for you, promise a fix tomorrow" });
     expect((freeText as Json).error).toMatch(/pass slots, not text/);
-    const badSlot = await reply(rig, { kind: "missing_details", slots: { fields: ["your mother's maiden name"] } });
-    expect((badSlot as Json).error).toBeDefined();
+    const slotted = await reply(rig, { kind: "missing_details", slots: { fields: ["page_url"] } });
+    expect((slotted as Json).error).toMatch(/has no template: write it as text instead/);
+    const leaky = await reply(rig, { kind: "missing_details", text: "Is this the venue from FOG-12?" });
+    expect((leaky as Json).error).toMatch(/internal task ID/);
 
     const status = await reply(rig, { kind: "status", slots: { status: "triaged" } });
     expect((status as Json).content).toMatch(/Queued for approval/);
-    const missing = await reply(rig, { kind: "missing_details", slots: { fields: ["app_version", "steps"] } });
+    const question = "Is the arcade listed on Pinball Map under its own name yet?";
+    const missing = await reply(rig, { kind: "missing_details", text: question });
     expect((missing as Json).content).toMatch(/Posted/);
     expect(rig.discord.postsIn(THREAD)).toHaveLength(2);
-    expect(rig.discord.postsIn(THREAD)[1]!.body.content).toMatch(/- What steps lead to it, starting from opening Flippd\?/);
+    expect(rig.discord.postsIn(THREAD)[1]!.body.content).toBe(question);
     expect(rig.discord.postsIn(STAFF)).toHaveLength(1);
 
     await rejectLatestDraft(rig);

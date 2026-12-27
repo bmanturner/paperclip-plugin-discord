@@ -20,7 +20,8 @@
  * and only as the forum's public-reply mode allows:
  * - off: nothing reaches the thread;
  * - draft: every reply waits for a named approver in the staff channel;
- * - templates: the enabled template kinds send on their own from fixed slots;
+ * - templates: the enabled routine kinds send on their own, templates from
+ *   fixed slots and missing_details as the liaison's own questions;
  *   everything else is a draft;
  * - live: routine kinds send on their own; wont_do, apology, safety and other
  *   are drafts unless intakeApproveSensitiveReplies is off.
@@ -52,15 +53,17 @@ import {
   SENSITIVE_KINDS,
   isReleaseVersion,
   isReplyKind,
+  isRoutineKind,
   isSlottedKind,
   isTemplateKind,
   renderTemplate,
   RELEASE_VERSION_HINT,
   REPLY_KINDS,
+  ROUTINE_KINDS,
   SURFACES,
   TEMPLATE_KINDS,
   type ReplyKind,
-  type TemplateKind,
+  type RoutineKind,
 } from "./community-templates.js";
 import type {
   DiscordAttachment,
@@ -241,8 +244,8 @@ export interface IntakeSettings {
    * besides the forum's owner agent (see src/triage-verdict.ts).
    */
   teamUserIds: ReadonlySet<string>;
-  /** Template kinds that send on their own in templates mode. */
-  templateKinds: ReadonlySet<TemplateKind>;
+  /** Routine kinds that send on their own in templates mode (intakeTemplateKinds). */
+  templateKinds: ReadonlySet<RoutineKind>;
   allowedLinkHosts: readonly string[];
   /** Names community members must not imitate, besides the built-ins and the liaison's. */
   staffNames: readonly string[];
@@ -363,11 +366,11 @@ function linkHosts(value: unknown, errors: string[]): string[] {
   return hosts;
 }
 
-function templateKinds(value: unknown, errors: string[]): Set<TemplateKind> {
-  const kinds = new Set<TemplateKind>();
+function templateKinds(value: unknown, errors: string[]): Set<RoutineKind> {
+  const kinds = new Set<RoutineKind>();
   for (const entry of stringList(value, "intakeTemplateKinds", INTAKE_DEFAULTS.templateKinds, errors)) {
-    if (isTemplateKind(entry)) kinds.add(entry);
-    else errors.push(`intakeTemplateKinds: "${entry}" is not a template kind (${TEMPLATE_KINDS.join(", ")})`);
+    if (isRoutineKind(entry)) kinds.add(entry);
+    else errors.push(`intakeTemplateKinds: "${entry}" is not a routine kind (${ROUTINE_KINDS.join(", ")})`);
   }
   return kinds;
 }
@@ -2432,7 +2435,11 @@ export class ForumIntake {
     const sendsOnItsOwn =
       !(SENSITIVE_KINDS.has(kind) && this.settings.approveSensitiveReplies) &&
       (forum.publicReplyMode === "live" ||
-        (forum.publicReplyMode === "templates" && body.fromTemplate && isTemplateKind(kind) && this.settings.templateKinds.has(kind)));
+        // Templates send on their own only as rendered; missing_details is always the liaison's words.
+        (forum.publicReplyMode === "templates" &&
+          isRoutineKind(kind) &&
+          this.settings.templateKinds.has(kind) &&
+          (body.fromTemplate || !isTemplateKind(kind))));
     if (!sendsOnItsOwn) return this.createDraft(record, delivery);
 
     const result = await this.deliver(record, delivery);

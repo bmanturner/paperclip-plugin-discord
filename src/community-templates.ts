@@ -2,12 +2,17 @@
  * Server-side reply templates for the community liaison's `community_reply`.
  *
  * The liaison is an AI agent talking to members of a public Discord server, so
- * the routine replies (welcome, logged, asking for details, status updates,
- * duplicates) are written here rather than by the agent. The agent only picks a
- * template and fills fixed slots from short lists of known keys; anything else
- * is refused with a reason that lists the allowed values so it can retry.
- * That keeps promises (dates, fixes, refunds), internal identifiers, links and
- * mentions out of the routine replies entirely.
+ * most routine replies (welcome, logged, status updates, duplicates) are
+ * written here rather than by the agent. The agent only picks a template and
+ * fills fixed slots from short lists of known keys; anything else is refused
+ * with a reason that lists the allowed values so it can retry. That keeps
+ * promises (dates, fixes, refunds), internal identifiers, links and mentions
+ * out of those replies entirely.
+ *
+ * The one routine reply the agent writes itself is missing_details: a fixed
+ * list of questions can't fit every report (a venue's name asked for the
+ * browser and page), so it asks what this report needs in its own words
+ * (FOG-186), checked by outbound safety like any free text.
  *
  * The wording is the approved golden-example text (FOG-125, PhelpsGG's voice
  * sign-off, Dec 26, 2026). Changing any word needs a new approval from Brendan.
@@ -31,8 +36,12 @@ export const REPLY_KINDS = [
 ] as const;
 export type ReplyKind = (typeof REPLY_KINDS)[number];
 
-/** Kinds that have a server-side template, and may send on their own in templates mode. */
-export const TEMPLATE_KINDS = ["welcome", "logged", "missing_details", "status", "duplicate"] as const;
+/** Routine kinds: may send on their own in templates mode, when enabled in intakeTemplateKinds. */
+export const ROUTINE_KINDS = ["welcome", "logged", "missing_details", "status", "duplicate"] as const;
+export type RoutineKind = (typeof ROUTINE_KINDS)[number];
+
+/** Routine kinds the plugin writes from slots; missing_details is the liaison's own text. */
+export const TEMPLATE_KINDS = ["welcome", "logged", "status", "duplicate"] as const;
 export type TemplateKind = (typeof TEMPLATE_KINDS)[number];
 
 /** Kinds whose text the plugin writes from slots: the templates, plus the fixed safety messages. */
@@ -54,6 +63,10 @@ export function isReplyKind(v: unknown): v is ReplyKind {
   return typeof v === "string" && (REPLY_KINDS as readonly string[]).includes(v);
 }
 
+export function isRoutineKind(v: unknown): v is RoutineKind {
+  return typeof v === "string" && (ROUTINE_KINDS as readonly string[]).includes(v);
+}
+
 export function isTemplateKind(v: unknown): v is TemplateKind {
   return typeof v === "string" && (TEMPLATE_KINDS as readonly string[]).includes(v);
 }
@@ -68,21 +81,6 @@ export const SURFACES: Record<string, string> = {
   tv_board: "the TV Board",
   iphone: "the iPhone app",
   android: "the Android app",
-};
-
-/** Questions the liaison may ask in missing_details. */
-export const MISSING_FIELDS: Record<string, string> = {
-  surface: "Was this on the website, the TV Board or a phone app?",
-  browser_os: "Which browser and operating system were you using?",
-  page_url: "Which page were you on? The address from the top of the browser is perfect.",
-  app_version: "Which app version is it? It's under More options → About.",
-  device: "Which phone or tablet was it?",
-  steps: "What steps lead to it, starting from opening Flippd?",
-  expected_actual: "What did you expect to happen, and what happened instead?",
-  when: "Roughly when did it happen?",
-  where: "Which venue or event was it?",
-  game: "Which game was it on?",
-  screenshot: "Could you add a screenshot? Please crop out any personal info first.",
 };
 
 /** Status updates the liaison may post, with when to use each (shown to the agent). */
@@ -117,8 +115,6 @@ export interface TemplateContext {
 }
 
 export type RenderResult = { ok: true; text: string } | { ok: false; reason: string };
-
-const MAX_FIELDS = 3;
 
 const WELCOME_TEXT: Record<ReportKind, string> = {
   bug: "Thanks for the report. I'm getting it ready for the team and may ask a couple of quick questions first.",
@@ -180,7 +176,6 @@ export function isReleaseVersion(value: unknown): value is string {
 const SLOTS: Record<SlottedKind, readonly string[]> = {
   welcome: [],
   logged: [],
-  missing_details: ["fields"],
   status: ["status", "version"],
   duplicate: ["duplicateOf"],
   safety: ["message"],
@@ -211,20 +206,6 @@ function requireSlot(slots: Record<string, unknown>, name: string, allowed: stri
   return slots[name];
 }
 
-function pickFields(value: unknown): string[] {
-  const allowed = `a list of 1 to ${MAX_FIELDS} different values from: ${listKeys(MISSING_FIELDS)}`;
-  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_FIELDS) {
-    throw new SlotError(`The "fields" slot must be ${allowed}.`);
-  }
-  const seen = new Set<string>();
-  for (const item of value) {
-    const key = pickKey(MISSING_FIELDS, item, "fields");
-    if (seen.has(key)) throw new SlotError(`The "fields" slot lists "${key}" twice; it must be ${allowed}.`);
-    seen.add(key);
-  }
-  return [...seen];
-}
-
 /** The resolved duplicate link: a single https URL with nothing else in it. */
 function duplicateLink(ctx: TemplateContext): string {
   const url = ctx.duplicateUrl?.trim();
@@ -242,10 +223,6 @@ function render(kind: SlottedKind, slots: Record<string, unknown>, ctx: Template
       return WELCOME_TEXT[ctx.reportKind];
     case "logged":
       return LOGGED_TEXT[ctx.reportKind];
-    case "missing_details": {
-      const fields = pickFields(requireSlot(slots, "fields", `a list of 1 to ${MAX_FIELDS} values from: ${listKeys(MISSING_FIELDS)}`));
-      return ["Thanks, that helps. A few more details for the team:", ...fields.map((f) => `- ${MISSING_FIELDS[f]}`)].join("\n");
-    }
     case "status": {
       const status = pickKey(STATUS_VALUES, requireSlot(slots, "status", `one of: ${listKeys(STATUS_VALUES)}`), "status");
       if (!isGiven(slots, "version")) {
@@ -276,7 +253,7 @@ function render(kind: SlottedKind, slots: Record<string, unknown>, ctx: Template
  * Render a template or fixed message. `slots` comes straight from the agent and is untrusted:
  * - unknown slot names → refuse; every value must be from the fixed lists above (exact key match);
  * - free text anywhere → refuse (a string that is not a listed key is free text);
- * - welcome, logged: no slots; missing_details: required `fields` (1-3 distinct keys of MISSING_FIELDS);
+ * - welcome, logged: no slots;
  *   status: required `status` (key of STATUS_VALUES), optional `version` with fixed only (isReleaseVersion);
  *   duplicate: required `duplicateOf` (a string the plugin already resolved: refuse if ctx.duplicateUrl
  *   is empty); safety: required `message` (key of SAFETY_MESSAGES).
@@ -314,7 +291,6 @@ export function describeTemplates(): string {
   return [
     "welcome: first reply in a new thread, before details are collected. No slots.",
     "logged: only once the triage task exists. No slots.",
-    `missing_details: asks for details. Required fields: a list of 1 to ${MAX_FIELDS} different values from ${listKeys(MISSING_FIELDS).replaceAll(", ", " | ")}.`,
     `status: posts a status update. Required status, one of: ${Object.entries(STATUS_VALUES)
       .map(([key, meaning]) => `${key} (${meaning})`)
       .join("; ")}. The bot adds the team's latest "Public reason:" from the triage task word for word (not to a fixed status naming its release); never retype it. "Won't do" is not a status: use wont_do. fixed takes an optional version, the release the fix shipped in: ${RELEASE_VERSION_HINT}. Posting fixed also sets the thread's Fixed tag.`,
