@@ -90,8 +90,14 @@ class FakeDiscord {
   messageDeletes: Array<{ channelId: string; messageId: string }> = [];
   /** Reactions the bot added: channel, message and decoded emoji. */
   reactions: Array<{ channelId: string; messageId: string; emoji: string }> = [];
-  /** What Discord answers for a reaction instead, e.g. 403 without Add Reactions. */
+  /** Reactions the bot removed, in the same shape. */
+  unreactions: Array<{ channelId: string; messageId: string; emoji: string }> = [];
+  /** The bot's reactions on each message right now, as a starter message GET reports them. */
+  botReactions = new Map<string, string[]>();
+  /** What Discord answers for adding a reaction instead, e.g. 403 without Add Reactions. */
   reactionError: number | null = null;
+  /** What Discord answers for removing one instead. */
+  unreactionError: number | null = null;
   /** Edits to threads (tags, archiving). */
   patches: Array<{ channelId: string; body: Json }> = [];
   /** Text channels the bot can open. */
@@ -111,16 +117,31 @@ class FakeDiscord {
     const body = init.body ? (JSON.parse(String(init.body)) as Json) : {};
     let match: RegExpMatchArray | null;
 
-    if ((match = path.match(/^\/channels\/(\d+)\/messages\/(\d+)\/reactions\/([^/]+)\/@me$/)) && method === "PUT") {
-      if (this.reactionError) return respond(this.reactionError, { message: "Missing Permissions" });
-      this.reactions.push({ channelId: match[1]!, messageId: match[2]!, emoji: decodeURIComponent(match[3]!) });
-      return respond(204, null);
+    if ((match = path.match(/^\/channels\/(\d+)\/messages\/(\d+)\/reactions\/([^/]+)\/@me$/))) {
+      const reaction = { channelId: match[1]!, messageId: match[2]!, emoji: decodeURIComponent(match[3]!) };
+      const mine = this.botReactions.get(reaction.messageId) ?? [];
+      if (method === "PUT") {
+        if (this.reactionError) return respond(this.reactionError, { message: "Missing Permissions" });
+        this.reactions.push(reaction);
+        if (!mine.includes(reaction.emoji)) this.botReactions.set(reaction.messageId, [...mine, reaction.emoji]);
+        return respond(204, null);
+      }
+      if (method === "DELETE") {
+        if (this.unreactionError) return respond(this.unreactionError, { message: "Unknown Message" });
+        this.unreactions.push(reaction);
+        this.botReactions.set(reaction.messageId, mine.filter((emoji) => emoji !== reaction.emoji));
+        return respond(204, null);
+      }
     }
     if ((match = path.match(/^\/channels\/(\d+)\/messages\/(\d+)$/))) {
       const [, channelId, messageId] = match as unknown as [string, string, string];
       if (method === "GET") {
         const starter = this.starters.get(messageId);
-        return starter ? respond(200, starter) : respond(404, { message: "Unknown Message" });
+        if (!starter) return respond(404, { message: "Unknown Message" });
+        const reactions = (this.botReactions.get(messageId) ?? []).map((name) => ({ count: 1, me: true, emoji: { id: null, name } }));
+        // Someone else's reaction, which the bot must never touch.
+        reactions.push({ count: 2, me: false, emoji: { id: null, name: "👍" } });
+        return respond(200, { ...starter, reactions });
       }
       if (method === "PATCH") {
         this.messageEdits.push({ channelId, messageId, body });
@@ -761,7 +782,7 @@ describe("waking the liaison", () => {
 
 // ---------------------------------------------------------------------------
 
-describe("pickup reaction", () => {
+describe("status reactions: pickup", () => {
   it("reacts 👀 on the starter message of a newly filed post, once, and audits it", async () => {
     const rig = setup(modeConfig("live"));
     await post(rig);
@@ -771,7 +792,7 @@ describe("pickup reaction", () => {
         message: "discord.community_message.reacted",
         entityType: "issue",
         entityId: rig.issues[0]!.id,
-        metadata: expect.objectContaining({ kind: "pickup_reaction", threadId: THREAD, textHash: null }),
+        metadata: expect.objectContaining({ kind: "status_reaction", threadId: THREAD, textHash: null }),
       }),
     );
     // Redelivery of the same thread files nothing new and reacts no more.
@@ -811,9 +832,180 @@ describe("pickup reaction", () => {
     expect(rig.discord.reactions).toEqual([]);
     expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
     expect(rig.ctx.logger.warn).toHaveBeenCalledWith(
-      "Discord intake: could not add the pickup reaction to a post",
-      expect.objectContaining({ threadId: THREAD }),
+      "Discord intake: could not add a post's status reaction",
+      expect.objectContaining({ threadId: THREAD, emoji: "👀" }),
     );
+  });
+});
+
+describe("status reactions: following the post", () => {
+  const onPost = (rig: Rig, threadId = THREAD) => rig.discord.botReactions.get(threadId) ?? [];
+  const status = (value: string) => ({ kind: "status", slots: { status: value } });
+  const missing = { kind: "missing_details", slots: { fields: ["app_version"] } };
+
+  it("keeps exactly one bot reaction: 👀, then 🛠️ for triaged, ❓ while asking, and back to 🛠️ when the reporter answers", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    expect(onPost(rig)).toEqual(["👀"]);
+
+    expect((await reply(rig, status("triaged"))) as Json).toHaveProperty("content");
+    expect(onPost(rig)).toEqual(["🛠️"]);
+    await reply(rig, missing);
+    expect(onPost(rig)).toEqual(["❓"]);
+    expect(record(rig).postStatus).toMatchObject({ status: "need_info", before: "in_progress" });
+
+    // Another member's reply changes nothing; the reporter's answer clears the ask.
+    await say(rig, "same here", NEIGHBOUR);
+    expect(onPost(rig)).toEqual(["❓"]);
+    await say(rig, "Version 2.3.1");
+    expect(onPost(rig)).toEqual(["🛠️"]);
+    expect(record(rig).postStatus).toMatchObject({ status: "in_progress", before: null });
+    expect(rig.discord.unreactions.map((r) => r.emoji)).toEqual(["👀", "🛠️", "❓"]);
+    expect(rig.ctx.activity.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: "discord.community_message.unreacted",
+        metadata: expect.objectContaining({ kind: "status_reaction", threadId: THREAD }),
+      }),
+    );
+  });
+
+  it("❓ asked straight after filing goes back to 👀", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await reply(rig, missing);
+    await say(rig, "Version 2.3.1");
+    expect(onPost(rig)).toEqual(["👀"]);
+  });
+
+  it("✅ for fixed; a reporter reply afterwards puts back 👀, a moderator's does not", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await reply(rig, status("fixed"));
+    expect(onPost(rig)).toEqual(["✅"]);
+    await say(rig, "Confirmed fixed on our side", MODERATOR);
+    expect(onPost(rig)).toEqual(["✅"]);
+    await say(rig, "Still broken for me");
+    expect(onPost(rig)).toEqual(["👀"]);
+  });
+
+  it("🔁 for a duplicate and ➖ for an approved wont_do draft, which names its reaction to the approver", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await post(rig, THREAD_B);
+    await reply(rig, { kind: "duplicate", slots: { duplicateOf: "FOG-2" } });
+    expect(onPost(rig)).toEqual(["🔁"]);
+
+    await reply(rig, { kind: "wont_do", text: "We won't be adding this." });
+    const [staff] = rig.discord.postsIn(STAFF);
+    expect(staff!.body.content).toContain("Status reaction on send: ➖ Won't do / closed");
+    expect(onPost(rig)).toEqual(["🔁"]);
+    await click(rig, buttonIds(staff!.body).Send!);
+    expect(onPost(rig)).toEqual(["➖"]);
+  });
+
+  it("follows status tags, from the liaison or set by hand, and ignores the echo of its own tag edit", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await reply(rig, { kind: "status", tag: "Fixed" });
+    expect(onPost(rig)).toEqual(["✅"]);
+    const fixed = rig.discord.threads.get(THREAD)!.applied_tags;
+    // Discord echoes the plugin's own tag edit as a thread update.
+    await rig.intake.handleThreadUpdate({ id: THREAD, name: "Crash on settings", applied_tags: fixed });
+    expect(rig.discord.reactions).toHaveLength(2);
+
+    const wontDo = rig.discord.forumTags.get(BUG_FORUM)!.find((t) => t.name === "Won't do")!;
+    await rig.intake.handleThreadUpdate({ id: THREAD, name: "Crash on settings", applied_tags: [wontDo.id, "800"] });
+    expect(onPost(rig)).toEqual(["➖"]);
+    // A reply's own status beats the tag it carries.
+    await reply(rig, { ...missing, tag: "Triaged" });
+    expect(onPost(rig)).toEqual(["❓"]);
+    await say(rig, "Version 2.3.1");
+    expect(onPost(rig)).toEqual(["🛠️"]);
+  });
+
+  it("does not churn when the same status is set twice", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await reply(rig, status("triaged"));
+    const added = rig.discord.reactions.length;
+    const removed = rig.discord.unreactions.length;
+    await reply(rig, status("planned"));
+    await reply(rig, { kind: "status", tag: "In progress" });
+    expect(onPost(rig)).toEqual(["🛠️"]);
+    expect(rig.discord.reactions).toHaveLength(added);
+    expect(rig.discord.unreactions).toHaveLength(removed);
+  });
+
+  it("survives a restart and puts back a status reaction that went missing from Discord", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await reply(rig, status("triaged"));
+    rig.discord.botReactions.set(THREAD, []);
+    // A new worker reads the stored status from plugin state.
+    const restarted = { ...rig, intake: makeIntake(rig.host, modeConfig("live")) };
+    await reply(restarted, status("in_progress"));
+    expect(onPost(rig)).toEqual(["🛠️"]);
+    await reply(restarted, status("fixed"));
+    expect(onPost(rig)).toEqual(["✅"]);
+    expect(rig.discord.unreactions.at(-1)!.emoji).toBe("🛠️");
+  });
+
+  it("cleans up a post filed before status reactions, leaving other people's reactions alone", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    delete (record(rig) as Json).postStatus;
+    const legacy = { ...rig, intake: makeIntake(rig.host, modeConfig("live")) };
+    await reply(legacy, status("in_progress"));
+    expect(onPost(rig)).toEqual(["🛠️"]);
+    expect(rig.discord.unreactions.map((r) => r.emoji)).toEqual(["👀"]);
+  });
+
+  it("logs a refused removal and still adds the new reaction; a deleted post crashes nothing", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    rig.discord.unreactionError = 403;
+    const result = await reply(rig, status("triaged"));
+    expect((result as Json).content).toMatch(/Posted/);
+    expect(onPost(rig)).toEqual(["👀", "🛠️"]);
+    expect(rig.ctx.logger.warn).toHaveBeenCalledWith(
+      "Discord intake: could not remove a post's status reaction",
+      expect.objectContaining({ threadId: THREAD, emoji: "👀" }),
+    );
+
+    rig.discord.starters.delete(THREAD);
+    rig.discord.unreactionError = 404;
+    rig.discord.reactionError = 404;
+    expect(((await reply(rig, status("fixed"))) as Json).content).toMatch(/Posted/);
+    expect(record(rig).postStatus.status).toBe("done");
+  });
+
+  it("changes nothing while the bot is stopped", async () => {
+    const host = buildHost();
+    const killSwitch = await runningSwitch(host);
+    const rig = { ...host, host, intake: makeIntake(host, modeConfig("live"), { killSwitch }) };
+    await post(rig);
+    await reply(rig, missing);
+    await killSwitch.stop(host.ctx, COMPANY, MODERATOR.id);
+    await say(rig, "Version 2.3.1");
+    const wontDo = rig.discord.forumTags.get(BUG_FORUM)!.find((t) => t.name === "Won't do");
+    await rig.intake.handleThreadUpdate({ id: THREAD, name: "Crash on settings", applied_tags: wontDo ? [wontDo.id] : [] });
+    expect(onPost(rig)).toEqual(["❓"]);
+    expect(record(rig).postStatus.status).toBe("need_info");
+  });
+
+  it("lists open posts for /community status, and drops closed and deleted ones", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await post(rig, THREAD_B);
+    await rig.intake.communityReply({ agentId: LIAISON, task: "FOG-2", ...missing });
+    expect((await rig.intake.openPosts()).map((p) => [p.threadId, p.status])).toEqual([
+      [THREAD, "seen"],
+      [THREAD_B, "need_info"],
+    ]);
+    await reply(rig, status("fixed"));
+    expect((await rig.intake.openPosts()).map((p) => p.threadId)).toEqual([THREAD_B]);
+    await rig.intake.handleThreadDelete({ id: THREAD_B, guild_id: GUILD, parent_id: BUG_FORUM });
+    expect(await rig.intake.openPosts()).toEqual([]);
   });
 });
 
