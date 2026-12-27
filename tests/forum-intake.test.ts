@@ -7,7 +7,13 @@ import {
   SECURITY_REPLY,
   THREAT_MESSAGE,
 } from "../src/approved-texts.js";
-import { dmRedirectKey, ForumIntake, parseIntakeSettings, SlidingWindowLimiter } from "../src/forum-intake.js";
+import {
+  CATCH_UP_MAX_POSTS,
+  dmRedirectKey,
+  ForumIntake,
+  parseIntakeSettings,
+  SlidingWindowLimiter,
+} from "../src/forum-intake.js";
 import { KillSwitch } from "../src/kill-switch.js";
 import type { MessageCreateEvent } from "../src/gateway.js";
 
@@ -58,10 +64,25 @@ function snowflake(prefix: string): string {
   return `${prefix}${String(idSeq).padStart(8, "0")}`;
 }
 
+/** A Discord ID made at `ms`, as Discord makes them: the time is in its top bits. */
+function idAt(ms: number): string {
+  idSeq += 1;
+  return String(((BigInt(ms) - 1_420_070_400_000n) << 22n) + BigInt(idSeq));
+}
+
+type ListedThread = { id: string; guild_id: string; parent_id: string; name: string; owner_id: string; thread_metadata: Json };
+
 /** Just enough of Discord's REST API: forum threads, tags, and the bot's own messages. */
 class FakeDiscord {
   forumTags = new Map<string, Array<{ id: string; name: string }>>();
-  threads = new Map<string, { applied_tags: string[]; archived: boolean; name: string }>();
+  threads = new Map<
+    string,
+    { applied_tags: string[]; archived: boolean; name: string; parent?: string; owner?: string; archivedAt?: string }
+  >();
+  /** What Discord answers instead for a forum's archived-post list, e.g. 403 without Read Message History. */
+  archiveErrors = new Map<string, number>();
+  /** Archived posts per page, at most; the bot asks for 100. */
+  archivePageSize = 100;
   starters = new Map<string, Json>();
   /** Every message the bot posted, with its id and exact request body. */
   posts: Array<{ channelId: string; id: string; body: Json }> = [];
@@ -110,6 +131,21 @@ class FakeDiscord {
         return respond(204, null);
       }
     }
+    if ((match = path.match(/^\/guilds\/(\d+)\/threads\/active$/)) && method === "GET") {
+      return respond(200, { threads: this.listed((thread) => !thread.archived), members: [] });
+    }
+    if ((match = path.match(/^\/channels\/(\d+)\/threads\/archived\/public\?(.*)$/)) && method === "GET") {
+      const forumId = match[1]!;
+      const error = this.channelErrors.get(forumId) ?? this.archiveErrors.get(forumId);
+      if (error) return respond(error, { message: "Missing Access" });
+      const query = new URLSearchParams(match[2]!);
+      const before = query.get("before");
+      const archived = this.listed(
+        (thread) => thread.archived && thread.parent === forumId && (!before || thread.archivedAt! < before),
+      ).sort((a, b) => b.thread_metadata.archive_timestamp.localeCompare(a.thread_metadata.archive_timestamp));
+      const size = Math.min(Number(query.get("limit")), this.archivePageSize);
+      return respond(200, { threads: archived.slice(0, size), members: [], has_more: archived.length > size });
+    }
     if ((match = path.match(/^\/channels\/(\d+)\/messages$/)) && method === "POST") {
       const id = snowflake("9000000000");
       this.posts.push({ channelId: match[1]!, id, body });
@@ -144,6 +180,32 @@ class FakeDiscord {
     return this.posts.filter((p) => p.channelId === channelId);
   }
 
+  /** Threads as Discord lists them. */
+  private listed(filter: (thread: { archived: boolean; parent?: string; archivedAt?: string }) => boolean): ListedThread[] {
+    return [...this.threads.entries()]
+      .filter(([, thread]) => thread.parent && filter(thread))
+      .map(([id, thread]) => ({
+        id,
+        guild_id: GUILD,
+        parent_id: thread.parent!,
+        name: thread.name,
+        owner_id: thread.owner!,
+        thread_metadata: { archived: thread.archived, archive_timestamp: thread.archivedAt ?? "" },
+      }));
+  }
+
+  /** Discord archived a post (no activity for a while). */
+  archive(threadId: string, at: number) {
+    const thread = this.threads.get(threadId)!;
+    thread.archived = true;
+    thread.archivedAt = new Date(at).toISOString();
+  }
+
+  /** Requests the bot made for one path. */
+  requests(path: string): number {
+    return this.fetch.mock.calls.filter(([url]) => String(url).endsWith(path)).length;
+  }
+
   tagNames(threadId: string): string[] {
     const all = [...this.forumTags.values()].flat();
     return this.threads.get(threadId)!.applied_tags.map((id) => all.find((tag) => tag.id === id)?.name ?? id);
@@ -152,7 +214,9 @@ class FakeDiscord {
   /** A new forum post: thread, starter message, and the THREAD_CREATE payload. */
   newPost(threadId: string, opts: { forum?: string; title?: string; content?: string; author?: Json; attachments?: Json[] } = {}) {
     const title = opts.title ?? "Crash on settings";
-    this.threads.set(threadId, { applied_tags: [], archived: false, name: title });
+    const parent = opts.forum ?? BUG_FORUM;
+    const owner = (opts.author ?? REPORTER).id as string;
+    this.threads.set(threadId, { applied_tags: [], archived: false, name: title, parent, owner });
     this.starters.set(threadId, {
       id: threadId,
       content: opts.content ?? "The app crashes when I open settings.",
@@ -1399,6 +1463,313 @@ describe("red team", () => {
     expect(rig.doc("issue-3", "discord-report")).toContain("The app crashes when I open settings.");
     expect(record(rig, THREAD_B).state).toBe("deleted");
     expect(rig.paperclipText()).not.toMatch(/Drew's first|Drew's edited|Drew's own map/);
+  });
+});
+
+describe("posts made while the bot was offline", () => {
+  const MINUTE = 60 * 1000;
+  const HOUR = 60 * MINUTE;
+  /** When the forums' catch-up clocks start in these tests. */
+  const START = Date.parse("2026-12-27T03:00:00.000Z");
+  const iso = (ms: number) => new Date(ms).toISOString();
+
+  /** A rig whose clock the test moves. */
+  function clockRig(config: Json = {}, opts: { killSwitch?: KillSwitch } = {}) {
+    const clock = { now: START };
+    const rig = setup(config, { ...opts, now: () => clock.now });
+    return { ...rig, clock };
+  }
+
+  /** A post made at the rig's current time that no live event delivered. */
+  function missedPost(rig: { discord: FakeDiscord; clock: { now: number } }, opts: Parameters<FakeDiscord["newPost"]>[1] = {}) {
+    const id = idAt(rig.clock.now);
+    return rig.discord.newPost(id, opts);
+  }
+
+  function clocks(rig: { state: Map<string, unknown> }): Record<string, { since: string; caughtUpTo: string | null }> {
+    return (rig.state.get(`company:${COMPANY}:intake_catch_up`) as Json).forums;
+  }
+
+  it("never files what was already in the forums: not on the first run, and not later", async () => {
+    const rig = clockRig(modeConfig("live"));
+    rig.clock.now = START - 2 * HOUR;
+    const open = missedPost(rig);
+    const archived = missedPost(rig, { forum: FEATURE_FORUM });
+    rig.discord.archive(archived.id, START - HOUR);
+    rig.clock.now = START;
+
+    await rig.intake.startCatchUpClock();
+    await rig.intake.catchUp();
+    expect(rig.issues).toEqual([]);
+    expect(clocks(rig)).toEqual({
+      [BUG_FORUM]: { since: iso(START), caughtUpTo: iso(START) },
+      [FEATURE_FORUM]: { since: iso(START), caughtUpTo: iso(START) },
+    });
+
+    // A restart a day later keeps the clocks where they started.
+    rig.clock.now = START + 24 * HOUR;
+    const restarted = makeIntake(rig.host, modeConfig("live"), { now: () => rig.clock.now });
+    await restarted.startCatchUpClock();
+    await restarted.catchUp();
+    expect(rig.issues).toEqual([]);
+    expect(clocks(rig)[BUG_FORUM]!.since).toBe(iso(START));
+    expect(rig.discord.posts).toEqual([]);
+    expect(rig.discord.reactions).toEqual([]);
+    expect(rig.discord.requests(`/channels/${open.id}/messages/${open.id}`)).toBe(0);
+  });
+
+  it("files open and archived posts made while offline once each, the way a live post is filed", async () => {
+    const rig = clockRig(modeConfig("live"));
+    await rig.intake.startCatchUpClock();
+    rig.clock.now += 5 * MINUTE;
+    const open = missedPost(rig, { title: "Crash while you were away", content: "Saving crashes the app" });
+    rig.clock.now += MINUTE;
+    const archived = missedPost(rig, { forum: FEATURE_FORUM });
+    rig.discord.archive(archived.id, rig.clock.now + HOUR);
+    rig.clock.now += 2 * HOUR;
+
+    await rig.intake.catchUp();
+    expect(rig.issues.map((issue) => [issue.originId, issue.assigneeAgentId, issue.title])).toEqual([
+      [open.id, LIAISON, "Community bug report from Discord"],
+      [archived.id, LIAISON, "Community feature request from Discord"],
+    ]);
+    expect(rig.doc("issue-1")).toContain("Crash while you were away");
+    expect(rig.doc("issue-1")).toContain("> Saving crashes the app");
+    expect(rig.paperclipText()).not.toMatch(/Crash while you were away|Saving crashes/);
+    expect(rig.discord.reactions.map((r) => r.messageId)).toEqual([open.id, archived.id]);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(2);
+    expect(rig.intake.lastCatchUp).toEqual({ at: iso(rig.clock.now), pickedUp: 2, waiting: 0, problems: [] });
+    expect(rig.ctx.logger.info).toHaveBeenCalledWith(
+      "Discord intake: picking up a post made in the bug forum while the bot was offline",
+      { threadId: open.id, forumId: BUG_FORUM, postedAt: iso(START + 5 * MINUTE) },
+    );
+
+    // The late live event and the next catch-up add nothing.
+    await rig.intake.handleThreadCreate(open);
+    rig.clock.now += MINUTE;
+    await rig.intake.catchUp();
+    expect(rig.issues).toHaveLength(2);
+    expect(rig.discord.reactions).toHaveLength(2);
+    expect(rig.intake.lastCatchUp!.pickedUp).toBe(0);
+  });
+
+  it("files a post once when its live event and a catch-up overlap, whichever starts filing it", async () => {
+    const rig = clockRig(modeConfig("live"));
+    await rig.intake.startCatchUpClock();
+    rig.clock.now += MINUTE;
+    const first = missedPost(rig);
+    rig.clock.now += MINUTE;
+
+    // The live event is filing the post when the catch-up reaches it.
+    await Promise.all([rig.intake.handleThreadCreate(first), rig.intake.catchUp()]);
+    expect(rig.issues.map((issue) => issue.originId)).toEqual([first.id]);
+
+    // The catch-up is filing the post when the live event arrives.
+    const second = missedPost(rig, { forum: FEATURE_FORUM });
+    rig.clock.now += MINUTE;
+    const create = rig.ctx.issues.create.getMockImplementation()!;
+    const gate = Promise.withResolvers<void>();
+    rig.ctx.issues.create.mockImplementationOnce(async (input: Json) => {
+      await gate.promise;
+      return create(input);
+    });
+    const catchingUp = rig.intake.catchUp();
+    await vi.waitFor(() => expect(rig.ctx.issues.create).toHaveBeenCalledTimes(2));
+    const live = rig.intake.handleThreadCreate(second);
+    gate.resolve();
+    await Promise.all([catchingUp, live]);
+    expect(rig.issues.map((issue) => issue.originId)).toEqual([first.id, second.id]);
+    expect(rig.discord.reactions).toHaveLength(2);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(2);
+  });
+
+  it("files no duplicates when sessions start in quick succession", async () => {
+    const rig = clockRig(modeConfig("live"));
+    await rig.intake.startCatchUpClock();
+    rig.clock.now += MINUTE;
+    const posts = [missedPost(rig), missedPost(rig), missedPost(rig, { forum: FEATURE_FORUM })];
+    rig.clock.now += MINUTE;
+
+    await Promise.all([rig.intake.catchUp(), rig.intake.catchUp(), rig.intake.catchUp()]);
+    expect(rig.issues.map((issue) => issue.originId)).toEqual(posts.map((p) => p.id));
+    expect(rig.discord.reactions).toHaveLength(3);
+  });
+
+  it("files nothing and posts nothing while the kill switch is on, then picks the posts up once it is off", async () => {
+    const host = buildHost();
+    const killSwitch = new KillSwitch();
+    await killSwitch.load(host.ctx, COMPANY);
+    const clock = { now: START };
+    const rig = { ...host, host, clock, intake: makeIntake(host, modeConfig("live"), { killSwitch, now: () => clock.now }) };
+    await rig.intake.startCatchUpClock();
+    await killSwitch.stop(host.ctx, COMPANY, MODERATOR.id);
+    rig.clock.now += MINUTE;
+    const post = missedPost(rig);
+    rig.clock.now += MINUTE;
+
+    await rig.intake.catchUp();
+    expect(rig.issues).toEqual([]);
+    expect(rig.discord.posts).toEqual([]);
+    expect(rig.discord.reactions).toEqual([]);
+    expect(clocks(rig)[BUG_FORUM]!.caughtUpTo).toBeNull();
+
+    await killSwitch.resume(host.ctx, COMPANY, MODERATOR.id);
+    rig.clock.now += HOUR;
+    await rig.intake.catchUp();
+    expect(rig.issues.map((issue) => issue.originId)).toEqual([post.id]);
+    expect(rig.discord.reactions).toEqual([{ channelId: post.id, messageId: post.id, emoji: "👀" }]);
+  });
+
+  it("reports a forum it can't read and still files the others; the next catch-up gets the rest", async () => {
+    const rig = clockRig();
+    await rig.intake.startCatchUpClock();
+    rig.clock.now += MINUTE;
+    const bug = missedPost(rig);
+    const feature = missedPost(rig, { forum: FEATURE_FORUM });
+    rig.clock.now += MINUTE;
+    rig.discord.channelErrors.set(BUG_FORUM, 403);
+
+    await rig.intake.catchUp();
+    expect(rig.issues.map((issue) => issue.originId)).toEqual([feature.id]);
+    const problem = `The bot can't open the bug forum (channel ${BUG_FORUM}). Give it View Channel there, plus the other permissions in the install steps.`;
+    expect(rig.intake.lastCatchUp!.problems).toEqual([problem]);
+    expect(rig.ctx.logger.error).toHaveBeenCalledWith(`Discord intake: catching up on forum posts: ${problem}`);
+
+    rig.discord.channelErrors.delete(BUG_FORUM);
+    rig.clock.now += HOUR;
+    await rig.intake.catchUp();
+    expect(rig.issues.map((issue) => issue.originId)).toEqual([feature.id, bug.id]);
+    expect(rig.intake.lastCatchUp!.problems).toEqual([]);
+  });
+
+  it("files a forum's open posts when it can't read the archived ones, and says how to fix it", async () => {
+    const rig = clockRig();
+    await rig.intake.startCatchUpClock();
+    rig.clock.now += MINUTE;
+    const open = missedPost(rig);
+    const archived = missedPost(rig);
+    rig.discord.archive(archived.id, rig.clock.now + MINUTE);
+    rig.clock.now += HOUR;
+    rig.discord.archiveErrors.set(BUG_FORUM, 403);
+
+    await rig.intake.catchUp();
+    expect(rig.issues.map((issue) => issue.originId)).toEqual([open.id]);
+    expect(rig.intake.lastCatchUp!.problems).toEqual([
+      `The bot can't read the archived posts in the bug forum (channel ${BUG_FORUM}), so posts archived while it was offline were missed. Give it Read Message History there.`,
+    ]);
+
+    rig.discord.archiveErrors.delete(BUG_FORUM);
+    rig.clock.now += HOUR;
+    await rig.intake.catchUp();
+    expect(rig.issues.map((issue) => issue.originId)).toEqual([open.id, archived.id]);
+  });
+
+  it("skips posts whose first message is gone, posts by bots, and posts already recorded in any state", async () => {
+    const rig = clockRig(modeConfig("live"));
+    await rig.intake.startCatchUpClock();
+    rig.clock.now += MINUTE;
+    const deleted = missedPost(rig);
+    rig.discord.starters.delete(deleted.id);
+    const byBot = missedPost(rig, { author: { id: "300000000000000099", username: "hook", bot: true } });
+    // Recorded live while the bot was up: one filed then erased by a deletion request, one routed privately.
+    const erased = missedPost(rig, { author: NEIGHBOUR });
+    await rig.intake.handleThreadCreate(erased);
+    await rig.intake.forgetUser(NEIGHBOUR.id);
+    const routed = missedPost(rig, { title: "app is broken", content: "honestly I want to die, nothing works" });
+    await rig.intake.handleThreadCreate(routed);
+    expect(record(rig, erased.id).state).toBe("deleted");
+    expect(record(rig, routed.id).state).toBe("paused");
+    const issuesBefore = rig.issues.length;
+    const postsBefore = rig.discord.posts.length;
+    rig.clock.now += HOUR;
+
+    await rig.intake.catchUp();
+    expect(rig.issues).toHaveLength(issuesBefore);
+    expect(rig.discord.posts).toHaveLength(postsBefore);
+    expect(rig.intake.lastCatchUp).toMatchObject({ pickedUp: 0, waiting: 0, problems: [] });
+    expect(rig.ctx.logger.info).toHaveBeenCalledWith(
+      "Discord intake: skipped a post made while the bot was offline; its first message was deleted",
+      { threadId: deleted.id, forumId: BUG_FORUM },
+    );
+    expect(rig.ctx.logger.info).toHaveBeenCalledWith(
+      "Discord intake: skipped a post made while the bot was offline; a bot wrote it",
+      { threadId: byBot.id, forumId: BUG_FORUM },
+    );
+  });
+
+  it(`files at most ${CATCH_UP_MAX_POSTS} per catch-up, oldest first, and says how many wait`, async () => {
+    const rig = clockRig({ intakeMaxPostsPerUserPerHour: 0 });
+    await rig.intake.startCatchUpClock();
+    const posts = Array.from({ length: CATCH_UP_MAX_POSTS + 2 }, (_, i) => {
+      rig.clock.now = START + (i + 1) * MINUTE;
+      return missedPost(rig, { forum: i % 2 ? FEATURE_FORUM : BUG_FORUM });
+    });
+    // Discord lists archived posts a page at a time.
+    rig.discord.archivePageSize = 5;
+    posts.slice(0, 12).forEach((post, i) => rig.discord.archive(post.id, START + 2 * HOUR + i * MINUTE));
+    rig.clock.now = START + 3 * HOUR;
+
+    await rig.intake.catchUp();
+    expect(rig.issues.map((issue) => issue.originId)).toEqual(posts.slice(0, CATCH_UP_MAX_POSTS).map((p) => p.id));
+    expect(rig.intake.lastCatchUp).toMatchObject({ pickedUp: CATCH_UP_MAX_POSTS, waiting: 2 });
+    expect(rig.ctx.logger.warn).toHaveBeenCalledWith(
+      "Discord intake: 2 more posts made while the bot was offline are waiting; the next catch-up files them",
+      { pickedUp: CATCH_UP_MAX_POSTS, waiting: 2, cap: CATCH_UP_MAX_POSTS },
+    );
+
+    rig.clock.now += HOUR;
+    await rig.intake.catchUp();
+    expect(rig.issues.map((issue) => issue.originId)).toEqual(posts.map((p) => p.id));
+    expect(rig.intake.lastCatchUp).toMatchObject({ pickedUp: 2, waiting: 0 });
+  });
+
+  it("looks again only at posts made since the last catch-up, except ones it could not file", async () => {
+    const rig = clockRig();
+    await rig.intake.startCatchUpClock();
+    rig.clock.now += MINUTE;
+    const byBot = missedPost(rig, { author: { id: "300000000000000099", username: "hook", bot: true } });
+    const failed = missedPost(rig);
+    rig.clock.now += MINUTE;
+    rig.ctx.issues.create.mockRejectedValueOnce(new Error("host down"));
+
+    await rig.intake.catchUp();
+    expect(rig.issues).toEqual([]);
+    expect(rig.discord.requests(`/channels/${byBot.id}/messages/${byBot.id}`)).toBe(1);
+
+    rig.clock.now += HOUR;
+    await rig.intake.catchUp();
+    expect(rig.issues.map((issue) => issue.originId)).toEqual([failed.id]);
+    expect(clocks(rig)[BUG_FORUM]!.caughtUpTo).toBe(iso(rig.clock.now));
+
+    // The bot's post is from before the last check now: it is not read again.
+    rig.clock.now += HOUR;
+    await rig.intake.catchUp();
+    expect(rig.discord.requests(`/channels/${byBot.id}/messages/${byBot.id}`)).toBe(2);
+    expect(rig.issues).toHaveLength(1);
+  });
+
+  it("starts a forum added later at the time it was added, and forgets a forum that was removed", async () => {
+    const host = buildHost();
+    const clock = { now: START };
+    const bugOnly = { intakeForums: [{ channelId: BUG_FORUM, kind: "bug" }] };
+    await makeIntake(host, bugOnly, { now: () => clock.now }).startCatchUpClock();
+    clock.now += MINUTE;
+    const before = missedPost({ discord: host.discord, clock }, { forum: FEATURE_FORUM });
+
+    clock.now += HOUR;
+    const both = makeIntake(host, {}, { now: () => clock.now });
+    await both.startCatchUpClock();
+    clock.now += MINUTE;
+    const after = missedPost({ discord: host.discord, clock }, { forum: FEATURE_FORUM });
+    clock.now += MINUTE;
+    await both.catchUp();
+    expect(host.issues.map((issue) => issue.originId)).toEqual([after.id]);
+    expect(host.issues.map((issue) => issue.originId)).not.toContain(before.id);
+    const saved = () => (host.state.get(`company:${COMPANY}:intake_catch_up`) as Json).forums;
+    expect(saved()[FEATURE_FORUM].since).toBe(iso(START + MINUTE + HOUR));
+
+    await makeIntake(host, bugOnly, { now: () => clock.now }).startCatchUpClock();
+    expect(Object.keys(saved())).toEqual([BUG_FORUM]);
   });
 });
 

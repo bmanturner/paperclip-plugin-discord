@@ -1594,6 +1594,8 @@ async function bootstrapRuntime(
   }
   rt.intake = buildIntake(ctx, rt, intake.settings);
   rt.intakeSettings = intake.settings;
+  // Before the gateway can report a session: a catch-up needs each forum's clock.
+  await rt.intake?.startCatchUpClock();
 
   if (!reuseGateway) {
     // Voice rides this socket's adapter; it cannot outlive the connection it
@@ -1683,6 +1685,8 @@ async function bootstrapRuntime(
           onThreadDelete: async (thread) => {
             await runtime?.intake?.handleThreadDelete(thread);
           },
+          // A new session gets no replay of what it missed: file the forum posts made meanwhile.
+          onSessionReady: () => runtime?.intake?.catchUp(),
           onMessageUpdate: listenForMessages
             ? async (message) => {
                 await runtime?.intake?.handleMessageUpdate(message);

@@ -3,9 +3,11 @@
  *
  * - stop: the kill switch. Nothing more reaches Discord and the liaison agents
  *   are paused, which cancels their in-flight runs.
- * - resume: sending is back on. Paused agents stay paused until a person
- *   resumes them in Paperclip.
- * - status: whether the bot is running, and any setup problems found when it started.
+ * - resume: sending is back on, and forum posts made while the bot was stopped
+ *   are picked up. Paused agents stay paused until a person resumes them in
+ *   Paperclip.
+ * - status: whether the bot is running, what its last check for posts made
+ *   while it was offline found, and any setup problems found when it started.
  * - forget: a deletion request. Purges everything stored from one Discord user
  *   and reports what a read-back found.
  * - release: a privately routed thread was a false alarm; file it normally.
@@ -16,7 +18,7 @@
  */
 import type { PluginContext } from "@paperclipai/plugin-sdk";
 import { discordFetch } from "./discord-api.js";
-import type { ForumIntake } from "./forum-intake.js";
+import type { CatchUpReport, ForumIntake } from "./forum-intake.js";
 import type { KillSwitch } from "./kill-switch.js";
 
 /** Discord's Manage Messages permission: who sees the command by default. */
@@ -87,8 +89,11 @@ export async function handleCommunityCommand(deps: CommunityCommandDeps, interac
     case "resume": {
       const saved = await deps.killSwitch.resume(deps.ctx, deps.companyId, userId);
       if (!saved) return reply("Could not save the resume, so the bot stays stopped. Try again, and check the plugin logs.");
+      // Discord wants the answer now; the catch-up runs on its own and never rejects.
+      void deps.intake?.catchUp();
+      const catchingUp = deps.intake ? " It is also filing forum posts it missed while stopped or offline." : "";
       return reply(
-        "The community bot can send again. The liaison agent stays paused: resume it in Paperclip when you're ready, ideally one stage lower.",
+        `The community bot can send again.${catchingUp} The liaison agent stays paused: resume it in Paperclip when you're ready, ideally one stage lower.`,
       );
     }
     case "status": {
@@ -99,10 +104,11 @@ export async function handleCommunityCommand(deps: CommunityCommandDeps, interac
       const setup = problems.length
         ? `\nSetup problems found when the bot started:\n${problems.map((problem) => `- ${problem}`).join("\n")}`
         : "";
-      if (state === "running") return reply(`The community bot is running.${since}${setup}`);
-      if (state === "stopped") return reply(`The community bot is stopped: nothing reaches Discord.${since}${setup}`);
+      const missed = deps.intake ? catchUpStatus(deps.intake.lastCatchUp) : "";
+      if (state === "running") return reply(`The community bot is running.${since}${missed}${setup}`);
+      if (state === "stopped") return reply(`The community bot is stopped: nothing reaches Discord.${since}${missed}${setup}`);
       return reply(
-        `The community bot could not read its saved state, so it stays silent. /community resume starts it.${setup}`,
+        `The community bot could not read its saved state, so it stays silent. /community resume starts it.${missed}${setup}`,
       );
     }
     case "forget": {
@@ -134,6 +140,23 @@ export async function handleCommunityCommand(deps: CommunityCommandDeps, interac
     default:
       return reply("Unknown /community command.");
   }
+}
+
+/** The status lines about posts made while the bot was offline. */
+function catchUpStatus(report: CatchUpReport | null): string {
+  if (!report) return "\nPosts made while the bot was offline: not checked yet since it started.";
+  const lines = [
+    `Posts made while the bot was offline: last checked ${report.at}, ${report.pickedUp} picked up.`,
+  ];
+  if (report.waiting) {
+    lines.push(
+      `${report.waiting} more ${report.waiting === 1 ? "is" : "are"} waiting: the next check files ${report.waiting === 1 ? "it" : "them"}, after the bot reconnects or a moderator runs /community resume.`,
+    );
+  }
+  if (report.problems.length) {
+    lines.push(`Problems in that check:\n${report.problems.map((problem) => `- ${problem}`).join("\n")}`);
+  }
+  return `\n${lines.join("\n")}`;
 }
 
 async function stop(deps: CommunityCommandDeps, userId: string): Promise<unknown> {

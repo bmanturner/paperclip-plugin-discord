@@ -234,6 +234,13 @@ export interface GatewayOptions {
   /** Receives MESSAGE_DELETE and MESSAGE_DELETE_BULK dispatches. Needs `listenForMessages`. */
   onMessageDelete?: MessageDeleteHandler;
   /**
+   * Called after each READY, when a new session starts, and never after
+   * RESUMED: Discord replays the events a resumed session missed, while a new
+   * session's are gone. Forum intake uses it to pick up posts made while the
+   * bot was offline. Not awaited, so dispatch keeps flowing while it runs.
+   */
+  onSessionReady?: () => void | Promise<void>;
+  /**
    * Called when the gateway gives up permanently (fatal close code or identify
    * budget exhausted). The worker uses this to surface plugin health instead of
    * silently running without a gateway connection.
@@ -687,6 +694,16 @@ export async function connectGateway(
             ctx.logger.info("Gateway ready", { sessionId, generation: gen });
             gatewayReady = true;
             if (enableVoice) dispatchVoice(gatewayReadyHandlers, undefined, "Gateway ready");
+            if (options.onSessionReady) {
+              const onSessionReady = options.onSessionReady;
+              void Promise.resolve()
+                .then(() => onSessionReady())
+                .catch((error: unknown) => {
+                  ctx.logger.error("Gateway session ready handler error", {
+                    error: error instanceof Error ? error.message : String(error),
+                  });
+                });
+            }
           }
 
           if (payload.t === "RESUMED") {
