@@ -444,7 +444,7 @@ describe("connectGateway", () => {
     expect(onThreadDelete).toHaveBeenCalledWith(expect.objectContaining({ id: "t1" }));
     await vi.waitFor(() => expect(onMessage).toHaveBeenCalledWith(expect.objectContaining({ id: "m9" })));
     for (const label of ["message update", "message delete", "thread update", "thread delete"]) {
-      expect(ctx.logger.error).toHaveBeenCalledWith(`Gateway ${label} handler error`, { error: "handler blew up" });
+      expect(ctx.logger.error).toHaveBeenCalledWith(`Gateway ${label} handler error`, { errorMessage: "handler blew up" });
     }
 
     result.close();

@@ -222,7 +222,7 @@ export async function checkWatches(
       } catch (err) {
         ctx.logger.warn("Proactive agent invoke failed", {
           watchId: watch.watchId,
-          error: err instanceof Error ? err.message : String(err),
+          errorMessage: err instanceof Error ? err.message : String(err),
         });
       }
 

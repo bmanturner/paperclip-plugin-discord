@@ -572,7 +572,7 @@ async function enrichIssueNotificationPayload(
           ctx.logger.debug("Project name lookup failed", {
             issueId: event.entityId,
             projectId: issue.projectId,
-            error: error instanceof Error ? error.message : String(error),
+            errorMessage: error instanceof Error ? error.message : String(error),
           });
         }
       }
@@ -617,7 +617,7 @@ async function enrichIssueNotificationPayload(
   } catch (error) {
     ctx.logger.debug("Issue notification enrichment failed", {
       issueId: event.entityId,
-      error: error instanceof Error ? error.message : String(error),
+      errorMessage: error instanceof Error ? error.message : String(error),
     });
   }
 
@@ -699,7 +699,7 @@ export async function enrichRunPayload(
       runId: typeof payload.runId === "string" ? payload.runId : event.entityId,
       agentId,
       issueId,
-      error: error instanceof Error ? error.message : String(error),
+      errorMessage: error instanceof Error ? error.message : String(error),
     });
   }
 
@@ -749,7 +749,7 @@ export async function enrichApprovalPayload(
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     degradedDetails.push(`approval record: ${detail}`);
-    ctx.logger.debug("Approval record lookup failed", { approvalId, error: detail });
+    ctx.logger.debug("Approval record lookup failed", { approvalId, errorMessage: detail });
   }
 
   try {
@@ -765,7 +765,7 @@ export async function enrichApprovalPayload(
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     degradedDetails.push(`requester name: ${detail}`);
-    ctx.logger.debug("Approval requester name lookup failed", { approvalId, error: detail });
+    ctx.logger.debug("Approval requester name lookup failed", { approvalId, errorMessage: detail });
   }
 
   try {
@@ -797,7 +797,7 @@ export async function enrichApprovalPayload(
           ctx.logger.debug("Linked issue lookup failed", {
             approvalId,
             issueId,
-            error: error instanceof Error ? error.message : String(error),
+            errorMessage: error instanceof Error ? error.message : String(error),
           });
         }
       }
@@ -806,7 +806,7 @@ export async function enrichApprovalPayload(
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     degradedDetails.push(`linked issues: ${detail}`);
-    ctx.logger.debug("Approval linked issue enrichment failed", { approvalId, error: detail });
+    ctx.logger.debug("Approval linked issue enrichment failed", { approvalId, errorMessage: detail });
   }
 
   if (failedIssueIds.length > 0) {
@@ -1217,7 +1217,7 @@ async function ingestInbound(
       ctx.logger.error("Failed to route inbound message", {
         entityId: mapping.entityId,
         threadKey: input.threadKey,
-        error: summarizeError(err, [rt.paperclipBoardApiKey]),
+        errorMessage: summarizeError(err, [rt.paperclipBoardApiKey]),
       });
       return "rejected";
     }
@@ -1338,7 +1338,7 @@ function stopVoice(
     stop();
     ctx.logger.info("voice: stopped", { reason });
   } catch (err) {
-    ctx.logger.warn("voice: stop failed", { reason, error: summarizeError(err) });
+    ctx.logger.warn("voice: stop failed", { reason, errorMessage: summarizeError(err) });
   }
 }
 
@@ -1355,7 +1355,7 @@ function retireRuntime(ctx: PluginContext, reason: string): void {
     try {
       previous.gateway.close();
     } catch (err) {
-      ctx.logger.debug("Closing the retired Discord gateway failed", { error: summarizeError(err) });
+      ctx.logger.debug("Closing the retired Discord gateway failed", { errorMessage: summarizeError(err) });
     }
   }
 }
@@ -1521,7 +1521,7 @@ async function bootstrapRuntime(
       });
     } catch (err) {
       ctx.logger.warn("Discord plugin could not resolve Paperclip board API key; board features are disabled", {
-        error: summarizeError(err, [config.paperclipBoardApiKeyRef, boardApiKeyBinding.secretId]),
+        errorMessage: summarizeError(err, [config.paperclipBoardApiKeyRef, boardApiKeyBinding.secretId]),
         companyId,
       });
     }
@@ -1606,7 +1606,7 @@ async function bootstrapRuntime(
       try {
         staleGateway.close();
       } catch (err) {
-        ctx.logger.debug("Closing the previous Discord gateway failed", { error: summarizeError(err) });
+        ctx.logger.debug("Closing the previous Discord gateway failed", { errorMessage: summarizeError(err) });
       }
     }
   }
@@ -1638,7 +1638,7 @@ async function bootstrapRuntime(
         }
       }
     } catch (err) {
-      ctx.logger.warn("Discord slash command registration failed", { error: summarizeError(err, [token]) });
+      ctx.logger.warn("Discord slash command registration failed", { errorMessage: summarizeError(err, [token]) });
     }
   }
 
@@ -2253,7 +2253,7 @@ async function redirectCommunityDirectMessage(
       });
     }
   } catch (err) {
-    ctx.logger.warn("Discord community bot: could not handle a direct message", { userId, error: summarizeError(err) });
+    ctx.logger.warn("Discord community bot: could not handle a direct message", { userId, errorMessage: summarizeError(err) });
   } finally {
     dmRedirectsInFlight.delete(userId);
   }
@@ -2306,7 +2306,7 @@ function startBackfillIfEnabled(ctx: PluginContext, rt: DiscordRuntime): void {
         rt.config.backfillDays ?? 90,
       );
     }
-  })().catch((err) => ctx.logger.warn("Backfill failed", { error: summarizeError(err, [rt.token]) }));
+  })().catch((err) => ctx.logger.warn("Backfill failed", { errorMessage: summarizeError(err, [rt.token]) }));
 }
 
 /**
@@ -2326,7 +2326,7 @@ async function readScopedConfig(
     lastScopedConfigError = summarizeError(err);
     ctx.logger.debug("Company-scoped plugin config is not readable", {
       companyId,
-      error: lastScopedConfigError,
+      errorMessage: lastScopedConfigError,
     });
     return null;
   }
@@ -2357,7 +2357,7 @@ async function identifyDeliveredCompany(
     companies = await ctx.companies.list();
   } catch (err) {
     ctx.logger.info("Could not list companies while attributing a configuration delivery", {
-      error: summarizeError(err),
+      errorMessage: summarizeError(err),
     });
     return null;
   }
@@ -3264,7 +3264,7 @@ const plugin = definePlugin({
             await postEmbed(ctx, rt.token, channelId, { embeds, components: digestComponents });
             await ctx.metrics.write(METRIC_NAMES.digestSent, 1);
           } catch (err) {
-            ctx.logger.error("Daily digest failed for company", { companyId: company.id, error: String(err) });
+            ctx.logger.error("Daily digest failed for company", { companyId: company.id, errorMessage: String(err) });
             await postEmbed(ctx, rt.token, channelId, {
               embeds: [{
                 title: "📊 Daily Digest",
@@ -3438,7 +3438,7 @@ const plugin = definePlugin({
         // The host framework forwards this as the HTTP response body to Discord.
         return response as unknown as void;
       } catch (err) {
-        ctx.logger.error("Interaction handler failed", { error: String(err) });
+        ctx.logger.error("Interaction handler failed", { errorMessage: String(err) });
         return respondToInteraction({
           type: 4,
           content: "An error occurred while processing this command. Please try again.",

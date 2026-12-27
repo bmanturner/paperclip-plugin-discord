@@ -63,7 +63,7 @@ export async function fetchApprovalRecord(
       failure = `ctx.approvals.get: ${String(err)}`;
       ctx.logger.debug("Approval unavailable via ctx.approvals.get; trying the API", {
         approvalId,
-        error: String(err),
+        errorMessage: String(err),
       });
     }
   }
@@ -83,7 +83,7 @@ export async function fetchApprovalRecord(
   } catch (err) {
     ctx.logger.warn("Failed to read the approval behind approval.created; the card will show less detail", {
       approvalId,
-      error: String(err),
+      errorMessage: String(err),
     });
     return { record: null, failure: `GET /api/approvals: ${String(err)}` };
   }

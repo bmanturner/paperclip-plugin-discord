@@ -91,7 +91,7 @@ async function threadParentId(ctx: PluginContext, token: string, channelId: stri
   } catch (err) {
     ctx.logger.warn("Could not look up a Discord channel for the agent channel allowlist", {
       channelId,
-      error: err instanceof Error ? err.message : String(err),
+      errorMessage: err instanceof Error ? err.message : String(err),
     });
     return null;
   }

@@ -33,7 +33,7 @@ export async function resolveCompanyIssuePrefix(
   } catch (err) {
     ctx.logger.debug("Company issue prefix unavailable via ctx.companies.get; trying the API", {
       companyId,
-      error: String(err),
+      errorMessage: String(err),
     });
   }
 
@@ -56,7 +56,7 @@ export async function resolveCompanyIssuePrefix(
   } catch (err) {
     ctx.logger.warn("Failed to resolve the company issue prefix; dashboard links will omit it", {
       companyId,
-      error: String(err),
+      errorMessage: String(err),
     });
   }
 

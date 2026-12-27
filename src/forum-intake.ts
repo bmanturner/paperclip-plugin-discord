@@ -918,7 +918,7 @@ export class ForumIntake {
       this.ctx.logger.error("Discord intake: could not note a thread reply on the task", {
         threadId: record.threadId,
         issueId: record.issueId,
-        error: errorMessage(error),
+        errorMessage: errorMessage(error),
       });
     }
     // Only the reporter and moderators can wake the task's owner, and not often.
@@ -1116,7 +1116,7 @@ export class ForumIntake {
     } catch (error) {
       this.ctx.logger.error("Discord intake: could not file a task for a forum post", {
         threadId,
-        error: errorMessage(error),
+        errorMessage: errorMessage(error),
       });
       return null;
     }
@@ -1277,7 +1277,7 @@ export class ForumIntake {
     } catch (error) {
       this.ctx.logger.error("Discord intake: could not create the private-route stub", {
         threadId,
-        error: errorMessage(error),
+        errorMessage: errorMessage(error),
       });
     }
     await this.saveRecord(record);
@@ -1914,7 +1914,7 @@ export class ForumIntake {
     try {
       await this.ctx.issues.update(record.issueId, { title: `Community ${KIND_LABELS[forum.kind].noun}: ${summary}` }, this.companyId);
     } catch (error) {
-      this.ctx.logger.warn("Discord intake: could not retitle the intake task", { error: errorMessage(error) });
+      this.ctx.logger.warn("Discord intake: could not retitle the intake task", { errorMessage: errorMessage(error) });
     }
     await this.note(record.issueId, `Triage task filed for the owner: ${taskLink(issue.identifier ?? null)}.`);
     return { content: `Filed the triage task ${issue.identifier ?? issue.id}${ownerId ? "" : " (unassigned: the owner agent was not found)"}.` };
@@ -2058,7 +2058,7 @@ export class ForumIntake {
         } catch (error) {
           this.ctx.logger.error("Discord intake: could not purge a triage task's description", {
             issueId: triage.issueId,
-            error: errorMessage(error),
+            errorMessage: errorMessage(error),
           });
         }
         await this.note(triage.issueId, `${why}. Its quoted words and details were purged from this task.`);
@@ -2078,7 +2078,7 @@ export class ForumIntake {
       await this.ctx.issues.documents.delete(issueId, key, this.companyId);
       return true;
     } catch (error) {
-      this.ctx.logger.error("Discord intake: could not delete a document", { issueId, key, error: errorMessage(error) });
+      this.ctx.logger.error("Discord intake: could not delete a document", { issueId, key, errorMessage: errorMessage(error) });
       return false;
     }
   }
@@ -2092,7 +2092,7 @@ export class ForumIntake {
     try {
       await this.ctx.issues.documents.upsert({ issueId, key, title, body, format: "markdown", companyId: this.companyId });
     } catch (error) {
-      this.ctx.logger.error("Discord intake: could not write a document", { issueId, key, error: errorMessage(error) });
+      this.ctx.logger.error("Discord intake: could not write a document", { issueId, key, errorMessage: errorMessage(error) });
     }
   }
 
@@ -2163,7 +2163,7 @@ export class ForumIntake {
       const issue = await this.ctx.issues.get(issueId, this.companyId);
       if (issue?.status === "done") await this.ctx.issues.update(issueId, { status: "todo" }, this.companyId);
     } catch (error) {
-      this.ctx.logger.warn("Discord intake: could not reopen a closed task", { issueId, error: errorMessage(error) });
+      this.ctx.logger.warn("Discord intake: could not reopen a closed task", { issueId, errorMessage: errorMessage(error) });
     }
     try {
       await this.ctx.issues.requestWakeup(issueId, this.companyId, {
@@ -2174,7 +2174,7 @@ export class ForumIntake {
     } catch (error) {
       // Closed, blocked, or over-budget tasks are not wakeable; the message is
       // already recorded either way.
-      this.ctx.logger.debug("Discord intake: owner wakeup skipped", { issueId, error: errorMessage(error) });
+      this.ctx.logger.debug("Discord intake: owner wakeup skipped", { issueId, errorMessage: errorMessage(error) });
     }
   }
 
@@ -2295,7 +2295,7 @@ export class ForumIntake {
     } catch (error) {
       this.ctx.logger.warn("Discord intake: could not check for an existing task", {
         threadId,
-        error: errorMessage(error),
+        errorMessage: errorMessage(error),
       });
       return null;
     }
@@ -2330,7 +2330,7 @@ export class ForumIntake {
     try {
       await this.ctx.issues.createComment(issueId, body, this.companyId);
     } catch (error) {
-      this.ctx.logger.error("Discord intake: could not comment on a task", { issueId, error: errorMessage(error) });
+      this.ctx.logger.error("Discord intake: could not comment on a task", { issueId, errorMessage: errorMessage(error) });
     }
   }
 

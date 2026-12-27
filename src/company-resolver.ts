@@ -36,7 +36,7 @@ export async function resolveCompanyId(ctx: PluginContext, ownerCompanyId?: stri
       return _cachedCompanyId;
     }
   } catch (err) {
-    ctx.logger.warn("Failed to resolve company ID, falling back to 'default'", { error: String(err) });
+    ctx.logger.warn("Failed to resolve company ID, falling back to 'default'", { errorMessage: String(err) });
   }
   return "default";
 }

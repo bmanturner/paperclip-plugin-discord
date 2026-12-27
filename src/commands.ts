@@ -1238,7 +1238,7 @@ async function handleButtonClick(
       }
       await ctx.metrics.write(METRIC_NAMES.approvalsDecided, 1);
     } catch (err) {
-      ctx.logger.error("Failed to approve via API", { approvalId, error: String(err) });
+      ctx.logger.error("Failed to approve via API", { approvalId, errorMessage: String(err) });
       return {
         type: 7,
         data: {
@@ -1290,7 +1290,7 @@ async function handleButtonClick(
       }
       await ctx.metrics.write(METRIC_NAMES.approvalsDecided, 1);
     } catch (err) {
-      ctx.logger.error("Failed to reject via API", { approvalId, error: String(err) });
+      ctx.logger.error("Failed to reject via API", { approvalId, errorMessage: String(err) });
       return {
         type: 7,
         data: {
@@ -1345,7 +1345,7 @@ async function handleButtonClick(
       const issueCompanyId = await resolveIssueCompanyId(ctx, issueId);
       await ctx.issues.update(issueId, { status: "todo" }, issueCompanyId);
     } catch (err) {
-      ctx.logger.error("Failed to reopen issue", { issueId, error: String(err) });
+      ctx.logger.error("Failed to reopen issue", { issueId, errorMessage: String(err) });
       return {
         type: 7,
         data: {
@@ -1388,7 +1388,7 @@ async function handleButtonClick(
         issueCompanyId,
       );
     } catch (err) {
-      ctx.logger.error("Failed to assign issue", { issueId, error: String(err) });
+      ctx.logger.error("Failed to assign issue", { issueId, errorMessage: String(err) });
       const rawMessage = err instanceof Error ? err.message : String(err);
       const friendlyMessage = rawMessage.includes("Assignee user not found")
         ? "your Discord user is not linked to a Paperclip board user"
@@ -1413,7 +1413,7 @@ async function handleButtonClick(
       });
       return respondToInteraction({ type: 4, content: `🚫 **Blocked Issues (${issues.length})**\n\n${lines.join("\n").slice(0, 1900)}`, ephemeral: true });
     } catch (err) {
-      ctx.logger.error("Failed to fetch blocked issues", { companyId, error: String(err) });
+      ctx.logger.error("Failed to fetch blocked issues", { companyId, errorMessage: String(err) });
       return respondToInteraction({ type: 4, content: `Could not fetch blocked issues — ${err instanceof Error ? err.message : String(err)}`, ephemeral: true });
     }
   }

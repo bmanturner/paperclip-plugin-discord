@@ -160,7 +160,7 @@ export async function executeCommand(
   } catch (err) {
     ctx.logger.error("Custom command execution failed", {
       command: parsed.command,
-      error: err instanceof Error ? err.message : String(err),
+      errorMessage: err instanceof Error ? err.message : String(err),
     });
 
     await postEmbed(ctx, token, channelId, {

@@ -76,10 +76,16 @@ export function isCommunityCommand(interaction: CommunityInteraction): boolean {
 
 export async function handleCommunityCommand(deps: CommunityCommandDeps, interaction: CommunityInteraction): Promise<unknown> {
   const userId = interaction.member?.user?.id ?? interaction.user?.id ?? "";
+  const sub = interaction.data?.options?.[0];
   if (!userId || !deps.moderatorIds.has(userId)) {
+    deps.ctx.logger.warn("Community command: refused, the user is not a moderator", {
+      subcommand: sub?.name ?? null,
+      userId,
+      moderatorCount: deps.moderatorIds.size,
+    });
     return reply("Only the community bot's moderators (by Discord user ID) can use /community.");
   }
-  const sub = interaction.data?.options?.[0];
+  deps.ctx.logger.info("Community command received", { subcommand: sub?.name ?? null, userId });
   const option = (name: string) => sub?.options?.find((o) => o.name === name)?.value;
   switch (sub?.name) {
     case "stop":
@@ -143,6 +149,12 @@ async function stop(deps: CommunityCommandDeps, userId: string): Promise<unknown
     deps.killSwitch.stop(deps.ctx, deps.companyId, userId),
     pauseLiaisons(deps),
   ]);
+  deps.ctx.logger.info("Community kill switch: stopped", {
+    by: userId,
+    saved,
+    pausedAgents: paused?.agents.length ?? null,
+    failedAgents: paused?.failed.length ?? null,
+  });
   const lines = ["Stopped. Nothing more from the community bot reaches Discord."];
   if (!saved) lines.push("Warning: the stop could not be saved, so a plugin restart would start the bot again. Run /community stop again.");
   if (paused === null) {
@@ -166,7 +178,7 @@ async function pauseLiaisons(deps: CommunityCommandDeps): Promise<{ agents: stri
     agents = await deps.intake.liaisonAgentIds();
   } catch (error) {
     deps.ctx.logger.error("Community kill switch: could not look up the liaison agents to pause", {
-      error: error instanceof Error ? error.message : String(error),
+      errorMessage: error instanceof Error ? error.message : String(error),
     });
     return null;
   }
@@ -178,7 +190,7 @@ async function pauseLiaisons(deps: CommunityCommandDeps): Promise<{ agents: stri
       failed.push(agentId);
       deps.ctx.logger.error("Community kill switch: could not pause a liaison agent", {
         agentId,
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
     }
   }

@@ -73,7 +73,7 @@ export class KillSwitch {
     } catch (error) {
       this.state = "unknown";
       ctx.logger.error("Community kill switch: could not read its state; the bot stays silent", {
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
     }
     return this.state;
@@ -92,7 +92,7 @@ export class KillSwitch {
       return true;
     } catch (error) {
       ctx.logger.error("Community kill switch: stopped, but the stop could not be saved", {
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
       return false;
     }
@@ -105,7 +105,7 @@ export class KillSwitch {
       await ctx.state.set(scope(companyId), record);
     } catch (error) {
       ctx.logger.error("Community kill switch: could not save the resume; the bot stays stopped", {
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
       return false;
     }

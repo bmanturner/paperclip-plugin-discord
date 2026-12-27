@@ -316,7 +316,7 @@ export async function respondViaCallback(
     }
   } catch (error) {
     ctx.logger.error("Interaction callback error", {
-      error: error instanceof Error ? error.message : String(error),
+      errorMessage: error instanceof Error ? error.message : String(error),
     });
   }
 }
@@ -405,7 +405,7 @@ export async function connectGateway(
       await handler();
     } catch (error) {
       ctx.logger.error(`Gateway ${label} handler error`, {
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
     }
   }
@@ -422,7 +422,7 @@ export async function connectGateway(
         // A throwing voice handler must never break gateway dispatch — the
         // message/interaction path shares this switch.
         ctx.logger.error(`${label} handler error`, {
-          error: error instanceof Error ? error.message : String(error),
+          errorMessage: error instanceof Error ? error.message : String(error),
         });
       }
     }
@@ -512,7 +512,7 @@ export async function connectGateway(
     } catch (error) {
       ctx.logger.warn("Gateway ws.send failed", {
         readyState: sock.ws.readyState,
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
       return false;
     }
@@ -585,7 +585,7 @@ export async function connectGateway(
       ws = new WebSocket(wsUrl);
     } catch (error) {
       ctx.logger.error("Gateway WebSocket construction failed", {
-        error: error instanceof Error ? error.message : String(error),
+        errorMessage: error instanceof Error ? error.message : String(error),
       });
       consecutiveFailures++;
       scheduleReconnect("construct-failed", policy.nextDelay(false), resumeIntent);
@@ -632,7 +632,7 @@ export async function connectGateway(
         payload = JSON.parse(String(event.data)) as GatewayPayload;
       } catch (error) {
         ctx.logger.warn("Gateway sent unparseable frame", {
-          error: error instanceof Error ? error.message : String(error),
+          errorMessage: error instanceof Error ? error.message : String(error),
         });
         return;
       }
@@ -699,12 +699,17 @@ export async function connectGateway(
 
           if (payload.t === "INTERACTION_CREATE") {
             const interaction = payload.d as InteractionCreateEvent;
+            ctx.logger.debug("Gateway interaction received", {
+              type: interaction.type,
+              name: interaction.data?.name ?? null,
+              guildId: interaction.guild_id ?? null,
+            });
             try {
               const response = await onInteraction(interaction);
               await respondViaCallback(ctx, interaction.id, interaction.token, response);
             } catch (error) {
               ctx.logger.error("Gateway interaction handler error", {
-                error: error instanceof Error ? error.message : String(error),
+                errorMessage: error instanceof Error ? error.message : String(error),
               });
             }
           }
@@ -730,7 +735,7 @@ export async function connectGateway(
               await options.onThreadCreate(payload.d as ThreadCreateEvent);
             } catch (error) {
               ctx.logger.error("Gateway thread handler error", {
-                error: error instanceof Error ? error.message : String(error),
+                errorMessage: error instanceof Error ? error.message : String(error),
               });
             }
           }
@@ -761,7 +766,7 @@ export async function connectGateway(
               await onMessage(message);
             } catch (error) {
               ctx.logger.error("Gateway message handler error", {
-                error: error instanceof Error ? error.message : String(error),
+                errorMessage: error instanceof Error ? error.message : String(error),
               });
             }
           }
@@ -859,7 +864,7 @@ export async function connectGateway(
     ws.onerror = (event) => {
       if (!isCurrent(sock)) return;
       ctx.logger.warn("Gateway WebSocket error", {
-        error: String(event),
+        errorMessage: String(event),
         generation: gen,
         readyState: ws.readyState,
       });

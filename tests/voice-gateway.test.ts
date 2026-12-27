@@ -214,7 +214,7 @@ describe("gateway voice surface — dispatch", () => {
     await sock.serverMessage({ op: 0, d: VOICE_STATE, s: 2, t: "VOICE_STATE_UPDATE" });
     expect(ctx.logger.error).toHaveBeenCalledWith(
       "Voice state update handler error",
-      expect.objectContaining({ error: "handler blew up" }),
+      expect.objectContaining({ errorMessage: "handler blew up" }),
     );
 
     // The shared dispatch switch still works for the text path.
