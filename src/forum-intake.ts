@@ -492,9 +492,25 @@ export function threadUrl(guildId: string, threadId: string): string {
   return `https://discord.com/channels/${guildId}/${threadId}`;
 }
 
-/** Task titles never carry the member's words: the host's activity log keeps titles for good. */
-export function buildTaskTitle(kind: IntakeKind): string {
-  return `Community ${KIND_LABELS[kind].noun} from Discord`;
+/** Longest thread name a task title carries; Discord allows 100, so this only bounds odd input. */
+const TITLE_NAME_MAX = 100;
+
+/**
+ * The intake task's title: `Community <noun>: <thread name>`, so the reporter
+ * and the team see the same name. The name is the member's words, and the
+ * host's activity log keeps earlier titles even after a purge; a name the
+ * sensitive screen flags, or none at all, gives the generic title instead.
+ */
+export function buildTaskTitle(kind: IntakeKind, threadName?: string | null): string {
+  const name = cleanThreadName(threadName ?? "");
+  if (!name || screenSensitive(name)) return `Community ${KIND_LABELS[kind].noun} from Discord`;
+  return `Community ${KIND_LABELS[kind].noun}: ${name}`;
+}
+
+function cleanThreadName(value: string): string {
+  const name = stripInvisible(value).replace(/\s+/g, " ").trim();
+  if (name.length <= TITLE_NAME_MAX) return name;
+  return `${Array.from(name).slice(0, TITLE_NAME_MAX - 1).join("").trimEnd()}…`;
 }
 
 /** An open intake post that shares many words with a new one. */
@@ -1594,12 +1610,21 @@ export class ForumIntake {
     // A rename is an edit of the post: a title that matches the screen is not stored either.
     const category = screenSensitive(name);
     const title = category ? "" : name;
-    await this.serial(record.threadId, async () => {
+    const renamed = await this.serial(record.threadId, async () => {
       const transcript = await this.loadTranscript(record.threadId);
-      if (!transcript || transcript.title === title) return;
+      if (!transcript) return true;
+      if (transcript.title === title) return false;
       transcript.title = title;
       await this.saveTranscript(record, transcript);
+      return true;
     });
+    if (renamed) {
+      try {
+        await this.ctx.issues.update(record.issueId, { title: buildTaskTitle(record.kind, name) }, this.companyId);
+      } catch (error) {
+        this.ctx.logger.warn("Discord intake: could not retitle the intake task", { errorMessage: errorMessage(error) });
+      }
+    }
     if (category) await this.routeReplyPrivately(record, record.reporterId, category);
   }
 
@@ -1902,7 +1927,7 @@ export class ForumIntake {
       issue = await this.ctx.issues.create({
         companyId: this.companyId,
         ...(forum.projectId ? { projectId: forum.projectId } : {}),
-        title: buildTaskTitle(forum.kind),
+        title: buildTaskTitle(forum.kind, title),
         description: buildTaskDescription({ kind: forum.kind, link, liaisonOwns, duplicates }),
         status: "todo",
         ...(assigneeId ? { assigneeAgentId: assigneeId } : {}),
@@ -3132,11 +3157,6 @@ export class ForumIntake {
       const current = (await this.loadTranscript(record.threadId)) ?? transcript;
       return this.writeReportDocuments(record, current);
     });
-    try {
-      await this.ctx.issues.update(record.issueId, { title: `Community ${KIND_LABELS[forum.kind].noun}: ${summary}` }, this.companyId);
-    } catch (error) {
-      this.ctx.logger.warn("Discord intake: could not retitle the intake task", { errorMessage: errorMessage(error) });
-    }
     await this.note(record.issueId, `Triage task filed for the owner: ${taskLink(issue.identifier ?? null)}.`);
     const filed = `Filed the triage task ${issue.identifier ?? issue.id}${ownerId ? "" : " (unassigned: the owner agent was not found)"}.`;
     return { content: written ? filed : `${filed} ${REPORT_NOT_WRITTEN}` };
@@ -3355,6 +3375,15 @@ export class ForumIntake {
         const replaced = await this.replaceDocument(record.issueId, TRANSCRIPT_DOC_KEY, TRANSCRIPT_DOC_TITLE, PURGED_THREAD_BODY);
         if (!replaced.deleted) left.push(`the Discord thread document on ${record.identifier ?? record.issueId}`);
         record.documentsStale = !replaced.written;
+        try {
+          await this.ctx.issues.update(record.issueId, { title: buildTaskTitle(record.kind) }, this.companyId);
+        } catch (error) {
+          left.push(`the title of ${record.identifier ?? record.issueId}`);
+          this.ctx.logger.error("Discord intake: could not reset a purged intake task's title", {
+            issueId: record.issueId,
+            errorMessage: errorMessage(error),
+          });
+        }
       }
       for (const triage of record.triage ?? []) {
         const name = triage.identifier ?? triage.issueId;

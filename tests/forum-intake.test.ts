@@ -12,6 +12,7 @@ import {
   dmRedirectKey,
   ForumIntake,
   parseIntakeSettings,
+  buildTaskTitle,
   PURGED_THREAD_BODY,
   SlidingWindowLimiter,
 } from "../src/forum-intake.js";
@@ -636,17 +637,18 @@ describe("parseIntakeSettings", () => {
 // ---------------------------------------------------------------------------
 
 describe("filing a forum post", () => {
-  it("files a generic, content-free task with the post in the transcript document, owned by the owner when replies are off", async () => {
+  it("files a task titled with the thread name, the post in the transcript document, owned by the owner when replies are off", async () => {
     const rig = setup();
     await post(rig, THREAD, { title: "Settings explode", content: "Tapping settings crashes everything" });
 
     expect(rig.issues).toHaveLength(1);
     const issue = rig.issues[0]!;
-    expect(issue.title).toBe("Community bug report from Discord");
+    expect(issue.title).toBe("Community bug report: Settings explode");
     expect(issue.assigneeAgentId).toBe(SKILLSHOT);
     expect(issue.originKind).toBe(INTAKE_ORIGIN);
     expect(issue.projectId).toBe(PROJECT);
-    expect(rig.paperclipText()).not.toMatch(/Settings explode|Tapping settings/);
+    expect(issue.description).not.toMatch(/Settings explode|Tapping settings/);
+    expect(rig.paperclipText()).not.toMatch(/Tapping settings/);
     const doc = rig.doc("issue-1")!;
     expect(doc).toContain("Settings explode");
     expect(doc).toContain("> Tapping settings crashes everything");
@@ -659,7 +661,7 @@ describe("filing a forum post", () => {
     const rig = setup(modeConfig("draft"));
     await post(rig, THREAD, { forum: FEATURE_FORUM });
     expect(rig.issues[0]!.assigneeAgentId).toBe(LIAISON);
-    expect(rig.issues[0]!.title).toBe("Community feature request from Discord");
+    expect(rig.issues[0]!.title).toBe("Community feature request: Crash on settings");
     expect(rig.issues[0]!.description).toContain("with its triage form");
   });
 
@@ -1907,7 +1909,40 @@ describe("sensitive content", () => {
     expect(rig.doc("issue-1")).toContain("**Post title:** Settings crash");
     await rig.intake.handleThreadUpdate({ id: THREAD, guild_id: GUILD, parent_id: BUG_FORUM, name: "call me at 555-123-4567" });
     expect(rig.storedText()).not.toContain("555-123-4567");
+    expect(rig.issues[0]!.title).toBe("Community bug report from Discord");
     expect(record(rig).state).toBe("paused");
+  });
+
+  it("retitles the task when the thread is renamed", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await rig.intake.handleThreadUpdate({ id: THREAD, guild_id: GUILD, parent_id: BUG_FORUM, name: "  Settings\u200b   crash " });
+    expect(rig.issues[0]!.title).toBe("Community bug report: Settings crash");
+  });
+
+  it("keeps the thread-name title when the triage task is filed", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "Settings crash on open", details: { steps: "open settings" } });
+    expect(rig.issues.map((i) => i.title)).toEqual(["Community bug report: Crash on settings", "Bug: Settings crash on open"]);
+  });
+});
+
+describe("buildTaskTitle", () => {
+  it("titles from the cleaned thread name", () => {
+    expect(buildTaskTitle("bug", "Crash on save")).toBe("Community bug report: Crash on save");
+    expect(buildTaskTitle("feature", "Dark\u202e mode\u200b\n please ")).toBe("Community feature request: Dark mode please");
+  });
+
+  it("caps an overlong name", () => {
+    const title = buildTaskTitle("bug", "x".repeat(300));
+    expect(title).toBe(`Community bug report: ${"x".repeat(99)}…`);
+  });
+
+  it("falls back to the generic title for an empty or screened name", () => {
+    expect(buildTaskTitle("bug")).toBe("Community bug report from Discord");
+    expect(buildTaskTitle("bug", " \u200b ")).toBe("Community bug report from Discord");
+    expect(buildTaskTitle("feature", "call me at 555-123-4567")).toBe("Community feature request from Discord");
   });
 });
 
@@ -1970,6 +2005,7 @@ describe("edits, deletes and purges", () => {
     expect(record(rig).state).toBe("deleted");
     expect(rig.state.has(`company:${COMPANY}:intake_user_${NEIGHBOUR.id}`)).toBe(false);
     expect(rig.issues.find((i) => i.id === "issue-2")!.description).not.toContain("open settings");
+    expect(rig.issues.find((i) => i.id === "issue-1")!.title).toBe("Community bug report from Discord");
     expect(((await reply(rig, { kind: "logged", text: "hi" })) as Json).error).toMatch(/deleted/);
   });
 });
@@ -2349,12 +2385,12 @@ describe("posts made while the bot was offline", () => {
 
     await rig.intake.catchUp();
     expect(rig.issues.map((issue) => [issue.originId, issue.assigneeAgentId, issue.title])).toEqual([
-      [open.id, LIAISON, "Community bug report from Discord"],
-      [archived.id, LIAISON, "Community feature request from Discord"],
+      [open.id, LIAISON, "Community bug report: Crash while you were away"],
+      [archived.id, LIAISON, "Community feature request: Crash on settings"],
     ]);
     expect(rig.doc("issue-1")).toContain("Crash while you were away");
     expect(rig.doc("issue-1")).toContain("> Saving crashes the app");
-    expect(rig.paperclipText()).not.toMatch(/Crash while you were away|Saving crashes/);
+    expect(rig.paperclipText()).not.toMatch(/Saving crashes/);
     expect(rig.discord.reactions.map((r) => r.messageId)).toEqual([open.id, archived.id]);
     expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(2);
     expect(rig.intake.lastCatchUp).toEqual({ at: iso(rig.clock.now), pickedUp: 2, waiting: 0, problems: [] });

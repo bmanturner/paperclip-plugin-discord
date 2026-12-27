@@ -420,7 +420,7 @@ describe("forum intake in the worker", () => {
     await gw.options.onThreadCreate(newPost(THREAD));
     // Replies are on, so the liaison owns the task. Nothing the member wrote is in it.
     const created = host.fake.issues.create.mock.calls[0][0];
-    expect(created).toMatchObject({ title: "Community bug report from Discord", assigneeAgentId: "agent-2" });
+    expect(created).toMatchObject({ title: "Community bug report: Crash", assigneeAgentId: "agent-2" });
     expect(JSON.stringify(created)).not.toContain("crashes");
     expect(host.documents.get("issue-1:discord-thread")?.body).toContain("The app crashes when I tap save");
 
