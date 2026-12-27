@@ -119,7 +119,7 @@ This is that plugin.
 - Each configured Discord **forum channel** is an intake queue. Every new post is screened first: security, safety, personal-data and under-13 posts take a [private route](#the-private-route) and never become a real task
 - Any other post files one Paperclip task, owned by the forum's **liaison agent** when public replies are on, or its **owner agent** (Skillshot by default) when they are off. The liaison files the owner's triage task from a fixed form
 - The post and every reply are stored in a **Discord thread** document on the task, labelled untrusted. Comments only say a message arrived, from whom (Discord user ID, "community member (unverified)") and flag names that imitate staff. When someone edits or deletes a message in Discord, the stored copy is replaced or purged
-- Task comments and task status never reach Discord. Only the liaison can answer in the thread or set its forum tag, with the `discord_intake_reply` tool. Public replies are **off by default**; a person approves anything the bot can't send on its own (see [the public-reply rule](#the-public-reply-rule))
+- Task comments and task status never reach Discord. Only the liaison can answer in the thread or set its forum tag, with the `discord_intake_reply` tool. Public replies are **off by default**; a person approves anything the bot can't send on its own, and `intakeApproveSensitiveReplies` can turn those approvals off (see [the public-reply rule](#the-public-reply-rule))
 - Everything the bot sends passes the same outbound safety, staff channels included, and a moderator can stop it instantly with `/community stop`
 - Community members never get Paperclip access. Bot and webhook messages are ignored, posts and replies are rate-limited per user, and only the reporter and moderators can wake the liaison
 - Off unless `intakeForums` lists at least one forum. Setup: [Forum intake setup](#forum-intake-setup)
@@ -276,7 +276,8 @@ The bot can act with your Paperclip board API key, so it trusts people by their 
 | `intakeProjectId` | No | Project ID for intake tasks, unless a forum names its own (default: none) |
 | `intakeOwnerAgent` | No | Agent ID, name or URL key that intake tasks are assigned to, unless a forum names its own (default: `Skillshot`) |
 | `intakeLiaisonAgent` | No | Agent ID, name or URL key of the only agent that may reply in intake threads, unless a forum names its own (default: none, so no agent can reply) |
-| `intakePublicReplyMode` | No | `off`, `draft` or `live`: whether the liaison's replies and tag changes reach the threads, unless a forum sets its own. Needs a liaison agent for anything but `off` (default: `off`) |
+| `intakeApproveSensitiveReplies` | No | Whether won't-do, apology, safety and free-text replies wait for an approver even in `live` mode. Off: in `live` mode every reply posts on its own and no approvers are needed (default: true) |
+| `intakePublicReplyMode` | No | `off`, `draft`, `templates` or `live`: whether the liaison's replies and tag changes reach the threads, unless a forum sets its own. Needs a liaison agent for anything but `off` (default: `off`) |
 | `intakeTags` | No | Forum tag names the liaison may set on a thread, each up to 20 characters (default: `Triaged`, `Planned`, `In progress`, `Fixed`, `Won't do`, `Duplicate`) |
 | `intakeCreateMissingTags` | No | Create intake tags the forum lacks; needs Manage Channels (default: true) |
 | `intakeMaxPostsPerUserPerHour` | No | New posts per person per hour that become tasks; 0 = no limit (default: 3) |
@@ -327,7 +328,7 @@ Triage and the public voice are separate. The **owner agent** triages the task; 
 
 - **Replies and tags go through the `discord_intake_reply` tool**, called with the task (`ABC-123` or its ID), a `kind` (welcome, logged, missing_details, status, duplicate, wont_do, apology, safety, other) and `text` or template `slots`, plus an optional `tag`. The tag must be one of `intakeTags` (any letter case); it replaces the thread's previous intake tag. With `action: "correct"` or `"delete"` and a `message` number it corrects or deletes one of the bot's own posts. Only the forum's liaison agent can call it, and only for that forum's tasks; the caller is taken from the agent's run, never from the arguments. Each reply and tag change is recorded on the task.
 - **Templates** (welcome, logged, missing_details, status, duplicate) are written in the plugin and take fixed slots only: up to 3 questions from a fixed list, a status (triaged, planned, in_progress, fixed), or the task that this one duplicates (the plugin looks up its thread link). Free text in a slot is refused. Templates never restate the problem.
-- **Safety replies** are never written by the agent: `kind: "safety"` with slot `message` (`self_harm` or `threat`) drafts the approved safety message or its companion for threats and child safety, for an approver to send.
+- **Safety replies** are never written by the agent: `kind: "safety"` with slot `message` (`self_harm` or `threat`) picks the approved safety message or its companion for threats and child safety. An approver sends it unless `intakeApproveSensitiveReplies` is off in `live` mode.
 - **`publicReplyMode` decides what the tool does:**
 
   | Mode | Template kinds | wont_do, apology, safety, other | Rate-limit note |
@@ -335,7 +336,9 @@ Triage and the public voice are separate. The **owner agent** triages the task; 
   | `off` (default) | Refused | Refused | Not posted |
   | `draft` | Approver | Approver | Not posted |
   | `templates` | Kinds in `intakeTemplateKinds` (default welcome, logged, missing_details) send on their own, from slots only; the rest go to an approver | Approver | Posted |
-  | `live` | Send on their own (text or slots) | Approver | Posted |
+  | `live` | Send on their own (text or slots) | Approver, or on their own when `intakeApproveSensitiveReplies` is `false` | Posted |
+
+  To have no drafts at all, use `live` with `intakeApproveSensitiveReplies` set to `false`. Every reply still passes the outbound safety checks, and `intakeDraftApproverIds` can stay empty. The staff channel is still needed for sensitive-content alerts.
 
 - **Drafts** go to the staff channel with **Send**, **Edit** and **Reject** buttons. Only the Discord user IDs in `intakeDraftApproverIds` can press them. Send posts exactly the text shown (the button carries its hash); Edit changes the text and needs a fresh Send.
 - **Outbound safety, on every message** (threads and staff channels): invisible, bidirectional and look-alike characters are stripped; mentions are removed and never ping; link previews are off; task IDs, Paperclip and internal links, masked links and links to hosts outside `intakeAllowedLinkHosts` are refused; and per-channel, per-hour, in-a-row and repeat caps stop floods and loops (`intakeMaxBotMessages…`).
