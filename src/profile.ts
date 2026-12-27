@@ -19,7 +19,6 @@ export const COMMUNITY_FORCED_CONFIG = {
   enableInbound: false,
   enableEscalations: false,
   enableIntelligence: false,
-  enableMediaPipeline: false,
   enableCustomCommands: false,
   enableProactiveSuggestions: false,
   notifyOnIssueCreated: false,
@@ -38,7 +37,12 @@ export const COMMUNITY_FORCED_CONFIG = {
  */
 export const COMMUNITY_REGISTRATIONS = {
   events: new Set<string>(["plugin.stopping", "issue.comment.created"]),
-  tools: new Set<string>(["discord_intake_reply", "discord_intake_triage", "discord_intake_escalate"]),
+  tools: new Set<string>([
+    "discord_intake_reply",
+    "discord_intake_triage",
+    "discord_intake_escalate",
+    "discord_intake_view_attachment",
+  ]),
   jobs: new Set<string>(["discord-intake-sweep"]),
   actions: new Set<string>(),
   data: new Set<string>(),

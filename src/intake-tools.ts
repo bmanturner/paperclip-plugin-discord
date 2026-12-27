@@ -2,6 +2,7 @@
  * The liaison's agent tools and intake's scheduled sweep, declared once for the
  * manifest and the worker.
  */
+import { describeSize, MAX_VIEW_BYTES, MAX_VIEWS_PER_RUN, MAX_VIEWS_PER_THREAD_PER_DAY } from "./attachment-view.js";
 import { describeTemplates, REPLY_KINDS, SURFACES } from "./community-templates.js";
 
 export const INTAKE_REPLY_TOOL = {
@@ -13,7 +14,7 @@ export const INTAKE_REPLY_TOOL = {
     "Text is cleaned and checked before anything goes out: no mentions, no task IDs, no internal or unlisted links, at most 1800 characters. The bot adds its AI disclosure line for people it hasn't told yet.",
     "The result quotes the exact text sent (or drafted). A thread has at most one draft waiting for approval; you are woken when staff send or reject it. A tag Discord refuses does not stop the text: the result says the tag was not set.",
     "Each post also moves the bot's status reaction on the post (👀 when filed): missing_details ❓ (back to the previous status when the reporter answers), status triaged, planned, in_progress or fix_coming 🛠️, status fixed ✅, duplicate 🔁, wont_do ➖. Without one of those, the tag decides: Triaged, Planned and In progress 🛠️, Fixed ✅, Won't do ➖, Duplicate 🔁.",
-    "missing_details takes text, not slots: your own questions for what the team still needs to act on this report, at most 3, without restating the problem.",
+    "missing_details takes text, not slots, without restating the problem: before a triage task is filed, one question per thread asking what went wrong; after that, only the team's \"Question for reporter:\" from the triage task, in your own words. Other questions are refused.",
     `Templates (pass slots, not text): ${describeTemplates()}`,
   ].join(" "),
   parametersSchema: {
@@ -66,7 +67,7 @@ export const INTAKE_TRIAGE_TOOL = {
   name: "discord_intake_triage",
   displayName: "File Discord Intake Triage Task",
   description:
-    "The community liaison's triage form: files the owner agent's triage task for an intake thread, once per thread. Write the summary and details in your own words; the plugin quotes the reporter's exact words (the message numbers you pick) in a labelled document, and attachments stay in Discord for people only. Once the triage task exists, call it again with quote (the reporter's new message numbers) to add their new details to that task and wake its owner; every other field is then ignored.",
+    "The community liaison's triage form: files the owner agent's triage task for an intake thread, once per thread. Write the summary, details and screenshots in your own words; the plugin quotes the reporter's exact words (the message numbers you pick) in a labelled document, and the attachments themselves stay in Discord. Once the triage task exists, call it again with quote (the reporter's new message numbers) and/or screenshots (your description of images you looked at since) to add them to that task and wake its owner; every other field is then ignored.",
   parametersSchema: {
     type: "object",
     properties: {
@@ -92,6 +93,11 @@ export const INTAKE_TRIAGE_TOOL = {
           frequency: { type: "string" },
         },
       },
+      screenshots: {
+        type: "string",
+        description:
+          "Optional, up to 1000 characters: what the screenshots you looked at with discord_intake_view_attachment show, in your own words (which screen, what looks wrong, any error text the app shows). Leave out names, emails and other personal details. The team gets this text, not the images.",
+      },
       quote: {
         type: "array",
         items: { type: "number" },
@@ -100,6 +106,27 @@ export const INTAKE_TRIAGE_TOOL = {
       },
     },
     required: ["task"],
+  },
+};
+
+export const INTAKE_VIEW_ATTACHMENT_TOOL = {
+  name: "discord_intake_view_attachment",
+  displayName: "View Discord Intake Screenshot",
+  description: [
+    "Lets the community liaison look at one image a person attached in its intake thread: pass the message number from the Discord thread document and which of its attachments (1 for the first).",
+    `The plugin reads the message from Discord again and returns a fresh link to the file on Discord's file server, never the file: only PNG, JPEG and WebP images up to ${describeSize(MAX_VIEW_BYTES)} (by the type Discord reports and by the file's first bytes), at most ${MAX_VIEWS_PER_RUN} per run and ${MAX_VIEWS_PER_THREAD_PER_DAY} per thread a day.`,
+    "The link is sealed (X25519 and AES-256-GCM) to key, a one-time public key the caller makes for this call, so Paperclip's audit copy of the result names no file. The plugin keeps no copy of the link or the file; its view counts are held in memory.",
+    "Only the forum's liaison agent can use it, and only on its intake task.",
+  ].join(" "),
+  parametersSchema: {
+    type: "object",
+    properties: {
+      task: { type: "string", description: "The intake task's identifier (e.g. FOG-123) or ID" },
+      message: { type: "number", description: "The message's number in the Discord thread document" },
+      attachment: { type: "number", description: "Which of the message's attachments, 1 for the first (default 1)" },
+      key: { type: "string", description: "The caller's one-time X25519 public key for this call: 32 bytes, base64url" },
+    },
+    required: ["task", "message", "key"],
   },
 };
 

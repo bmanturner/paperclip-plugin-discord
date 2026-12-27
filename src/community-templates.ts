@@ -15,7 +15,9 @@
  * (FOG-186), checked by outbound safety like any free text.
  *
  * The wording is the approved golden-example text (FOG-125, PhelpsGG's voice
- * sign-off, Dec 26, 2026). Changing any word needs a new approval from Brendan.
+ * sign-off, Dec 26, 2026), with the welcome reworded to promise no questions
+ * (FOG-173, Brendan's approval, Dec 27, 2026). Changing any word needs a new
+ * approval from Brendan.
  * Templates never restate the problem and carry no pinball nod: both need a
  * person's judgment, so they appear only in drafts a person approves. The
  * plugin adds the AI disclosure line separately, so none appears here.
@@ -117,8 +119,8 @@ export interface TemplateContext {
 export type RenderResult = { ok: true; text: string } | { ok: false; reason: string };
 
 const WELCOME_TEXT: Record<ReportKind, string> = {
-  bug: "Thanks for the report. I'm getting it ready for the team and may ask a couple of quick questions first.",
-  feature: "Thanks for the idea. I'm getting it ready for the team and may ask a couple of quick questions first.",
+  bug: "Thanks for the report. It's going to the team now.",
+  feature: "Thanks for the idea. I'm passing it to the team.",
 };
 
 const LOGGED_TEXT: Record<ReportKind, string> = {

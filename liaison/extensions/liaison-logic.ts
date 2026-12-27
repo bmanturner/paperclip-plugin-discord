@@ -1,5 +1,6 @@
 // Pure rules behind Apron Card's tools: reading the Discord thread document, spotting
-// messages she has not read yet, and picking the team's verdict off a triage task.
+// messages she has not read yet, and picking the team's verdict and questions for the
+// reporter off a triage task.
 // No network, no environment and no omp imports, so it is unit-tested on its own
 // (liaison/liaison-logic.test.ts) and shared by the three extension entry files.
 
@@ -200,14 +201,23 @@ function plainLine(line: string): string {
 		.trim();
 }
 
-function fieldsOf(comment: IssueComment): { verdict?: string; reason?: string } {
-	const fields: { verdict?: string; reason?: string } = {};
+interface CommentFields {
+	verdict?: string;
+	reason?: string;
+	/** A "Question for reporter:" line: something the team wants Apron Card to ask in the thread (FOG-173). */
+	question?: string;
+}
+
+function fieldsOf(comment: IssueComment): CommentFields {
+	const fields: CommentFields = {};
 	for (const raw of (comment.body ?? "").split("\n")) {
 		const line = plainLine(raw);
 		const verdict = /^verdict:\s*(.*)$/i.exec(line);
 		if (verdict && verdict[1]!.trim()) fields.verdict = verdict[1]!.trim();
 		const reason = /^public reason:\s*(.*)$/i.exec(line);
 		if (reason && reason[1]!.trim()) fields.reason = reason[1]!.trim();
+		const question = /^question for (?:the )?reporter:\s*(.*)$/i.exec(line);
+		if (question && question[1]!.trim()) fields.question = question[1]!.trim();
 	}
 	return fields;
 }
@@ -218,26 +228,52 @@ export interface TriageOutcome {
 	/** True when the latest "Verdict:" line had a value that isn't one of the agreed verdicts. */
 	unrecognisedVerdict: boolean;
 	publicReason: string | null;
+	/** The team's latest "Question for reporter:", unless a missing_details went out after it; else null. */
+	question: string | null;
 }
 
 /**
  * The team's latest word on the triage task(s). Only Skillshot's and Brendan's comments
  * count; the most recent wins. The public reason goes with the latest verdict: the newest
  * one written with it or after it, never one older than the verdict. With no verdict, it
- * is the latest public reason on its own.
+ * is the latest public reason on its own. The question is the newest one, and only while
+ * no missing_details was posted at or after it (`askedAt`, see lastQuestionAt): an older
+ * question never comes back once a newer one was asked.
  */
-export function triageOutcome(comments: IssueComment[]): TriageOutcome {
+export function triageOutcome(comments: IssueComment[], askedAt: string | null = null): TriageOutcome {
 	const newestFirst = comments
 		.map((comment, index) => ({ comment, index, at: Date.parse(comment.createdAt) }))
 		.filter(({ comment }) => isTeamComment(comment))
 		.sort((a, b) => (b.at - a.at) || (a.index - b.index))
-		.map(({ comment }) => fieldsOf(comment));
+		.map(({ comment, at }) => ({ at, ...fieldsOf(comment) }));
 	const verdictAt = newestFirst.findIndex((fields) => fields.verdict !== undefined);
 	const candidates = verdictAt === -1 ? newestFirst : newestFirst.slice(0, verdictAt + 1);
 	const publicReason = candidates.find((fields) => fields.reason !== undefined)?.reason ?? null;
-	if (verdictAt === -1) return { verdict: null, unrecognisedVerdict: false, publicReason };
+	const latestQuestion = newestFirst.find((fields) => fields.question !== undefined);
+	const asked = askedAt === null ? Number.NaN : Date.parse(askedAt);
+	const question = latestQuestion && !(latestQuestion.at <= asked) ? latestQuestion.question! : null;
+	if (verdictAt === -1) return { verdict: null, unrecognisedVerdict: false, publicReason, question };
 	const verdict = parseVerdict(newestFirst[verdictAt]!.verdict!);
-	return { verdict, unrecognisedVerdict: verdict === null, publicReason };
+	return { verdict, unrecognisedVerdict: verdict === null, publicReason, question };
+}
+
+/**
+ * When the bot last asked a missing_details question in the thread, or null: the heading's
+ * "drafted" time for a reply a person approved (the plugin dates a question from its draft,
+ * so a team question written while it waited still counts as unasked), else its post time.
+ */
+export function lastQuestionAt(body: string): string | null {
+	let newest: { at: number; iso: string } | null = null;
+	for (const message of parseThreadMessages(body)) {
+		if (!message.bot) continue;
+		const parts = message.section.split("\n", 1)[0]!.split(" · ");
+		if (!parts.includes("kind: missing_details")) continue;
+		const drafted = parts.find((part) => part.startsWith("drafted "))?.slice("drafted ".length);
+		const iso = drafted ?? parts.find((part) => /^\d{4}-\d{2}-\d{2}T/.test(part));
+		const at = iso ? Date.parse(iso) : Number.NaN;
+		if (!Number.isNaN(at) && (!newest || at > newest.at)) newest = { at, iso: iso! };
+	}
+	return newest?.iso ?? null;
 }
 
 const TRIAGE_STATUS: Record<string, string> = {
@@ -304,6 +340,14 @@ export function renderTriage(tasks: ChildIssue[], outcome: TriageOutcome): strin
 	}
 	if (outcome.verdict?.key === "wont_do" && !outcome.publicReason) {
 		lines.push("A Won't do verdict needs its public reason before you post it, so wait for the team.");
+	}
+	if (outcome.question) {
+		lines.push(
+			`Question for the reporter, from the team: ${outcome.question}`,
+			"Ask it in the thread with reply kind missing_details, in your own words. Ask only what the team asked, once, and add no questions of your own.",
+		);
+	} else {
+		lines.push("Question for the reporter: none from the team, so don't ask the reporter anything.");
 	}
 	return lines.join("\n");
 }

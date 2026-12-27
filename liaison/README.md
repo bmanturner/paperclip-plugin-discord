@@ -7,31 +7,42 @@ Apron Card is the Paperclip agent (omp_local adapter, omp profile `flippd-commun
 | File | What it is |
 |---|---|
 | `extensions/read-thread.ts` | Tool `read_thread`: reads the `discord-thread` document on the run's task and remembers each person's message it returned in this run, as shown. A 404 means "not available right now" (wait, never finish); the plugin's deleted-post placeholder means the post is gone (finish). |
-| `extensions/intake-tools.ts` | Tools `reply`, `file_triage`, `escalate` (the plugin's `discord_intake_reply`, `discord_intake_triage`, `discord_intake_escalate`, with the run's task filled in), `read_triage` (status, latest `Verdict:` and `Public reason:` from Skillshot or Brendan on the thread's triage tasks) and `wait_for_reply` (no input; checks back after 15 min, 45 min, 2 h, 6 h, then every 12 h, starting over after a new message, reply or verdict; the step is kept in the task's `liaison-wait` document, and the check's note says whether it waits on the reporter or a team verdict). |
+| `extensions/intake-tools.ts` | Tools `reply`, `file_triage`, `escalate` (the plugin's `discord_intake_reply`, `discord_intake_triage`, `discord_intake_escalate`, with the run's task filled in), `view_attachment` (the plugin's `discord_intake_view_attachment`; the image is held in memory for the run only), `read_triage` (status, latest `Verdict:` and `Public reason:` from Skillshot or Brendan on the thread's triage tasks, and their latest `Question for reporter:` until a `missing_details` reply in the thread is newer than it) and `wait_for_reply` (no input; checks back after 15 min, 45 min, 2 h, 6 h, then every 12 h, starting over after a new message, reply or verdict; the step is kept in the task's `liaison-wait` document, and the check's note says whether it waits on the reporter or a team verdict). |
 | `extensions/finish-task.ts` | Tool `finish_task`: marks the run's task done. |
-| `extensions/liaison-run.ts` | Shared by the three files above: the run's own task from the environment (assignee checked), plugin tool calls, reading the thread document, and the read cursor that makes `wait_for_reply` and `finish_task` refuse while a person's new or edited message is unread. |
-| `extensions/liaison-logic.ts` | Pure rules (thread headings, unread and edited messages, triage children by `originKind`, comment authors, verdict parsing, the check-back schedule), tested by `liaison-logic.test.ts`. |
+| `extensions/liaison-run.ts` | Shared by the three files above: the run's own task from the environment (assignee checked), plugin tool calls, reading the thread document, the read cursor that makes `wait_for_reply` and `finish_task` refuse while a person's new or edited message is unread, and the images view_attachment holds for the run. |
+| `extensions/attachment-image.ts` | Used by `view_attachment`: checks the plugin's CDN link and the file's type and size, downloads the image, and adds it to the model request through omp's `context` hook, so the bytes never reach a tool result, omp's output or Paperclip's run log. Tested by `attachment-image.test.ts`. |
+| `extensions/liaison-logic.ts` | Pure rules (thread headings, unread and edited messages, triage children by `originKind`, comment authors, verdict and team-question parsing, the check-back schedule), tested by `liaison-logic.test.ts`. |
 | `apron-card/AGENTS.md` | Apron Card's full instructions. |
 | `skillshot-community-triage.md` | The "Community triage" section of Skillshot's instructions. |
 
 Every tool works only on the task the run was woken for: the task id, API URL, key and run id come from the environment Paperclip sets for the run, and the model never passes a task, URL or agent.
 
+## Questions to the reporter
+
+Apron Card can't check code or data, so it files triage as soon as a report says what went wrong and doesn't collect a checklist first. The plugin enforces the question budget on `discord_intake_reply`:
+
+- Before a triage task is filed, one `missing_details` reply per thread (for a post that doesn't say what went wrong). A second is refused with "call file_triage".
+- After that, `missing_details` only relays the team: Skillshot or Brendan writes a line `Question for reporter: <text>` on the triage task, the comment wakes Apron Card, `read_triage` shows the question, and Apron Card asks it in its own words. A question is refused unless such a comment is newer than the thread's last `missing_details`. A question a person approved counts from when it was drafted (the thread document's heading shows `drafted <time>`), so a team question written while it waited is still asked.
+- A `missing_details` correction may only reword the newest question before anyone has replied to it; any other is refused, so editing an old post can't open another round.
+
+Only comments from the forum's owner agent (Skillshot) and the users in `intakeTeamUserIds` count, the same rule as verdicts.
+
 ## Install after merge
 
-Install the plugin build from the same merge first: `escalate` calls `discord_intake_escalate`, and `file_triage` follow-ups, the deleted-post placeholder, the `Verdict:` lines, the public reason in status replies, the `fix_coming` status and the wake on a new verdict all come from it. The community plugin now asks for `issue.comments.read` (approve it on upgrade), and only counts Brendan's verdicts once his Paperclip user ID (`sj99CRQL82yr8dkNxWfFHC9TefcZe5WK`) is in its `intakeTeamUserIds` setting; Skillshot, the forum's owner agent, always counts.
+Install the plugin build from the same merge first: `escalate` calls `discord_intake_escalate`, and `file_triage` follow-ups, the deleted-post placeholder, the `Verdict:` lines, the public reason in status replies, the `fix_coming` status, the wake on a new verdict or team question, and the question budget on `missing_details` all come from it. The community plugin now asks for `issue.comments.read` (approve it on upgrade), and only counts Brendan's verdicts once his Paperclip user ID (`sj99CRQL82yr8dkNxWfFHC9TefcZe5WK`) is in its `intakeTeamUserIds` setting; Skillshot, the forum's owner agent, always counts.
 
-1. Copy the extensions into the omp profile (all five files; the three tool files import the other two):
+1. Copy the extensions into the omp profile (all six files; the three tool files import the other three):
 
    ```sh
-   cp liaison/extensions/{read-thread,intake-tools,finish-task,liaison-run,liaison-logic}.ts ~/.omp/profiles/flippd-community-liaison/
+   cp liaison/extensions/{read-thread,intake-tools,finish-task,liaison-run,liaison-logic,attachment-image}.ts ~/.omp/profiles/flippd-community-liaison/
    ```
 
    The adapter's `extensions` paths (`finish-task.ts`, `read-thread.ts`, `intake-tools.ts` in that folder) stay the same.
 
-2. In Apron Card's omp_local adapter config in Paperclip, add `escalate` to `tools`:
+2. In Apron Card's omp_local adapter config in Paperclip, add `view_attachment` to `tools` (and to the tool list in the comment at the top of `~/.omp/profiles/flippd-community-liaison/agent/config.yml`):
 
    ```text
-   read_thread,reply,file_triage,read_triage,escalate,wait_for_reply,finish_task
+   read_thread,reply,file_triage,read_triage,escalate,view_attachment,wait_for_reply,finish_task
    ```
 
 3. Replace Apron Card's instructions:
@@ -53,5 +64,5 @@ The next run of each agent picks up the change; nothing needs a restart.
 
 ## Checks
 
-- `npx vitest run liaison` runs the logic tests.
-- The root `tsconfig.json` covers `src/**` only, so `npm run typecheck` does not see this directory, and `@oh-my-pi/pi-coding-agent` types aren't installed here. To type-check the extensions, point a scratch tsconfig's `paths` at a stub declaring `ExtensionAPI` (`zod` plus `registerTool`).
+- `npx vitest run liaison` runs the logic tests and `attachment-image.test.ts`.
+- The root `tsconfig.json` covers `src/**` only, so `npm run typecheck` does not see this directory, and `@oh-my-pi/pi-coding-agent` types aren't installed here. To type-check the extensions, point a scratch tsconfig's `paths` at a stub declaring `ExtensionAPI` (`zod`, `registerTool`, and `on` for the `context` and `message_end` events).

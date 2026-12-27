@@ -1,7 +1,8 @@
 /**
  * Likely-duplicate matching for forum intake: a new post is compared with the
- * open posts in its forum by the words they share. No model call; the result
- * is only a suggestion for the liaison, who decides.
+ * open posts in its forum, and with recent community triage tasks, by the words
+ * they share. No model call; the result is only a suggestion for the liaison,
+ * who decides.
  */
 
 /** At most this many candidates are suggested. */
@@ -69,15 +70,24 @@ export interface DuplicateCandidate<T> {
   score: number;
 }
 
-/** The best candidates at or above the threshold, highest score first, at most `MAX_DUPLICATE_SUGGESTIONS`. */
+/**
+ * The candidates at or above the threshold, highest score first, at most `max`
+ * (`MAX_DUPLICATE_SUGGESTIONS`). A candidate with `titleWords` is also scored
+ * title against title (`postTitle`), and keeps the better score: a short
+ * summary would otherwise score low against a long post.
+ */
 export function rankDuplicates<T>(
   post: ReadonlySet<string>,
-  others: Iterable<{ item: T; words: ReadonlySet<string> }>,
+  others: Iterable<{ item: T; words: ReadonlySet<string>; titleWords?: ReadonlySet<string> }>,
+  postTitle?: ReadonlySet<string>,
+  max = MAX_DUPLICATE_SUGGESTIONS,
 ): DuplicateCandidate<T>[] {
   const ranked: DuplicateCandidate<T>[] = [];
   for (const other of others) {
-    const score = duplicateScore(post, other.words);
+    const whole = duplicateScore(post, other.words);
+    const titles = postTitle && other.titleWords ? duplicateScore(postTitle, other.titleWords) : null;
+    const score = whole === null ? titles : titles === null ? whole : Math.max(whole, titles);
     if (score !== null && score >= DUPLICATE_SCORE_THRESHOLD) ranked.push({ item: other.item, score });
   }
-  return ranked.sort((x, y) => y.score - x.score).slice(0, MAX_DUPLICATE_SUGGESTIONS);
+  return ranked.sort((x, y) => y.score - x.score).slice(0, max);
 }

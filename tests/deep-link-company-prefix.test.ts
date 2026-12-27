@@ -238,7 +238,6 @@ function workerConfig(overrides: Record<string, unknown> = {}) {
     backfillDays: 0,
     paperclipBaseUrl: API_BASE,
     enableEscalations: false,
-    enableMediaPipeline: false,
     enableCustomCommands: false,
     enableProactiveSuggestions: false,
     enableCommands: false,

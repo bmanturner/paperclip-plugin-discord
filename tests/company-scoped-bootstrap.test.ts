@@ -1061,7 +1061,7 @@ describe("direct messages (#54)", () => {
   it("does not answer DMs when inbound handling is disabled", async () => {
     const host = buildHost();
     await definition().setup(host.ctx);
-    await host.deliver(COMPANY_A, storedConfig({ enableInbound: false, enableMediaPipeline: true }));
+    await host.deliver(COMPANY_A, storedConfig({ enableInbound: false, enableCustomCommands: true }));
     const onMessage = gatewayConnects[gatewayConnects.length - 1].onMessage;
     expect(onMessage).toBeTypeOf("function");
     host.ctx.http.fetch.mockClear();
