@@ -85,9 +85,15 @@ import { imitatedName } from "./lookalike-names.js";
 import { cleanOutboundText, OutboundLimiter, type OutboundLimits, type OutboundPolicy } from "./outbound-safety.js";
 import { screenSensitive, SENSITIVE_ROUTES, type SensitiveCategory } from "./sensitive-screen.js";
 import { stripInvisible, textHash } from "./text-safety.js";
-
-/** The reaction that tells a reporter the team has their post. */
-const PICKUP_EMOJI = "👀";
+import {
+  POST_STATUSES,
+  sameEmoji,
+  statusForReply,
+  statusForTag,
+  type OpenPost,
+  type PostStatus,
+  type PostStatusRecord,
+} from "./post-status.js";
 
 export type IntakeKind = "bug" | "feature";
 
@@ -525,6 +531,8 @@ export interface IntakeThreadRecord {
   disclosedTo?: string[];
   wakes?: { lastAt: number | null; day: string; count: number };
   triage?: TriageLink[];
+  /** The bot's status reaction on the post's starter message (see post-status.ts). */
+  postStatus?: PostStatusRecord;
 }
 
 export interface ForumIntakeOptions {
@@ -562,6 +570,8 @@ interface DiscordStarterMessage {
   content?: string;
   author: { id: string; username: string; global_name?: string | null; bot?: boolean };
   attachments?: DiscordAttachment[];
+  /** `me` marks the bot's own; custom emoji have an id. */
+  reactions?: Array<{ me?: boolean; emoji?: { id?: string | null; name?: string | null } }>;
 }
 
 /** What a draft button or modal sends: the clicking user, the button's id, the modal's fields. */
@@ -589,7 +599,14 @@ type Delivery = {
   targetNo: number | null;
   agentId: string;
   approverId: string | null;
+  /** The status the reply's kind and slots move the post to; the tag's status applies when null. */
+  replyStatus: PostStatus | null;
 };
+
+/** Plugin state key of the open posts /community status lists. */
+const OPEN_POSTS_KEY = "intake_open_posts";
+/** The thread-queue key that serialises updates to the open-posts list. */
+const OPEN_POSTS_QUEUE = "open-posts";
 
 const STARTER_FETCH_ATTEMPTS = 3;
 const STARTER_RETRY_DELAY_MS = 750;
@@ -921,6 +938,7 @@ export class ForumIntake {
         errorMessage: errorMessage(error),
       });
     }
+    if (entry.role === "reporter") await this.serial(record.threadId, () => this.reporterReplied(record));
     // Only the reporter and moderators can wake the task's owner, and not often.
     if (entry.role === "reporter" || entry.role === "moderator") {
       await this.maybeWake(record.threadId, `discord-intake-reply:${message.id}`);
@@ -985,10 +1003,12 @@ export class ForumIntake {
     }
   }
 
-  /** A renamed post: the stored title is replaced. */
+  /** A renamed post: the stored title is replaced. A changed status tag moves the post's status reaction. */
   async handleThreadUpdate(thread: ThreadCreateEvent): Promise<void> {
     const record = await this.threadRecord(thread.id);
-    if (!record?.issueId || record.state !== "filed" || typeof thread.name !== "string") return;
+    if (!record?.issueId || record.state !== "filed") return;
+    if (Array.isArray(thread.applied_tags)) await this.followTags(record, thread.applied_tags);
+    if (typeof thread.name !== "string") return;
     const name = stripInvisible(thread.name).trim();
     // A rename is an edit of the post: a title that matches the screen is not stored either.
     const category = screenSensitive(name);
@@ -1134,33 +1154,165 @@ export class ForumIntake {
       identifier: issue.identifier,
     });
     // Only a first filing reacts: a post released from a private route stays quiet.
-    if (issue.assigneeAgentId && !previous) await this.reactPickup(forum, record);
+    if (issue.assigneeAgentId && !previous) await this.setStatus(record, "seen", { fresh: true });
     if (issue.assigneeAgentId) await this.maybeWake(threadId, `discord-intake-post:${threadId}`);
     return record;
   }
 
+  // --- Status reactions -------------------------------------------------------
+
   /**
-   * Mark a newly filed post as picked up with 👀 on its starter message (a
-   * forum thread's starter message shares the thread's id). Failure, such as a
-   * missing Add Reactions permission, never blocks filing.
+   * Move a post's status reaction (on its starter message, which shares the
+   * thread's id) to `status`: remove the bot's previous status reaction, add
+   * the new one, and store both on the record. Nothing happens while public
+   * replies are off or the bot is stopped. When the stored status already
+   * matches, or none is stored for an older post, the starter message is read
+   * first so a reaction that went missing comes back and nothing churns. A
+   * refused removal or add is logged and never blocks the caller. Callers hold
+   * the thread's queue, or are filing the post.
    */
-  private async reactPickup(forum: IntakeForum, record: IntakeThreadRecord): Promise<void> {
-    if (forum.publicReplyMode === "off") return;
-    if (this.killSwitch && this.killSwitch.current !== "running") return;
-    const reacted = await this.outbox.react({
+  private async setStatus(
+    record: IntakeThreadRecord,
+    status: PostStatus,
+    change: { tag?: PostStatus | null; fresh?: boolean } = {},
+  ): Promise<void> {
+    const forum = this.settings.forums.get(record.forumId);
+    if (!forum || forum.publicReplyMode === "off" || record.state !== "filed") return;
+    if (this.outbox.blocked()) return;
+    const previous = record.postStatus ?? null;
+    const target = POST_STATUSES[status].emoji;
+
+    if (!change.fresh && (!previous || sameEmoji(previous.emoji, target))) {
+      await this.reconcileStatus(record, target, previous);
+    } else {
+      if (previous && !sameEmoji(previous.emoji, target)) await this.statusReaction(record, "remove", previous.emoji);
+      await this.statusReaction(record, "add", target);
+    }
+
+    const tag = change.tag !== undefined ? change.tag : (previous?.tag ?? null);
+    // need_info goes back to the post's tag status, or to what it was before the ask.
+    const before =
+      status === "need_info"
+        ? (change.tag ?? (previous?.status === "need_info" ? previous.before : (previous?.status ?? null)))
+        : null;
+    if (previous && previous.status === status && previous.emoji === target && previous.tag === tag && previous.before === before) {
+      return;
+    }
+    const at = previous?.status === status ? previous.at : new Date(this.now()).toISOString();
+    record.postStatus = { status, emoji: target, before, tag, at };
+    await this.saveRecord(record);
+    await this.indexOpenPost(record);
+  }
+
+  /** Make the bot's status reactions on the starter message exactly `target`, as Discord shows them now. */
+  private async reconcileStatus(record: IntakeThreadRecord, target: string, previous: PostStatusRecord | null): Promise<void> {
+    const starter = await this.discord<DiscordStarterMessage>("GET", `/channels/${record.threadId}/messages/${record.threadId}`);
+    if (!starter.ok || !starter.data) {
+      // Can't see the post: add the reaction unless one is stored as already there.
+      if (!previous) await this.statusReaction(record, "add", target);
+      return;
+    }
+    const known = [...Object.values(POST_STATUSES).map((s) => s.emoji), ...(previous ? [previous.emoji] : [])];
+    const mine = (starter.data.reactions ?? [])
+      .filter((r) => r.me && !r.emoji?.id && r.emoji?.name)
+      .map((r) => r.emoji!.name!);
+    for (const emoji of mine) {
+      if (!sameEmoji(emoji, target) && known.some((k) => sameEmoji(k, emoji))) await this.statusReaction(record, "remove", emoji);
+    }
+    if (!mine.some((emoji) => sameEmoji(emoji, target))) await this.statusReaction(record, "add", target);
+  }
+
+  private async statusReaction(record: IntakeThreadRecord, step: "add" | "remove", emoji: string): Promise<void> {
+    const message = {
       channelId: record.threadId,
       messageId: record.threadId,
-      emoji: PICKUP_EMOJI,
-      kind: "pickup_reaction",
+      emoji,
+      kind: "status_reaction",
       issueId: record.issueId,
       threadId: record.threadId,
-    });
-    if (!reacted.ok) {
-      this.ctx.logger.warn("Discord intake: could not add the pickup reaction to a post", {
+    };
+    const result = step === "add" ? await this.outbox.react(message) : await this.outbox.unreact(message);
+    if (!result.ok) {
+      this.ctx.logger.warn(`Discord intake: could not ${step} a post's status reaction`, {
         threadId: record.threadId,
-        reason: reacted.reason,
+        emoji,
+        reason: result.reason,
       });
     }
+  }
+
+  /** After a liaison post: the reply's status, else the status its tag means. Callers hold the thread's queue. */
+  private async followDelivery(record: IntakeThreadRecord, delivery: Delivery): Promise<void> {
+    if (delivery.action !== "post") return;
+    const tag = delivery.tag ? statusForTag(delivery.tag) : undefined;
+    const next = delivery.replyStatus ?? tag ?? null;
+    if (next) {
+      await this.setStatus(record, next, { tag });
+    } else if (tag !== undefined && record.postStatus && record.postStatus.tag !== tag) {
+      record.postStatus = { ...record.postStatus, tag };
+      await this.saveRecord(record);
+    }
+  }
+
+  /** The reporter answered: ❓ goes back to what it was, and a done post is seen again. Callers hold the thread's queue. */
+  private async reporterReplied(record: IntakeThreadRecord): Promise<void> {
+    const current = record.postStatus;
+    if (current?.status === "need_info") await this.setStatus(record, current.before ?? "seen");
+    else if (current?.status === "done") await this.setStatus(record, "seen");
+  }
+
+  /**
+   * Someone changed the thread's tags in Discord: a status tag that differs
+   * from the one last seen moves the status. The plugin's own tag edits are
+   * already recorded by the time their echo arrives, so they change nothing.
+   */
+  private async followTags(record: IntakeThreadRecord, appliedTags: readonly string[]): Promise<void> {
+    const forum = this.settings.forums.get(record.forumId);
+    if (!forum || forum.publicReplyMode === "off" || this.outbox.blocked()) return;
+    let tags = await this.forumTagList(record.forumId);
+    if (tags && appliedTags.some((id) => !tags!.some((t) => t.id === id))) {
+      // A tag made by hand since the list was read.
+      this.forumTags.delete(record.forumId);
+      tags = await this.forumTagList(record.forumId);
+    }
+    if (!tags) return;
+    const names = appliedTags.map((id) => tags!.find((t) => t.id === id)?.name ?? "");
+    const tag = names.map(statusForTag).find((status) => status !== null) ?? null;
+    await this.serial(record.threadId, async () => {
+      if (tag === (record.postStatus?.tag ?? null) || record.state !== "filed") return;
+      if (tag) {
+        await this.setStatus(record, tag, { tag });
+      } else if (record.postStatus) {
+        record.postStatus = { ...record.postStatus, tag: null };
+        await this.saveRecord(record);
+      }
+    });
+  }
+
+  /** Keep the open-posts list for /community status in step with a record. */
+  private indexOpenPost(record: IntakeThreadRecord): Promise<void> {
+    return this.serial(OPEN_POSTS_QUEUE, async () => {
+      const key = this.scope(OPEN_POSTS_KEY);
+      const open = ((await this.ctx.state.get(key)) as Record<string, Omit<OpenPost, "threadId">> | null) ?? {};
+      const status = record.postStatus;
+      if (record.state === "filed" && status && POST_STATUSES[status.status].open) {
+        open[record.threadId] = { status: status.status, at: status.at };
+      } else if (Object.hasOwn(open, record.threadId)) {
+        delete open[record.threadId];
+      } else {
+        return;
+      }
+      await this.ctx.state.set(key, open);
+    });
+  }
+
+  /** Every open post and its status, for /community status: by status, then oldest first. */
+  async openPosts(): Promise<OpenPost[]> {
+    const open = ((await this.ctx.state.get(this.scope(OPEN_POSTS_KEY))) as Record<string, Omit<OpenPost, "threadId">> | null) ?? {};
+    const order = Object.keys(POST_STATUSES);
+    return Object.entries(open)
+      .map(([threadId, post]) => ({ threadId, ...post }))
+      .sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || a.at.localeCompare(b.at));
   }
 
   private async startTranscript(
@@ -1416,6 +1568,7 @@ export class ForumIntake {
       targetNo,
       agentId: input.agentId,
       approverId: null,
+      replyStatus: action === "post" ? statusForReply(kind, input.slots) : null,
     };
     const sendsOnItsOwn =
       !(SENSITIVE_KINDS.has(kind) && this.settings.approveSensitiveReplies) &&
@@ -1570,6 +1723,7 @@ export class ForumIntake {
       text: delivery.text,
       hash: draftHash(delivery.text, delivery.tag),
       tag: delivery.tag,
+      replyStatus: delivery.replyStatus,
       status: "pending",
       agentId: delivery.agentId,
       createdAt: new Date(this.now()).toISOString(),
@@ -1656,6 +1810,7 @@ export class ForumIntake {
           sentText = sent.text;
         }
       }
+      await this.followDelivery(record, delivery);
       const agentName = await this.agentName(delivery.agentId);
       const approved = delivery.approverId ? `, approved by Discord user ID ${delivery.approverId}` : "";
       const tagNote = delivery.tag ? ` and set its tag to **${escapeMarkdown(delivery.tag)}**` : "";
@@ -1795,6 +1950,7 @@ export class ForumIntake {
         targetNo: draft.targetNo,
         agentId: draft.agentId,
         approverId: userId,
+        replyStatus: draft.replyStatus ?? null,
       });
       if ("error" in result) return ephemeral(`Not sent: ${result.error}`);
       draft.status = "sent";
@@ -2067,6 +2223,7 @@ export class ForumIntake {
       record.state = "deleted";
       record.disclosedTo = [];
       await this.saveRecord(record);
+      await this.indexOpenPost(record);
     });
     if (record.issueId) {
       await this.note(record.issueId, `${why}. Everything stored from the thread was purged: the Discord thread document and any quoted report.`);

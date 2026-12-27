@@ -10,6 +10,7 @@ import {
 import { KillSwitch } from "../src/kill-switch.js";
 import { setDiscordSendGate } from "../src/discord-api.js";
 import type { ForgetReport, ForumIntake } from "../src/forum-intake.js";
+import type { OpenPost } from "../src/post-status.js";
 
 const COMPANY = "11111111-1111-1111-1111-111111111111";
 const MODERATOR = "300000000000000001";
@@ -32,9 +33,10 @@ function makeCtx() {
   return { ctx: fake as unknown as PluginContext, fake };
 }
 
-function makeIntake(overrides: Partial<Record<"liaisonAgentIds" | "forgetUser" | "releaseThread", unknown>> = {}) {
+function makeIntake(overrides: Partial<Record<"liaisonAgentIds" | "forgetUser" | "releaseThread" | "openPosts", unknown>> = {}) {
   const fake = {
     liaisonAgentIds: vi.fn(async () => ["agent-2"]),
+    openPosts: vi.fn(async (): Promise<OpenPost[]> => []),
     forgetUser: vi.fn(
       async (): Promise<ForgetReport> => ({ threads: 2, threadsPurged: 1, messagesRemoved: 3, verified: true, problems: [] }),
     ),
@@ -221,6 +223,23 @@ describe("/community", () => {
     const content = (await run(command("status"), { intake: misnamed.intake })).data.content;
     expect(content).toMatch(/^The community bot is running\./);
     expect(content).toContain('\nSetup problems found when the bot started:\n- The liaison agent "Apron" matches no agent.');
+  });
+
+  it("status: lists each open post's status reaction as a thread link, capped to fit one message", async () => {
+    expect((await run(command("status"))).data.content).toContain("\n\nNo open forum posts are tracked.");
+
+    const posts: OpenPost[] = [
+      { threadId: THREAD, status: "need_info", at: "2026-12-26T09:00:00.000Z" },
+      ...Array.from({ length: 21 }, (_, i) => ({ threadId: `5000000000000001${String(i).padStart(2, "0")}`, status: "seen" as const, at: "2026-12-26T10:00:00.000Z" })),
+    ];
+    const busy = makeIntake({ openPosts: vi.fn(async () => posts) });
+    const content = (await run(command("status"), { intake: busy.intake })).data.content!;
+    expect(content).toContain(`\n\nOpen forum posts (22):\n❓ Need more info: <#${THREAD}> since <t:1798275600:R>\n👀 Seen: <#500000000000000100>`);
+    expect(content).toMatch(/\n…and 2 more\.$/);
+    expect(content.length).toBeLessThan(2000);
+
+    const broken = makeIntake({ openPosts: vi.fn(async () => Promise.reject(new Error("state down"))) });
+    expect((await run(command("status"), { intake: broken.intake })).data.content).toMatch(/Could not read the open posts/);
   });
 
   it("forget: defers, purges, and edits the verified result into the private reply, even while stopped", async () => {
