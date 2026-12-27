@@ -7,7 +7,8 @@
  *   are picked up. Paused agents stay paused until a person resumes them in
  *   Paperclip.
  * - status: whether the bot is running, what its last check for posts made
- *   while it was offline found, and any setup problems found when it started.
+ *   while it was offline found, any setup problems found when it started, and
+ *   each open forum post's status reaction.
  * - forget: a deletion request. Purges everything stored from one Discord user
  *   and reports what a read-back found.
  * - release: a privately routed thread was a false alarm; file it normally.
@@ -20,10 +21,13 @@ import type { PluginContext } from "@paperclipai/plugin-sdk";
 import { discordFetch } from "./discord-api.js";
 import type { CatchUpReport, ForumIntake } from "./forum-intake.js";
 import type { KillSwitch } from "./kill-switch.js";
+import { POST_STATUSES } from "./post-status.js";
 
 /** Discord's Manage Messages permission: who sees the command by default. */
 const MANAGE_MESSAGES = "8192";
 const SNOWFLAKE = /^\d{17,20}$/;
+/** Open posts /community status lists before "…and N more", to stay inside one Discord message. */
+const MAX_LISTED_POSTS = 20;
 
 export const COMMUNITY_COMMAND = {
   name: "community",
@@ -33,7 +37,7 @@ export const COMMUNITY_COMMAND = {
   options: [
     { type: 1, name: "stop", description: "Kill switch: stop every message from the bot and pause the liaison" },
     { type: 1, name: "resume", description: "Let the bot send again (paused agents stay paused)" },
-    { type: 1, name: "status", description: "Is the community bot running or stopped?" },
+    { type: 1, name: "status", description: "Is the community bot running, and where does each open post stand?" },
     {
       type: 1,
       name: "forget",
@@ -111,10 +115,13 @@ export async function handleCommunityCommand(deps: CommunityCommandDeps, interac
         ? `\nSetup problems found when the bot started:\n${problems.map((problem) => `- ${problem}`).join("\n")}`
         : "";
       const missed = deps.intake ? catchUpStatus(deps.intake.lastCatchUp) : "";
-      if (state === "running") return reply(`The community bot is running.${since}${missed}${setup}`);
-      if (state === "stopped") return reply(`The community bot is stopped: nothing reaches Discord.${since}${missed}${setup}`);
+      const posts = deps.intake ? await openPostsSummary(deps) : "";
+      if (state === "running") return reply(`The community bot is running.${since}${missed}${setup}${posts}`);
+      if (state === "stopped") {
+        return reply(`The community bot is stopped: nothing reaches Discord.${since}${missed}${setup}${posts}`);
+      }
       return reply(
-        `The community bot could not read its saved state, so it stays silent. /community resume starts it.${missed}${setup}`,
+        `The community bot could not read its saved state, so it stays silent. /community resume starts it.${missed}${setup}${posts}`,
       );
     }
     case "forget": {
@@ -163,6 +170,27 @@ function catchUpStatus(report: CatchUpReport | null): string {
     lines.push(`Problems in that check:\n${report.problems.map((problem) => `- ${problem}`).join("\n")}`);
   }
   return `\n${lines.join("\n")}`;
+}
+
+/** Each open forum post with its status reaction, as thread links (which never ping). */
+async function openPostsSummary(deps: CommunityCommandDeps): Promise<string> {
+  let posts;
+  try {
+    posts = await deps.intake!.openPosts();
+  } catch (error) {
+    deps.ctx.logger.error("Community command: could not read the open posts", {
+      errorMessage: error instanceof Error ? error.message : String(error),
+    });
+    return "\n\nCould not read the open posts' statuses; check the plugin logs.";
+  }
+  if (!posts.length) return "\n\nNo open forum posts are tracked.";
+  const lines = posts.slice(0, MAX_LISTED_POSTS).map((post) => {
+    const { emoji, label } = POST_STATUSES[post.status];
+    const since = Date.parse(post.at);
+    return `${emoji} ${label}: <#${post.threadId}>${Number.isNaN(since) ? "" : ` since <t:${Math.floor(since / 1000)}:R>`}`;
+  });
+  if (posts.length > MAX_LISTED_POSTS) lines.push(`…and ${posts.length - MAX_LISTED_POSTS} more.`);
+  return `\n\nOpen forum posts (${posts.length}):\n${lines.join("\n")}`;
 }
 
 async function stop(deps: CommunityCommandDeps, userId: string): Promise<unknown> {

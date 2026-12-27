@@ -93,6 +93,9 @@ export interface OutboxMessage {
   staffChannel?: boolean;
 }
 
+/** The bot's own reaction on a message, for react and unreact. */
+export type ReactionMessage = Omit<OutboxMessage, "text"> & { messageId: string; emoji: string };
+
 export interface OutboxOptions {
   ctx: PluginContext;
   companyId: string;
@@ -183,21 +186,35 @@ export class CommunityOutbox {
     return { ok: true };
   }
 
+  /** Add the bot's own reaction to a message. Refused while the bot is stopped. Audited like a send, without text. */
+  react(message: ReactionMessage): Promise<{ ok: true } | { ok: false; reason: string }> {
+    return this.reaction("PUT", "reacted", message);
+  }
+
   /**
-   * Add the bot's own reaction to a message. A PUT, so the kill switch gate
-   * blocks it while the bot is stopped. Audited like a send, without text.
+   * Remove the bot's own reaction from a message. Unlike deleting a post, this
+   * changes what the community sees, so it is refused while the bot is stopped
+   * too.
    */
-  async react(
-    message: Omit<OutboxMessage, "text"> & { messageId: string; emoji: string },
+  unreact(message: ReactionMessage): Promise<{ ok: true } | { ok: false; reason: string }> {
+    return this.reaction("DELETE", "unreacted", message);
+  }
+
+  private async reaction(
+    method: "PUT" | "DELETE",
+    action: "reacted" | "unreacted",
+    message: ReactionMessage,
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
+    const stopped = this.blocked();
+    if (stopped) return { ok: false, reason: stopped };
     const result = await discordRequest(
       this.ctx,
       this.token,
-      "PUT",
+      method,
       `/channels/${message.channelId}/messages/${message.messageId}/reactions/${encodeURIComponent(message.emoji)}/@me`,
     );
     if (!result.ok) return { ok: false, reason: refusal(result.status) };
-    await this.audit("reacted", { ...message, text: "" }, message.messageId, null);
+    await this.audit(action, { ...message, text: "" }, message.messageId, null);
     return { ok: true };
   }
 
@@ -254,7 +271,7 @@ export class CommunityOutbox {
   }
 
   private async audit(
-    action: "sent" | "edited" | "deleted" | "reacted" | "archived",
+    action: "sent" | "edited" | "deleted" | "reacted" | "unreacted" | "archived",
     message: OutboxMessage,
     messageId: string,
     hash: string | null,
