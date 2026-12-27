@@ -71,6 +71,8 @@ export const INTAKE_DEFAULTS = {
   approveSensitiveReplies: true,
   wakeCooldownMinutes: 10,
   maxWakesPerThreadPerDay: 6,
+  /** A thread tagged Fixed, Won't do or Duplicate is archived after this many days without a message. 0 = never. */
+  archiveAfterDays: 7,
   maxBotMessagesPerChannelPerHour: 10,
   maxBotMessagesPerHour: 60,
   maxBotRepliesInARow: 3,

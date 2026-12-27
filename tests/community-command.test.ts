@@ -10,6 +10,7 @@ import {
 import { KillSwitch } from "../src/kill-switch.js";
 import { setDiscordSendGate } from "../src/discord-api.js";
 import type { ForgetReport, ForumIntake } from "../src/forum-intake.js";
+import type { OpenPost } from "../src/post-status.js";
 
 const COMPANY = "11111111-1111-1111-1111-111111111111";
 const MODERATOR = "300000000000000001";
@@ -35,10 +36,15 @@ function makeCtx() {
 }
 
 function makeIntake(
-  overrides: Partial<Record<"liaisonAgentIds" | "forgetUser" | "releaseThread" | "wakeOwedThreads", unknown>> = {},
+  overrides: Partial<
+    Record<"liaisonAgentIds" | "forgetUser" | "releaseThread" | "wakeOwedThreads" | "setupProblems" | "lastCatchUp" | "openPosts", unknown>
+  > = {},
 ) {
   const fake = {
+    lastCatchUp: null,
+    catchUp: vi.fn(async () => {}),
     liaisonAgentIds: vi.fn(async () => ["agent-2"]),
+    openPosts: vi.fn(async (): Promise<OpenPost[]> => []),
     forgetUser: vi.fn(
       async (): Promise<ForgetReport> => ({ threads: 2, threadsPurged: 1, messagesRemoved: 3, verified: true, problems: [] }),
     ),
@@ -199,8 +205,10 @@ describe("/community", () => {
     expect(ks.current).toBe("running");
     expect(ks.gate("POST", `/channels/${THREAD}/messages`)).toBeNull();
     expect(response.data.content).toContain("can send again");
+    expect(response.data.content).toContain("filing forum posts it missed while stopped or offline");
     expect(response.data.content).toContain("stays paused");
     expect(host.fake.agents.pause).not.toHaveBeenCalled();
+    expect(intake.fake.catchUp).toHaveBeenCalledTimes(1);
   });
 
   it("resume: a failed save leaves the bot stopped", async () => {
@@ -209,6 +217,7 @@ describe("/community", () => {
     const response = await run(command("resume"));
     expect(ks.current).toBe("stopped");
     expect(response.data.content).toContain("stays stopped");
+    expect(intake.fake.catchUp).not.toHaveBeenCalled();
   });
 
   it("status: running, stopped (with who and when), and unreadable", async () => {
@@ -222,11 +231,54 @@ describe("/community", () => {
     expect((await run(command("status"), { killSwitch: unread })).data.content).toMatch(/could not read its saved state/);
   });
 
+  it("status: says what the last check for posts made while offline found", async () => {
+    expect((await run(command("status"))).data.content).toBe(
+      "The community bot is running.\nPosts made while the bot was offline: not checked yet since it started.\n\nNo open forum posts are tracked.",
+    );
+    const checked = makeIntake({
+      lastCatchUp: {
+        at: "2026-12-27T05:00:00.000Z",
+        pickedUp: 25,
+        waiting: 3,
+        problems: ["The bot can't open the bug forum (channel 200000000000000001)."],
+      },
+    });
+    expect((await run(command("status"), { intake: checked.intake })).data.content).toBe(
+      [
+        "The community bot is running.",
+        "Posts made while the bot was offline: last checked 2026-12-27T05:00:00.000Z, 25 picked up.",
+        "3 more are waiting: the next check files them, after the bot reconnects or a moderator runs /community resume.",
+        "Problems in that check:",
+        "- The bot can't open the bug forum (channel 200000000000000001).",
+        "",
+        "No open forum posts are tracked.",
+      ].join("\n"),
+    );
+    expect((await run(command("status"), { intake: null })).data.content).toBe("The community bot is running.");
+  });
+
   it("status: lists the setup problems found when the bot started", async () => {
     const misnamed = makeIntake({ setupProblems: ['The liaison agent "Apron" matches no agent.'] });
     const content = (await run(command("status"), { intake: misnamed.intake })).data.content;
     expect(content).toMatch(/^The community bot is running\./);
     expect(content).toContain('\nSetup problems found when the bot started:\n- The liaison agent "Apron" matches no agent.');
+  });
+
+  it("status: lists each open post's status reaction as a thread link, capped to fit one message", async () => {
+    expect((await run(command("status"))).data.content).toContain("\n\nNo open forum posts are tracked.");
+
+    const posts: OpenPost[] = [
+      { threadId: THREAD, status: "need_info", at: "2026-12-26T09:00:00.000Z" },
+      ...Array.from({ length: 21 }, (_, i) => ({ threadId: `5000000000000001${String(i).padStart(2, "0")}`, status: "seen" as const, at: "2026-12-26T10:00:00.000Z" })),
+    ];
+    const busy = makeIntake({ openPosts: vi.fn(async () => posts) });
+    const content = (await run(command("status"), { intake: busy.intake })).data.content!;
+    expect(content).toContain(`\n\nOpen forum posts (22):\n❓ Need more info: <#${THREAD}> since <t:1798275600:R>\n👀 Seen: <#500000000000000100>`);
+    expect(content).toMatch(/\n…and 2 more\.$/);
+    expect(content.length).toBeLessThan(2000);
+
+    const broken = makeIntake({ openPosts: vi.fn(async () => Promise.reject(new Error("state down"))) });
+    expect((await run(command("status"), { intake: broken.intake })).data.content).toMatch(/Could not read the open posts/);
   });
 
   it("forget: defers, purges, and edits the verified result into the private reply, even while stopped", async () => {

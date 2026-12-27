@@ -1,5 +1,6 @@
 /**
- * The liaison's agent tools, declared once for the manifest and the worker.
+ * The liaison's agent tools and intake's scheduled sweep, declared once for the
+ * manifest and the worker.
  */
 import { describeTemplates, REPLY_KINDS, SURFACES } from "./community-templates.js";
 
@@ -11,6 +12,7 @@ export const INTAKE_REPLY_TOOL = {
     "Only the forum's liaison agent can use it, and only on its intake task. The forum's public-reply mode decides what happens: off refuses; draft sends every reply to a person in the staff channel for approval; templates sends the enabled template kinds on their own from slots and drafts the rest; live sends routine kinds on their own. wont_do, apology, safety and other need a person's approval unless the install turns that off, in which case live sends them on their own too.",
     "Text is cleaned and checked before anything goes out: no mentions, no task IDs, no internal or unlisted links, at most 1800 characters. The bot adds its AI disclosure line for people it hasn't told yet.",
     "The result quotes the exact text sent (or drafted). A thread has at most one draft waiting for approval; you are woken when staff send or reject it. A tag Discord refuses does not stop the text: the result says the tag was not set.",
+    "Each post also moves the bot's status reaction on the post (👀 when filed): missing_details ❓ (back to the previous status when the reporter answers), status triaged, planned or in_progress 🛠️, status fixed ✅, duplicate 🔁, wont_do ➖. Without one of those, the tag decides: Triaged, Planned and In progress 🛠️, Fixed ✅, Won't do ➖, Duplicate 🔁.",
     `Templates (pass slots, not text): ${describeTemplates()}`,
   ].join(" "),
   parametersSchema: {
@@ -29,7 +31,8 @@ export const INTAKE_REPLY_TOOL = {
       },
       slots: {
         type: "object",
-        description: "Fixed slots for missing_details, status, duplicate and safety (welcome and logged take none)",
+        description:
+          'Fixed slots for missing_details, status, duplicate and safety (welcome and logged take none). A fixed status may name its release: {"status": "fixed", "version": "1.4.2"}',
       },
       tag: {
         type: "string",
@@ -47,6 +50,15 @@ export const INTAKE_REPLY_TOOL = {
     },
     required: ["task"],
   },
+};
+
+/** Tells liaisons about fixes that shipped and archives quiet, finished threads (ForumIntake.sweep). */
+export const INTAKE_SWEEP_JOB = {
+  jobKey: "discord-intake-sweep",
+  displayName: "Discord Intake Sweep",
+  description:
+    "Wakes the community liaison when a triage task is labelled released, and archives intake threads tagged Fixed, Won't do or Duplicate after intakeArchiveAfterDays without a message.",
+  schedule: "*/15 * * * *",
 };
 
 export const INTAKE_TRIAGE_TOOL = {

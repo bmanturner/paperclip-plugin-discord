@@ -9,8 +9,8 @@ import { COMMUNITY_REGISTRATIONS } from "./profile.js";
  * It is a separate plugin (its own id, so it installs next to the team bot)
  * built from the same code with the `community` profile. It asks for only the
  * host capabilities forum intake needs, offers only the intake settings, and
- * declares no jobs, no webhook and only the liaison's reply, triage and
- * escalate tools.
+ * declares no webhook, only the intake sweep job and only the liaison's reply,
+ * triage and escalate tools.
  */
 
 const CAPABILITIES: PaperclipPluginManifestV1["capabilities"] = [
@@ -32,6 +32,7 @@ const CAPABILITIES: PaperclipPluginManifestV1["capabilities"] = [
   "secrets.read-ref",
   "metrics.write",
   "agent.tools.register",
+  "jobs.schedule",
 ];
 
 const fullSchema = fullManifest.instanceConfigSchema as {
@@ -65,7 +66,7 @@ const manifest: PaperclipPluginManifestV1 = {
     properties,
     required: ["discordBotTokenRef"],
   },
-  jobs: [],
+  jobs: (fullManifest.jobs ?? []).filter((job) => COMMUNITY_REGISTRATIONS.jobs.has(job.jobKey)),
   tools: (fullManifest.tools ?? []).filter((tool) => COMMUNITY_REGISTRATIONS.tools.has(tool.name)),
   webhooks: [],
 };

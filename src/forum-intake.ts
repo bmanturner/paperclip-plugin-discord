@@ -27,9 +27,19 @@
  * Everything goes out through one door (src/community-outbox.ts): kill
  * switch, outbound safety, send caps and the audit log.
  *
+ * Closing the loop (`sweep`, a scheduled job): once the owner's triage task
+ * carries the `released` label with a version, the liaison is woken to post
+ * the `fixed` status with it, and a thread tagged Fixed, Won't do or Duplicate
+ * that has been quiet for intakeArchiveAfterDays is archived (never locked).
+ *
  * Trust boundary: community members never act in Paperclip. Their messages are
  * untrusted data on their own thread's task; only the reporter and moderators
  * can wake the liaison, and not often.
+ *
+ * Posts made while the bot was offline: Discord does not replay them to a new
+ * gateway session, so after each one `catchUp` lists the forums and files every
+ * post made since it last looked, the same way a live post is filed. Posts that
+ * predate a forum's first catch-up clock are never filed.
  */
 import { setTimeout as delay } from "node:timers/promises";
 import type { Issue, PluginContext, ToolResult } from "@paperclipai/plugin-sdk";
@@ -40,10 +50,12 @@ import { matchWords, rankDuplicates } from "./duplicate-match.js";
 import { CommunityOutbox, discordRequest, type DiscordResult } from "./community-outbox.js";
 import {
   SENSITIVE_KINDS,
+  isReleaseVersion,
   isReplyKind,
   isSlottedKind,
   isTemplateKind,
   renderTemplate,
+  RELEASE_VERSION_HINT,
   REPLY_KINDS,
   SURFACES,
   TEMPLATE_KINDS,
@@ -91,9 +103,15 @@ import { imitatedName } from "./lookalike-names.js";
 import { cleanOutboundText, OutboundLimiter, type OutboundLimits, type OutboundPolicy } from "./outbound-safety.js";
 import { screenSensitive, SENSITIVE_ROUTES, type SensitiveCategory } from "./sensitive-screen.js";
 import { stripInvisible, textHash } from "./text-safety.js";
-
-/** The reaction that tells a reporter the team has their post. */
-const PICKUP_EMOJI = "👀";
+import {
+  POST_STATUSES,
+  sameEmoji,
+  statusForReply,
+  statusForTag,
+  type OpenPost,
+  type PostStatus,
+  type PostStatusRecord,
+} from "./post-status.js";
 
 export type IntakeKind = "bug" | "feature";
 
@@ -120,6 +138,14 @@ const DISCORD_MAX_APPLIED_TAGS = 5;
 const DISCORD_MAX_FORUM_TAGS = 20;
 const DISCORD_TAG_NAME_LIMIT = 20;
 const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+/** The tag a `fixed` status sets, so the message and the tag never disagree. */
+const FIXED_TAG = "Fixed";
+/** Tags that mean the thread is finished, so a quiet one is archived. */
+const FINISHED_TAGS: ReadonlySet<string> = new Set(["fixed", "won't do", "duplicate"]);
+/** The key-value label on a triage task that says which release its fix shipped in. */
+export const RELEASE_LABEL = "released";
+const LIST_PAGE = 100;
 /** Discord message types a person writes: 0 is an ordinary message, 19 a reply. */
 const PERSON_MESSAGE_TYPES = new Set([0, 19]);
 const CACHE_LIMIT = 5000;
@@ -155,6 +181,15 @@ const REPORT_NOT_WRITTEN =
  * failed read, never "deleted". No community words.
  */
 export const PURGED_THREAD_BODY = "This Discord post was deleted, and its stored copy was removed.";
+/** Posts one catch-up files at most, oldest first; the rest wait for the next catch-up. */
+export const CATCH_UP_MAX_POSTS = 25;
+/** How far before its last check a catch-up looks again, so clock drift can't open a gap. */
+const CATCH_UP_OVERLAP_MS = 5 * 60 * 1000;
+/** Pages of a forum's archived posts one catch-up reads, 100 posts each. */
+const CATCH_UP_ARCHIVE_PAGES = 10;
+const CATCH_UP_KEY = "intake_catch_up";
+/** Discord IDs count milliseconds from the start of 2015 in their top bits. */
+const DISCORD_EPOCH_MS = 1_420_070_400_000n;
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -208,6 +243,8 @@ export interface IntakeSettings {
   wakeCooldownMs: number;
   /** 0 turns the cap off. */
   maxWakesPerThreadPerDay: number;
+  /** Days a finished thread stays open without a message before it is archived. 0 turns archiving off. */
+  archiveAfterDays: number;
   outboundLimits: OutboundLimits;
 }
 
@@ -426,6 +463,7 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
       staffNames: stringList(config.intakeStaffNames, "intakeStaffNames", [], errors),
       wakeCooldownMs: limitValue(config.intakeWakeCooldownMinutes, INTAKE_DEFAULTS.wakeCooldownMinutes) * 60 * 1000,
       maxWakesPerThreadPerDay: limitValue(config.intakeMaxWakesPerThreadPerDay, INTAKE_DEFAULTS.maxWakesPerThreadPerDay),
+      archiveAfterDays: limitValue(config.intakeArchiveAfterDays, INTAKE_DEFAULTS.archiveAfterDays),
       outboundLimits: {
         perChannelPerHour: limitValue(
           config.intakeMaxBotMessagesPerChannelPerHour,
@@ -629,6 +667,14 @@ export interface IntakeThreadRecord {
   disclosedTo?: string[];
   wakes?: { lastAt: number | null; day: string; count: number };
   triage?: TriageLink[];
+  /** When the bot archived the quiet, finished thread; cleared when someone posts in it again. */
+  archivedAt?: string | null;
+  /** The release the liaison was woken to announce, from the triage task's `released` label. */
+  release?: { version: string; triageIssueId: string; at: string } | null;
+  /** A `released` label value that is not a version, already pointed out on the triage task. */
+  releaseRefused?: string | null;
+  /** The bot's status reaction on the post's starter message (see post-status.ts). */
+  postStatus?: PostStatusRecord;
   /** The intake task this post was marked a duplicate of with the liaison's `duplicate` reply. */
   duplicateOf?: { issueId: string; identifier: string | null } | null;
   /**
@@ -680,11 +726,62 @@ interface DiscordThreadChannel {
   thread_metadata?: { archived?: boolean };
 }
 
+/** A thread from the guild's active (unarchived) thread list. */
+interface DiscordActiveThread extends DiscordThreadChannel {
+  id: string;
+  parent_id?: string | null;
+  last_message_id?: string | null;
+}
+
+/** What one `sweep` did. */
+export interface SweepReport {
+  /** Intake tasks whose liaison was woken to announce a release. */
+  released: number;
+  /** Threads archived. */
+  archived: number;
+}
+
+/** A thread as Discord lists it in the active and archived thread lists. */
+interface DiscordListedThread {
+  id: string;
+  guild_id?: string;
+  parent_id?: string | null;
+  name?: string;
+  owner_id?: string;
+  thread_metadata?: { archive_timestamp?: string };
+}
+
+/** Each forum's catch-up clock, saved in plugin state. */
+interface CatchUpState {
+  forums: Record<
+    string,
+    {
+      /** Only posts made after this are ever caught up. Set once per forum, never moved earlier. */
+      since: string;
+      /** Every post made before this was seen by a catch-up; null before the first one. */
+      caughtUpTo: string | null;
+    }
+  >;
+}
+
+/** What the last catch-up did, for the log and `/community status`. */
+export interface CatchUpReport {
+  at: string;
+  /** Posts made while the bot was offline that it picked up (filed, routed privately or refused by the post limit). */
+  pickedUp: number;
+  /** Posts past the per-catch-up cap, left for the next catch-up. */
+  waiting: number;
+  /** What kept a forum, or part of one, from being checked. */
+  problems: string[];
+}
+
 interface DiscordStarterMessage {
   id: string;
   content?: string;
   author: { id: string; username: string; global_name?: string | null; bot?: boolean };
   attachments?: DiscordAttachment[];
+  /** `me` marks the bot's own; custom emoji have an id. */
+  reactions?: Array<{ me?: boolean; emoji?: { id?: string | null; name?: string | null } }>;
 }
 
 /** What a draft button or modal sends: the clicking user, the button's id, the modal's fields. */
@@ -712,11 +809,18 @@ type Delivery = {
   targetNo: number | null;
   agentId: string;
   approverId: string | null;
+  /** The status the reply's kind and slots move the post to; the tag's status applies when null. */
+  replyStatus: PostStatus | null;
   /** The intake task a `duplicate` reply points to, linked once the reply is sent. */
   duplicateOf: DuplicateLink | null;
 };
 
 type DuplicateLink = { issueId: string; identifier: string | null; threadId: string };
+
+/** Plugin state key of the open posts /community status lists. */
+const OPEN_POSTS_KEY = "intake_open_posts";
+/** The thread-queue key that serialises updates to the open-posts list. */
+const OPEN_POSTS_QUEUE = "open-posts";
 
 const STARTER_FETCH_ATTEMPTS = 3;
 const STARTER_RETRY_DELAY_MS = 750;
@@ -773,6 +877,23 @@ function agentNameHint(agents: readonly AgentSummary[], ref: string): string {
     : "Use the agent's exact name or URL key.";
 }
 
+/** When Discord made the thing with this ID; NaN for anything that isn't a Discord ID. */
+function snowflakeTime(id: string): number {
+  return SNOWFLAKE.test(id) ? Number((BigInt(id) >> 22n) + DISCORD_EPOCH_MS) : Number.NaN;
+}
+
+/** Why a catch-up couldn't read a forum's archived posts to the end, with the fix. */
+function archivedProblem(label: string, forumId: string, problem: number | "too_many"): string {
+  if (problem === "too_many") {
+    return `The ${label} (channel ${forumId}) had more archived posts to check than one catch-up reads; the next catch-up checks them again.`;
+  }
+  if (problem === 403) {
+    return `The bot can't read the archived posts in the ${label} (channel ${forumId}), so posts archived while it was offline were missed. Give it Read Message History there.`;
+  }
+  const answer = problem ? `Discord answered ${problem}` : "Discord could not be reached";
+  return `Could not list the archived posts in the ${label} (channel ${forumId}): ${answer}.`;
+}
+
 /** Why the bot couldn't open a channel it needs, with the fix. */
 function channelProblem(label: string, channelId: string, status: number): string {
   if (status === 403) {
@@ -826,6 +947,11 @@ export class ForumIntake {
   private mayOweWakes = true;
   /** What the last `checkSetup` found wrong; empty when nothing was, or before the first check. */
   setupProblems: readonly string[] = [];
+  /** The last catch-up's outcome; null before the first one. */
+  lastCatchUp: CatchUpReport | null = null;
+  private catchUpState: CatchUpState | null = null;
+  private catchUpRun: Promise<void> | null = null;
+  private catchUpAgain = false;
 
   constructor(options: ForumIntakeOptions) {
     this.ctx = options.ctx;
@@ -975,6 +1101,11 @@ export class ForumIntake {
       const channel = await this.discord("GET", `/channels/${channelId}`);
       if (!channel.ok) problems.push(channelProblem(label, channelId, channel.status));
     }
+    if (this.settings.archiveAfterDays > 0 && !this.guildId) {
+      problems.push(
+        "No server ID is set (defaultGuildId), so finished threads are never archived. Set it to the community server's ID, or set intakeArchiveAfterDays to 0.",
+      );
+    }
 
     this.setupProblems = problems;
     return problems;
@@ -1018,9 +1149,285 @@ export class ForumIntake {
       threadId: thread.id,
       forumId: forum.channelId,
     });
-    const work = this.fileThread(forum, thread, catchUp).finally(() => this.filing.delete(thread.id));
+    return this.file(forum, thread, undefined, catchUp);
+  }
+
+  /**
+   * File a post once, however many deliveries (live or catch-up) ask for it at
+   * the same time. `catchUp` is the catch-up after start (`runCatchUp`).
+   */
+  private file(
+    forum: IntakeForum,
+    thread: ThreadCreateEvent,
+    starter?: DiscordStarterMessage,
+    catchUp?: { limiter: PersonLimiter },
+  ): Promise<void> {
+    const inFlight = this.filing.get(thread.id);
+    if (inFlight) return inFlight;
+    const work = this.fileThread(forum, thread, starter, catchUp).finally(() => this.filing.delete(thread.id));
     this.filing.set(thread.id, work);
     return work;
+  }
+
+  // --- Posts made while the bot was offline --------------------------------
+
+  /**
+   * Start each forum's catch-up clock, the first time a forum is configured,
+   * so a catch-up never files the posts that were already there. A clock is
+   * never moved earlier. Forums no longer configured are dropped, so adding
+   * one back starts a fresh clock rather than filing what was posted meanwhile.
+   * Resolves to null when the saved clocks can't be read or the first one
+   * can't be saved: without them a catch-up could file the history.
+   */
+  async startCatchUpClock(): Promise<CatchUpState | null> {
+    let saved = this.catchUpState;
+    if (!saved) {
+      try {
+        saved = ((await this.ctx.state.get(this.scope(CATCH_UP_KEY))) as CatchUpState | null) ?? { forums: {} };
+      } catch (error) {
+        this.ctx.logger.error("Discord intake: could not read when it last caught up on forum posts", {
+          error: errorMessage(error),
+        });
+        return null;
+      }
+    }
+    const now = new Date(this.now()).toISOString();
+    const next: CatchUpState = { forums: {} };
+    let changed = Object.keys(saved.forums).some((forumId) => !this.settings.forums.has(forumId));
+    for (const forumId of this.settings.forums.keys()) {
+      const clock = saved.forums[forumId];
+      if (!clock) changed = true;
+      next.forums[forumId] = clock ?? { since: now, caughtUpTo: null };
+    }
+    if (changed) {
+      try {
+        await this.ctx.state.set(this.scope(CATCH_UP_KEY), next);
+      } catch (error) {
+        this.ctx.logger.error("Discord intake: could not save when to catch up on forum posts from", {
+          error: errorMessage(error),
+        });
+        return null;
+      }
+    }
+    this.catchUpState = next;
+    return next;
+  }
+
+  /**
+   * File the posts made while the bot was offline: every post in a watched
+   * forum made since the last catch-up (and after the forum's clock started)
+   * that has no intake record yet, oldest first and at most
+   * CATCH_UP_MAX_POSTS at a time. Runs after each new gateway session and when
+   * the kill switch is lifted; does nothing while the bot is stopped. Calls
+   * that overlap share one run, plus one more after it. Never rejects.
+   */
+  catchUp(): Promise<void> {
+    if (this.catchUpRun) {
+      this.catchUpAgain = true;
+      return this.catchUpRun;
+    }
+    const run = (async () => {
+      do {
+        this.catchUpAgain = false;
+        try {
+          await this.catchUpForums();
+        } catch (error) {
+          this.ctx.logger.error("Discord intake: catching up on forum posts failed", { error: errorMessage(error) });
+        }
+      } while (this.catchUpAgain);
+    })().finally(() => {
+      this.catchUpRun = null;
+    });
+    this.catchUpRun = run;
+    return run;
+  }
+
+  private async catchUpForums(): Promise<void> {
+    const at = new Date(this.now()).toISOString();
+    const state = await this.startCatchUpClock();
+    if (!state) {
+      this.lastCatchUp = {
+        at,
+        pickedUp: 0,
+        waiting: 0,
+        problems: ["Could not read or save when it last caught up, so posts made while it was offline were not checked."],
+      };
+      return;
+    }
+    if (this.killSwitch && this.killSwitch.current !== "running") {
+      this.ctx.logger.info("Discord intake: posts made while the bot was offline wait until the bot is running again");
+      return;
+    }
+    const scanStart = this.now();
+    const problems: string[] = [];
+    /** Forums whose every post since the window start was listed. */
+    const listedAll = new Set<string>();
+    const candidates: Array<{ forum: IntakeForum; event: ThreadCreateEvent; createdAt: number }> = [];
+
+    const guilds = new Map<string, IntakeForum[]>();
+    for (const forum of this.settings.forums.values()) {
+      const label = `${forum.kind} forum`;
+      const channel = await this.discord<{ guild_id?: string }>("GET", `/channels/${forum.channelId}`);
+      if (!channel.ok) {
+        problems.push(channelProblem(label, forum.channelId, channel.status));
+        continue;
+      }
+      const guildId = channel.data?.guild_id ?? this.guildId;
+      if (!guildId) {
+        problems.push(`Could not tell which server the ${label} (channel ${forum.channelId}) is in.`);
+        continue;
+      }
+      guilds.set(guildId, [...(guilds.get(guildId) ?? []), forum]);
+    }
+    for (const [guildId, forums] of guilds) {
+      const active = await this.discord<{ threads?: DiscordListedThread[] }>("GET", `/guilds/${guildId}/threads/active`);
+      if (!active.ok) {
+        problems.push(
+          `Could not list the server's open posts (${active.status ? `Discord answered ${active.status}` : "Discord could not be reached"}), so only archived posts were checked.`,
+        );
+      }
+      for (const forum of forums) {
+        const clock = state.forums[forum.channelId]!;
+        const since = Date.parse(clock.since);
+        const windowStart = clock.caughtUpTo ? Math.max(since, Date.parse(clock.caughtUpTo) - CATCH_UP_OVERLAP_MS) : since;
+        const archived = await this.archivedThreads(forum.channelId, windowStart);
+        if (archived.problem) problems.push(archivedProblem(`${forum.kind} forum`, forum.channelId, archived.problem));
+        if (active.ok && !archived.problem) listedAll.add(forum.channelId);
+        const seen = new Set<string>();
+        for (const thread of [...(active.data?.threads ?? []), ...archived.threads]) {
+          if (thread.parent_id !== forum.channelId || seen.has(thread.id)) continue;
+          seen.add(thread.id);
+          const createdAt = snowflakeTime(thread.id);
+          if (!(createdAt > windowStart)) continue;
+          candidates.push({
+            forum,
+            createdAt,
+            event: {
+              id: thread.id,
+              guild_id: thread.guild_id ?? guildId,
+              parent_id: forum.channelId,
+              name: thread.name ?? "",
+              owner_id: thread.owner_id,
+            },
+          });
+        }
+      }
+    }
+    // Oldest first; IDs made in the same millisecond still sort in the order Discord made them.
+    candidates.sort((a, b) => a.createdAt - b.createdAt || (a.event.id < b.event.id ? -1 : 1));
+
+    let pickedUp = 0;
+    let waiting = 0;
+    /** Per forum, the oldest post this catch-up left for the next one. */
+    const leftFrom = new Map<string, number>();
+    const leave = (forumId: string, createdAt: number) =>
+      leftFrom.set(forumId, Math.min(leftFrom.get(forumId) ?? Infinity, createdAt));
+    for (const { forum, event, createdAt } of candidates) {
+      // A live delivery of the same post may be filing it right now.
+      await this.filing.get(event.id)?.catch(() => undefined);
+      // Filed live, refused, routed privately, deleted or erased: never filed again.
+      if (await this.threadRecord(event.id)) continue;
+      if (this.killSwitch && this.killSwitch.current !== "running") {
+        leave(forum.channelId, createdAt);
+        continue;
+      }
+      if (pickedUp >= CATCH_UP_MAX_POSTS) {
+        waiting += 1;
+        leave(forum.channelId, createdAt);
+        continue;
+      }
+      const starter = await this.discord<DiscordStarterMessage>("GET", `/channels/${event.id}/messages/${event.id}`);
+      if (starter.status === 404) {
+        this.ctx.logger.info("Discord intake: skipped a post made while the bot was offline; its first message was deleted", {
+          threadId: event.id,
+          forumId: forum.channelId,
+        });
+        continue;
+      }
+      if (!starter.ok || !starter.data) {
+        leave(forum.channelId, createdAt);
+        continue;
+      }
+      if (starter.data.author.bot) {
+        this.ctx.logger.info("Discord intake: skipped a post made while the bot was offline; a bot wrote it", {
+          threadId: event.id,
+          forumId: forum.channelId,
+        });
+        continue;
+      }
+      this.ctx.logger.info(`Discord intake: picking up a post made in the ${forum.kind} forum while the bot was offline`, {
+        threadId: event.id,
+        forumId: forum.channelId,
+        postedAt: new Date(createdAt).toISOString(),
+      });
+      try {
+        await this.file(forum, event, starter.data);
+      } catch (error) {
+        this.ctx.logger.error("Discord intake: could not file a post made while the bot was offline", {
+          threadId: event.id,
+          error: errorMessage(error),
+        });
+      }
+      if (await this.threadRecord(event.id)) pickedUp += 1;
+      else leave(forum.channelId, createdAt);
+    }
+
+    // Move each fully listed forum's mark up to where this catch-up got to.
+    const latest = this.catchUpState ?? state;
+    for (const forumId of listedAll) {
+      const clock = latest.forums[forumId];
+      if (!clock) continue;
+      const left = leftFrom.get(forumId);
+      clock.caughtUpTo = new Date(left === undefined ? scanStart : left - 1).toISOString();
+    }
+    try {
+      await this.ctx.state.set(this.scope(CATCH_UP_KEY), latest);
+    } catch (error) {
+      this.ctx.logger.error("Discord intake: could not save how far it caught up on forum posts", {
+        error: errorMessage(error),
+      });
+    }
+
+    this.lastCatchUp = { at, pickedUp, waiting, problems };
+    for (const problem of problems) this.ctx.logger.error(`Discord intake: catching up on forum posts: ${problem}`);
+    if (waiting) {
+      this.ctx.logger.warn(
+        `Discord intake: ${waiting} more ${waiting === 1 ? "post" : "posts"} made while the bot was offline ${waiting === 1 ? "is" : "are"} waiting; the next catch-up files ${waiting === 1 ? "it" : "them"}`,
+        { pickedUp, waiting, cap: CATCH_UP_MAX_POSTS },
+      );
+    }
+    this.ctx.logger.info("Discord intake: caught up on posts made while the bot was offline", {
+      pickedUp,
+      waiting,
+      problems: problems.length,
+    });
+  }
+
+  /**
+   * A forum's archived posts, most recently archived first, back to the first
+   * one archived before `since` (it was posted earlier still). `problem` is set
+   * when the list could not be read to the end.
+   */
+  private async archivedThreads(
+    forumId: string,
+    since: number,
+  ): Promise<{ threads: DiscordListedThread[]; problem: number | "too_many" | null }> {
+    const threads: DiscordListedThread[] = [];
+    let before: string | null = null;
+    for (let page = 0; page < CATCH_UP_ARCHIVE_PAGES; page++) {
+      const query: string = before ? `?limit=100&before=${encodeURIComponent(before)}` : "?limit=100";
+      const result = await this.discord<{ threads?: DiscordListedThread[]; has_more?: boolean }>(
+        "GET",
+        `/channels/${forumId}/threads/archived/public${query}`,
+      );
+      if (!result.ok) return { threads, problem: result.status };
+      const batch = result.data?.threads ?? [];
+      threads.push(...batch);
+      const last = batch.at(-1)?.thread_metadata?.archive_timestamp;
+      if (!result.data?.has_more || !last || Date.parse(last) < since) return { threads, problem: null };
+      before = last;
+    }
+    return { threads, problem: "too_many" };
   }
 
   /**
@@ -1040,6 +1447,13 @@ export class ForumIntake {
     if (message.id === message.channel_id) return true;
     if (message.type !== undefined && !PERSON_MESSAGE_TYPES.has(message.type)) return true;
     if (record.state !== "filed" || !record.issueId) return true;
+    if (record.archivedAt) {
+      // Posting in an archived thread unarchives it in Discord; the reporter's
+      // reply then wakes the liaison (and reopens a done task) as usual.
+      record.archivedAt = null;
+      await this.saveRecord(record);
+      await this.note(record.issueId, "A new message reopened the Discord thread the bot had archived.");
+    }
     if (!message.content?.trim() && !message.attachments?.length) return true;
 
     const limiter = catchUp?.limiter ?? this.limiter;
@@ -1088,6 +1502,7 @@ export class ForumIntake {
         errorMessage: errorMessage(error),
       });
     }
+    if (entry.role === "reporter") await this.serial(record.threadId, () => this.reporterReplied(record));
     // Only the reporter and moderators can wake the task's owner, and not often.
     if (entry.role === "reporter" || entry.role === "moderator") {
       await this.maybeWake(record.threadId, `discord-intake-reply:${message.id}`);
@@ -1160,10 +1575,12 @@ export class ForumIntake {
     }
   }
 
-  /** A renamed post: the stored title is replaced. */
+  /** A renamed post: the stored title is replaced. A changed status tag moves the post's status reaction. */
   async handleThreadUpdate(thread: ThreadCreateEvent): Promise<void> {
     const record = await this.threadRecord(thread.id);
-    if (!record?.issueId || record.state !== "filed" || typeof thread.name !== "string") return;
+    if (!record?.issueId || record.state !== "filed") return;
+    if (Array.isArray(thread.applied_tags)) await this.followTags(record, thread.applied_tags);
+    if (typeof thread.name !== "string") return;
     const name = stripInvisible(thread.name).trim();
     // A rename is an edit of the post: a title that matches the screen is not stored either.
     const category = screenSensitive(name);
@@ -1369,9 +1786,11 @@ export class ForumIntake {
     return handled;
   }
 
+  /** `prefetched` is the post's first message when the caller already read it. */
   private async fileThread(
     forum: IntakeForum,
     thread: ThreadCreateEvent,
+    prefetched?: DiscordStarterMessage,
     catchUp?: { limiter: PersonLimiter },
   ): Promise<void> {
     if (await this.threadRecord(thread.id)) return;
@@ -1384,7 +1803,7 @@ export class ForumIntake {
       const record = this.newRecord(forum, thread.id, guildId, "filed", adopted, thread.owner_id ?? null);
       await this.saveRecord(record);
       if (!(await this.loadTranscript(thread.id))) {
-        const starter = await this.fetchStarterMessage(thread.id);
+        const starter = prefetched ?? (await this.fetchStarterMessage(thread.id));
         await this.startTranscript(record, thread.name, starter);
       }
       return;
@@ -1397,7 +1816,7 @@ export class ForumIntake {
       return;
     }
 
-    const starter = await this.fetchStarterMessage(thread.id);
+    const starter = prefetched ?? (await this.fetchStarterMessage(thread.id));
     if (starter?.author.bot) {
       this.ctx.logger.info("Discord intake: skipped a post whose first message was written by a bot", {
         threadId: thread.id,
@@ -1502,7 +1921,7 @@ export class ForumIntake {
       identifier: issue.identifier,
     });
     // Only a first filing reacts: a post released from a private route stays quiet.
-    if (issue.assigneeAgentId && !previous) await this.reactPickup(forum, record);
+    if (issue.assigneeAgentId && !previous) await this.setStatus(record, "seen", { fresh: true });
     if (issue.assigneeAgentId) await this.maybeWake(threadId, `discord-intake-post:${threadId}`);
     return record;
   }
@@ -1564,28 +1983,160 @@ export class ForumIntake {
     }
   }
 
+  // --- Status reactions -------------------------------------------------------
+
   /**
-   * Mark a newly filed post as picked up with 👀 on its starter message (a
-   * forum thread's starter message shares the thread's id). Failure, such as a
-   * missing Add Reactions permission, never blocks filing.
+   * Move a post's status reaction (on its starter message, which shares the
+   * thread's id) to `status`: remove the bot's previous status reaction, add
+   * the new one, and store both on the record. Nothing happens while public
+   * replies are off or the bot is stopped. When the stored status already
+   * matches, or none is stored for an older post, the starter message is read
+   * first so a reaction that went missing comes back and nothing churns. A
+   * refused removal or add is logged and never blocks the caller. Callers hold
+   * the thread's queue, or are filing the post.
    */
-  private async reactPickup(forum: IntakeForum, record: IntakeThreadRecord): Promise<void> {
-    if (forum.publicReplyMode === "off") return;
-    if (this.killSwitch && this.killSwitch.current !== "running") return;
-    const reacted = await this.outbox.react({
+  private async setStatus(
+    record: IntakeThreadRecord,
+    status: PostStatus,
+    change: { tag?: PostStatus | null; fresh?: boolean } = {},
+  ): Promise<void> {
+    const forum = this.settings.forums.get(record.forumId);
+    if (!forum || forum.publicReplyMode === "off" || record.state !== "filed") return;
+    if (this.outbox.blocked()) return;
+    const previous = record.postStatus ?? null;
+    const target = POST_STATUSES[status].emoji;
+
+    if (!change.fresh && (!previous || sameEmoji(previous.emoji, target))) {
+      await this.reconcileStatus(record, target, previous);
+    } else {
+      if (previous && !sameEmoji(previous.emoji, target)) await this.statusReaction(record, "remove", previous.emoji);
+      await this.statusReaction(record, "add", target);
+    }
+
+    const tag = change.tag !== undefined ? change.tag : (previous?.tag ?? null);
+    // need_info goes back to the post's tag status, or to what it was before the ask.
+    const before =
+      status === "need_info"
+        ? (change.tag ?? (previous?.status === "need_info" ? previous.before : (previous?.status ?? null)))
+        : null;
+    if (previous && previous.status === status && previous.emoji === target && previous.tag === tag && previous.before === before) {
+      return;
+    }
+    const at = previous?.status === status ? previous.at : new Date(this.now()).toISOString();
+    record.postStatus = { status, emoji: target, before, tag, at };
+    await this.saveRecord(record);
+    await this.indexOpenPost(record);
+  }
+
+  /** Make the bot's status reactions on the starter message exactly `target`, as Discord shows them now. */
+  private async reconcileStatus(record: IntakeThreadRecord, target: string, previous: PostStatusRecord | null): Promise<void> {
+    const starter = await this.discord<DiscordStarterMessage>("GET", `/channels/${record.threadId}/messages/${record.threadId}`);
+    if (!starter.ok || !starter.data) {
+      // Can't see the post: add the reaction unless one is stored as already there.
+      if (!previous) await this.statusReaction(record, "add", target);
+      return;
+    }
+    const known = [...Object.values(POST_STATUSES).map((s) => s.emoji), ...(previous ? [previous.emoji] : [])];
+    const mine = (starter.data.reactions ?? [])
+      .filter((r) => r.me && !r.emoji?.id && r.emoji?.name)
+      .map((r) => r.emoji!.name!);
+    for (const emoji of mine) {
+      if (!sameEmoji(emoji, target) && known.some((k) => sameEmoji(k, emoji))) await this.statusReaction(record, "remove", emoji);
+    }
+    if (!mine.some((emoji) => sameEmoji(emoji, target))) await this.statusReaction(record, "add", target);
+  }
+
+  private async statusReaction(record: IntakeThreadRecord, step: "add" | "remove", emoji: string): Promise<void> {
+    const message = {
       channelId: record.threadId,
       messageId: record.threadId,
-      emoji: PICKUP_EMOJI,
-      kind: "pickup_reaction",
+      emoji,
+      kind: "status_reaction",
       issueId: record.issueId,
       threadId: record.threadId,
-    });
-    if (!reacted.ok) {
-      this.ctx.logger.warn("Discord intake: could not add the pickup reaction to a post", {
+    };
+    const result = step === "add" ? await this.outbox.react(message) : await this.outbox.unreact(message);
+    if (!result.ok) {
+      this.ctx.logger.warn(`Discord intake: could not ${step} a post's status reaction`, {
         threadId: record.threadId,
-        reason: reacted.reason,
+        emoji,
+        reason: result.reason,
       });
     }
+  }
+
+  /** After a liaison post: the reply's status, else the status its tag means. Callers hold the thread's queue. */
+  private async followDelivery(record: IntakeThreadRecord, delivery: Delivery): Promise<void> {
+    if (delivery.action !== "post") return;
+    const tag = delivery.tag ? statusForTag(delivery.tag) : undefined;
+    const next = delivery.replyStatus ?? tag ?? null;
+    if (next) {
+      await this.setStatus(record, next, { tag });
+    } else if (tag !== undefined && record.postStatus && record.postStatus.tag !== tag) {
+      record.postStatus = { ...record.postStatus, tag };
+      await this.saveRecord(record);
+    }
+  }
+
+  /** The reporter answered: ❓ goes back to what it was, and a done post is seen again. Callers hold the thread's queue. */
+  private async reporterReplied(record: IntakeThreadRecord): Promise<void> {
+    const current = record.postStatus;
+    if (current?.status === "need_info") await this.setStatus(record, current.before ?? "seen");
+    else if (current?.status === "done") await this.setStatus(record, "seen");
+  }
+
+  /**
+   * Someone changed the thread's tags in Discord: a status tag that differs
+   * from the one last seen moves the status. The plugin's own tag edits are
+   * already recorded by the time their echo arrives, so they change nothing.
+   */
+  private async followTags(record: IntakeThreadRecord, appliedTags: readonly string[]): Promise<void> {
+    const forum = this.settings.forums.get(record.forumId);
+    if (!forum || forum.publicReplyMode === "off" || this.outbox.blocked()) return;
+    let tags = await this.forumTagList(record.forumId);
+    if (tags && appliedTags.some((id) => !tags!.some((t) => t.id === id))) {
+      // A tag made by hand since the list was read.
+      this.forumTags.delete(record.forumId);
+      tags = await this.forumTagList(record.forumId);
+    }
+    if (!tags) return;
+    const names = appliedTags.map((id) => tags!.find((t) => t.id === id)?.name ?? "");
+    const tag = names.map(statusForTag).find((status) => status !== null) ?? null;
+    await this.serial(record.threadId, async () => {
+      if (tag === (record.postStatus?.tag ?? null) || record.state !== "filed") return;
+      if (tag) {
+        await this.setStatus(record, tag, { tag });
+      } else if (record.postStatus) {
+        record.postStatus = { ...record.postStatus, tag: null };
+        await this.saveRecord(record);
+      }
+    });
+  }
+
+  /** Keep the open-posts list for /community status in step with a record. */
+  private indexOpenPost(record: IntakeThreadRecord): Promise<void> {
+    return this.serial(OPEN_POSTS_QUEUE, async () => {
+      const key = this.scope(OPEN_POSTS_KEY);
+      const open = ((await this.ctx.state.get(key)) as Record<string, Omit<OpenPost, "threadId">> | null) ?? {};
+      const status = record.postStatus;
+      if (record.state === "filed" && status && POST_STATUSES[status.status].open) {
+        open[record.threadId] = { status: status.status, at: status.at };
+      } else if (Object.hasOwn(open, record.threadId)) {
+        delete open[record.threadId];
+      } else {
+        return;
+      }
+      await this.ctx.state.set(key, open);
+    });
+  }
+
+  /** Every open post and its status, for /community status: by status, then oldest first. */
+  async openPosts(): Promise<OpenPost[]> {
+    const open = ((await this.ctx.state.get(this.scope(OPEN_POSTS_KEY))) as Record<string, Omit<OpenPost, "threadId">> | null) ?? {};
+    const order = Object.keys(POST_STATUSES);
+    return Object.entries(open)
+      .map(([threadId, post]) => ({ threadId, ...post }))
+      .sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || a.at.localeCompare(b.at));
   }
 
   private async startTranscript(
@@ -1844,6 +2395,20 @@ export class ForumIntake {
     if ("error" in body) return body;
     if (!body.text && !tag) return { error: "The reply is empty: give text, slots or a tag. Nothing changed in Discord." };
 
+    // A fixed status always carries the Fixed tag, so the thread never says one thing and shows another.
+    if (action === "post" && body.fromTemplate && kind === "status" && slotValue(input.slots, "status") === "fixed") {
+      const fixedTag = this.settings.tags.find((name) => name.toLowerCase() === FIXED_TAG.toLowerCase());
+      if (!fixedTag) {
+        return {
+          error: `A fixed status sets the thread's "${FIXED_TAG}" tag, but "${FIXED_TAG}" is not one of the intake tags (intakeTags). Nothing changed in Discord.`,
+        };
+      }
+      if (tag && tag !== fixedTag) {
+        return { error: `A fixed status sets the "${fixedTag}" tag, so it can't set "${tag}". Nothing changed in Discord.` };
+      }
+      tag = fixedTag;
+    }
+
     const delivery: Delivery = {
       kind,
       text: body.text,
@@ -1852,6 +2417,7 @@ export class ForumIntake {
       targetNo,
       agentId: input.agentId,
       approverId: null,
+      replyStatus: action === "post" ? statusForReply(kind, input.slots) : null,
       duplicateOf: action === "post" ? body.duplicateOf : null,
     };
     const sendsOnItsOwn =
@@ -2085,6 +2651,7 @@ export class ForumIntake {
       text: delivery.text,
       hash: draftHash(delivery.text, delivery.tag),
       tag: delivery.tag,
+      replyStatus: delivery.replyStatus,
       duplicateOf: delivery.duplicateOf,
       status: "pending",
       agentId: delivery.agentId,
@@ -2189,6 +2756,8 @@ export class ForumIntake {
           sentText = sent.text;
         }
       }
+      // A tag Discord refused moves no status; the reply's own status still does.
+      await this.followDelivery(record, tagError ? { ...delivery, tag: null } : delivery);
       const tagFailure = tagError ? `The tag could not be set: ${tagError.replace(/[.!?]+$/, "")}.` : null;
       const agentName = await this.agentName(delivery.agentId);
       const approved = delivery.approverId ? `, approved by Discord user ID ${delivery.approverId}` : "";
@@ -2348,6 +2917,7 @@ export class ForumIntake {
         targetNo: draft.targetNo,
         agentId: draft.agentId,
         approverId: userId,
+        replyStatus: draft.replyStatus ?? null,
         duplicateOf: draft.duplicateOf ?? null,
       });
       if ("error" in result) return ephemeral(`Not sent: ${result.error}`);
@@ -2725,6 +3295,7 @@ export class ForumIntake {
         record.disclosedTo = [];
       }
       await this.saveRecord(record);
+      await this.indexOpenPost(record);
       return left;
     });
     if (failed.length) {
@@ -3004,6 +3575,129 @@ export class ForumIntake {
     }
   }
 
+  // --- Closing the loop ---------------------------------------------------------
+
+  /**
+   * The scheduled sweep: tell liaisons about fixes that shipped, then archive
+   * quiet, finished threads. Does nothing while the kill switch is not running.
+   */
+  async sweep(): Promise<SweepReport> {
+    const report: SweepReport = { released: 0, archived: 0 };
+    if (this.outbox.blocked()) return report;
+    report.released = await this.announceReleases();
+    report.archived = await this.archiveQuietThreads();
+    if (report.released || report.archived) this.ctx.logger.info("Discord intake: sweep finished", { ...report });
+    return report;
+  }
+
+  /**
+   * Wake the liaison of every thread whose triage task gained a `released`
+   * label (set once the release is confirmed live) since it was last told.
+   * Only a version-shaped label counts: Fixed is never posted on a guess.
+   */
+  private async announceReleases(): Promise<number> {
+    let woken = 0;
+    for await (const triage of this.issuesByOrigin(this.triageOriginKind)) {
+      const label = (triage as Issue & { kvLabels?: Record<string, string> }).kvLabels?.[RELEASE_LABEL]?.trim();
+      if (!label || !triage.originId) continue;
+      const record = await this.threadRecord(triage.originId);
+      if (!record?.issueId || record.state !== "filed" || !record.triage?.some((t) => t.issueId === triage.id)) continue;
+      const forum = this.settings.forums.get(record.forumId);
+      if (!forum || forum.publicReplyMode === "off" || !forum.liaisonAgent) continue;
+
+      if (!isReleaseVersion(label)) {
+        if (record.releaseRefused === label) continue;
+        record.releaseRefused = label;
+        await this.saveRecord(record);
+        await this.note(
+          triage.id,
+          `The \`${RELEASE_LABEL}\` label isn't ${RELEASE_VERSION_HINT}, so the community liaison was not told. Set it to the version the fix shipped in.`,
+        );
+        continue;
+      }
+      if (record.release?.version === label) continue;
+      // Kept before the wake: a crash in between can miss one wake, never repeat it.
+      record.release = { version: label, triageIssueId: triage.id, at: new Date(this.now()).toISOString() };
+      record.releaseRefused = null;
+      await this.saveRecord(record);
+      await this.note(
+        record.issueId,
+        [
+          `The fix shipped: ${taskLink(triage.identifier ?? null)} is labelled released in version **${label}**.`,
+          `Tell the reporter with \`discord_intake_reply\`: kind \`status\`, slots \`{"status": "fixed", "version": "${label}"}\`. That also sets the thread's Fixed tag.`,
+        ].join(" "),
+      );
+      await this.wakeIssue(record.issueId, `discord-intake-released:${triage.id}:${label}`);
+      woken += 1;
+    }
+    return woken;
+  }
+
+  /**
+   * Archive (never lock) intake threads tagged Fixed, Won't do or Duplicate
+   * with no message for `archiveAfterDays`. Reads the guild's active threads,
+   * so a thread someone already archived is left alone.
+   */
+  private async archiveQuietThreads(): Promise<number> {
+    const days = this.settings.archiveAfterDays;
+    if (days <= 0 || !this.guildId) return 0;
+    const active = await this.discord<{ threads?: DiscordActiveThread[] }>("GET", `/guilds/${this.guildId}/threads/active`);
+    if (!active.ok) {
+      this.ctx.logger.warn("Discord intake: could not list the server's active threads, so none were archived", {
+        status: active.status,
+      });
+      return 0;
+    }
+    const cutoff = this.now() - days * DAY_MS;
+    let archived = 0;
+    for (const thread of active.data?.threads ?? []) {
+      if (!thread.parent_id || !this.settings.forums.has(thread.parent_id)) continue;
+      // Only a provably quiet thread is archived; an unreadable ID counts as recent.
+      if (!(snowflakeTime(thread.last_message_id ?? thread.id) <= cutoff)) continue;
+      const record = await this.threadRecord(thread.id);
+      if (!record?.issueId || record.state !== "filed") continue;
+      const tag = await this.finishedTag(record.forumId, thread.applied_tags ?? []);
+      if (!tag) continue;
+      const done = await this.outbox.archive({
+        channelId: thread.id,
+        kind: "archive",
+        issueId: record.issueId,
+        threadId: thread.id,
+      });
+      if (!done.ok) {
+        this.ctx.logger.warn("Discord intake: could not archive a quiet thread", { threadId: thread.id, reason: done.reason });
+        // Stopped mid-sweep: the rest would be refused too.
+        if (this.outbox.blocked()) break;
+        continue;
+      }
+      record.archivedAt = new Date(this.now()).toISOString();
+      await this.saveRecord(record);
+      await this.note(
+        record.issueId,
+        `The bot archived the [Discord thread](${threadUrl(record.guildId, record.threadId)}), tagged **${escapeMarkdown(tag)}**, after ${days} ${days === 1 ? "day" : "days"} without a message. Anyone can still reply there, which reopens it.`,
+      );
+      archived += 1;
+    }
+    return archived;
+  }
+
+  /** The thread's tag that marks it finished, if any. */
+  private async finishedTag(forumId: string, appliedTags: readonly string[]): Promise<string | null> {
+    if (!appliedTags.length) return null;
+    const tags = await this.forumTagList(forumId);
+    const tag = tags?.find((t) => appliedTags.includes(t.id) && FINISHED_TAGS.has(t.name.toLowerCase()));
+    return tag?.name ?? null;
+  }
+
+  /** Every task filed under `originKind`, a page at a time. */
+  private async *issuesByOrigin(originKind: `plugin:${string}`): AsyncGenerator<Issue> {
+    for (let offset = 0; ; offset += LIST_PAGE) {
+      const page = await this.ctx.issues.list({ companyId: this.companyId, originKind, limit: LIST_PAGE, offset });
+      yield* page;
+      if (page.length < LIST_PAGE) return;
+    }
+  }
+
   // --- Tags ---------------------------------------------------------------------
 
   /** Swap the thread's intake tag for `tag`. Every other tag on the thread (the reporter's) stays. */
@@ -3258,6 +3952,13 @@ export class ForumIntake {
   }
 }
 
+/** A slot the agent passed, untrusted: only a string counts. */
+function slotValue(slots: unknown, name: string): string | null {
+  if (!slots || typeof slots !== "object" || !Object.hasOwn(slots, name)) return null;
+  const value = (slots as Record<string, unknown>)[name];
+  return typeof value === "string" ? value : null;
+}
+
 function emptyTranscript(threadId: string): Transcript {
   return { threadId, title: "", entries: [], nextNo: 1 };
 }
@@ -3319,6 +4020,7 @@ function triageDescription(input: {
     "Public reason: <one or two sentences the community can read>",
     "",
     "For Duplicate, name the other report's Discord intake task (its community thread task, not a triage or engineering task). Never put task IDs, links or internal details in the public reason.",
+    `Once the fix is confirmed live, set the key-value label \`${RELEASE_LABEL}\` on this task to the version it shipped in (for example \`${RELEASE_LABEL}: 1.4.2\`). The plugin then wakes the liaison to tell the reporter. Never set it before the release is live.`,
   );
   return lines.join("\n");
 }
@@ -3362,16 +4064,9 @@ export interface CatchUpSummary {
   failed: number;
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 export const CATCH_UP_LIMITS: CatchUpLimits = { maxThreads: 50, maxMessagesPerThread: 200, maxPostAgeMs: 7 * DAY_MS };
 /** Discord's largest page of messages. */
 const CATCH_UP_PAGE = 100;
-const DISCORD_EPOCH_MS = 1_420_070_400_000n;
-
-/** When Discord made the object with this snowflake id (epoch ms). */
-function snowflakeTime(id: string): number {
-  return Number((BigInt(id) >> 22n) + DISCORD_EPOCH_MS);
-}
 
 /**
  * The per-person post and reply limits for the catch-up, counted by when

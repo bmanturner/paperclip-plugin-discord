@@ -128,12 +128,24 @@ const STATUS_TEXT: Record<string, string> = {
   fixed: "This is fixed and live now. If you still see it after refreshing the page or restarting the app, reply here.",
 };
 
+/**
+ * A release version: two or three numbers joined by dots, with an optional
+ * build suffix (1.4.2, 1.0.23+20, 1.4.2-rc.1). Four numbers are refused: they
+ * read as an IP address, which outbound safety would block.
+ */
+const RELEASE_VERSION = /^\d{1,4}(?:\.\d{1,4}){1,2}(?:[+-][0-9A-Za-z]{1,16}(?:\.[0-9A-Za-z]{1,16}){0,3})?$/;
+export const RELEASE_VERSION_HINT = "a version number such as 1.4.2 (digits and dots, with an optional build suffix such as 1.4.2+45)";
+
+export function isReleaseVersion(value: unknown): value is string {
+  return typeof value === "string" && RELEASE_VERSION.test(value);
+}
+
 /** Slot names each kind accepts; anything else is refused. */
 const SLOTS: Record<SlottedKind, readonly string[]> = {
   welcome: [],
   logged: [],
   missing_details: ["fields"],
-  status: ["status"],
+  status: ["status", "version"],
   duplicate: ["duplicateOf"],
   safety: ["message"],
 };
@@ -200,7 +212,12 @@ function render(kind: SlottedKind, slots: Record<string, unknown>, ctx: Template
     }
     case "status": {
       const status = pickKey(STATUS_VALUES, requireSlot(slots, "status", `one of: ${listKeys(STATUS_VALUES)}`), "status");
-      return STATUS_TEXT[status];
+      if (!isGiven(slots, "version")) return STATUS_TEXT[status];
+      if (status !== "fixed") throw new SlotError(`The "version" slot only goes with status fixed.`);
+      const version = typeof slots.version === "string" ? slots.version.trim() : slots.version;
+      if (!isReleaseVersion(version)) throw new SlotError(`The "version" slot must be ${RELEASE_VERSION_HINT}.`);
+      // The fixed status naming its release (FOG-170, Brendan's wording).
+      return `This is fixed in version ${version}, live now. If you still see it after refreshing the page or restarting the app, reply here.`;
     }
     case "duplicate": {
       const ref = requireSlot(slots, "duplicateOf", "the thread or issue this duplicates");
@@ -221,8 +238,9 @@ function render(kind: SlottedKind, slots: Record<string, unknown>, ctx: Template
  * - unknown slot names → refuse; every value must be from the fixed lists above (exact key match);
  * - free text anywhere → refuse (a string that is not a listed key is free text);
  * - welcome, logged: no slots; missing_details: required `fields` (1-3 distinct keys of MISSING_FIELDS);
- *   status: required `status` (key of STATUS_VALUES); duplicate: required `duplicateOf` (a string the
- *   plugin already resolved: refuse if ctx.duplicateUrl is empty); safety: required `message` (key of SAFETY_MESSAGES).
+ *   status: required `status` (key of STATUS_VALUES), optional `version` with fixed only (isReleaseVersion);
+ *   duplicate: required `duplicateOf` (a string the plugin already resolved: refuse if ctx.duplicateUrl
+ *   is empty); safety: required `message` (key of SAFETY_MESSAGES).
  * Reasons list the allowed values so the agent can retry.
  */
 export function renderTemplate(kind: SlottedKind, slots: unknown, ctx: TemplateContext): RenderResult {
@@ -260,7 +278,7 @@ export function describeTemplates(): string {
     `missing_details: asks for details. Required fields: a list of 1 to ${MAX_FIELDS} different values from ${listKeys(MISSING_FIELDS).replaceAll(", ", " | ")}.`,
     `status: posts a status update. Required status, one of: ${Object.entries(STATUS_VALUES)
       .map(([key, meaning]) => `${key} (${meaning})`)
-      .join("; ")}. "Won't do" is not a status: use wont_do.`,
+      .join("; ")}. "Won't do" is not a status: use wont_do. fixed takes an optional version, the release the fix shipped in: ${RELEASE_VERSION_HINT}. Posting fixed also sets the thread's Fixed tag.`,
     "duplicate: points to the existing thread. Required duplicateOf: the open intake task this duplicates (e.g. one under Possible duplicates on the task, if it really is the same issue); the plugin turns it into the link, sets the Duplicate tag unless you pass another tag, and links the two tasks.",
     `safety: the fixed safety message; never write your own. Required message: self_harm | threat (threats of violence or child safety).`,
   ].join("\n");

@@ -10,6 +10,7 @@
  */
 import { randomBytes } from "node:crypto";
 import type { ReplyKind } from "./community-templates.js";
+import { POST_STATUSES, type PostStatus } from "./post-status.js";
 
 export type DraftStatus = "pending" | "sent" | "rejected";
 
@@ -27,6 +28,8 @@ export interface IntakeDraft {
   /** textHash of `text` (or of the tag for a tag-only draft). */
   hash: string;
   tag: string | null;
+  /** The status reaction the reply moves its post to on send. Absent on drafts saved before status reactions. */
+  replyStatus?: PostStatus | null;
   /** For a `duplicate` reply: the intake task it points to, linked when the draft is sent. */
   duplicateOf?: { issueId: string; identifier: string | null; threadId: string } | null;
   status: DraftStatus;
@@ -78,6 +81,10 @@ function header(draft: IntakeDraft, threadLink: string): string[] {
   const what = draft.action === "correct" ? `Correction of bot post #${draft.targetNo}` : "Draft reply";
   const lines = [`**${what}** (${draft.kind}) for a Discord thread: ${threadLink}`];
   if (draft.tag) lines.push(`Tag set on send: ${draft.tag}`);
+  if (draft.replyStatus) {
+    const status = POST_STATUSES[draft.replyStatus];
+    lines.push(`Status reaction on send: ${status.emoji} ${status.label}`);
+  }
   return lines;
 }
 
