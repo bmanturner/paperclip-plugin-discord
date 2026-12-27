@@ -21,7 +21,11 @@ export const INTAKE_REPLY_TOOL = {
         enum: [...REPLY_KINDS],
         description: "What the reply is. Required for post and correct.",
       },
-      text: { type: "string", description: "Free text, for kinds without a template or outside templates mode" },
+      text: {
+        type: "string",
+        description:
+          "Free text, for kinds without a template or outside templates mode. Leave it out for welcome and logged to post their fixed template.",
+      },
       slots: {
         type: "object",
         description: "Fixed slots for missing_details, status, duplicate and safety (welcome and logged take none)",
