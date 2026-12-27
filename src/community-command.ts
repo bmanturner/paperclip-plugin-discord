@@ -5,7 +5,7 @@
  *   are paused, which cancels their in-flight runs.
  * - resume: sending is back on. Paused agents stay paused until a person
  *   resumes them in Paperclip.
- * - status: whether the bot is running.
+ * - status: whether the bot is running, and any setup problems found when it started.
  * - forget: a deletion request. Purges everything stored from one Discord user
  *   and reports what a read-back found.
  * - release: a privately routed thread was a false alarm; file it normally.
@@ -95,9 +95,15 @@ export async function handleCommunityCommand(deps: CommunityCommandDeps, interac
       const change = deps.killSwitch.lastChange;
       const state = deps.killSwitch.current;
       const since = change ? ` Last changed ${change.at} by Discord user ID ${change.by}.` : "";
-      if (state === "running") return reply(`The community bot is running.${since}`);
-      if (state === "stopped") return reply(`The community bot is stopped: nothing reaches Discord.${since}`);
-      return reply("The community bot could not read its saved state, so it stays silent. /community resume starts it.");
+      const problems = deps.intake?.setupProblems ?? [];
+      const setup = problems.length
+        ? `\nSetup problems found when the bot started:\n${problems.map((problem) => `- ${problem}`).join("\n")}`
+        : "";
+      if (state === "running") return reply(`The community bot is running.${since}${setup}`);
+      if (state === "stopped") return reply(`The community bot is stopped: nothing reaches Discord.${since}${setup}`);
+      return reply(
+        `The community bot could not read its saved state, so it stays silent. /community resume starts it.${setup}`,
+      );
     }
     case "forget": {
       const target = option("user");

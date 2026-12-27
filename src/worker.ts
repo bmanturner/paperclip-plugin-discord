@@ -1722,6 +1722,7 @@ async function bootstrapRuntime(
   if (runtimeHealth.status !== "ok") {
     setRuntimeHealth({ status: "ok" });
   }
+  if (rt.intake) await reportIntakeSetup(ctx, rt.intake, companyId);
 
   await startVoiceIfConfigured(ctx, rt, voiceEnv);
   // The reset above cleared health wholesale. Voice's own notes are not the
@@ -1811,6 +1812,22 @@ async function resolveVoiceTextChannelId(
 const VOICE_UNAVAILABLE_ISSUE = "discord-voice-unavailable";
 /** Health issue code for voice that runs but has nowhere to send what it hears. */
 const VOICE_DISPLAY_ONLY_ISSUE = "discord-voice-display-only";
+
+/**
+ * Check the forum intake's setup and report each problem in the log and in
+ * plugin health. Every one would otherwise show up only as a post that went
+ * nowhere. /community status repeats them.
+ */
+async function reportIntakeSetup(ctx: PluginContext, intake: ForumIntake, companyId: string): Promise<void> {
+  const problems = await intake.checkSetup();
+  if (!problems.length) {
+    ctx.logger.info("Discord forum intake: the forums, channels and agents in its settings all check out", { companyId });
+    return;
+  }
+  for (const problem of problems) ctx.logger.error(`Discord forum intake: ${problem}`, { companyId });
+  const pluginId = activeProfile === "community" ? COMMUNITY_PLUGIN_ID : PLUGIN_ID;
+  degradeHealth(`[${pluginId}] forum intake: ${problems.join(" ")}`, "discord-intake-setup", { companyId, problems });
+}
 
 /**
  * Recompute plugin health from the session's two voice concerns.
