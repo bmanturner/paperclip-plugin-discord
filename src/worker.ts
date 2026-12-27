@@ -46,7 +46,13 @@ import {
   isCommunityCommand,
   type CommunityInteraction,
 } from "./community-command.js";
-import { INTAKE_ESCALATE_TOOL, INTAKE_REPLY_TOOL, INTAKE_SWEEP_JOB, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
+import {
+  INTAKE_ESCALATE_TOOL,
+  INTAKE_REPLY_TOOL,
+  INTAKE_SWEEP_JOB,
+  INTAKE_TRIAGE_TOOL,
+  INTAKE_VIEW_ATTACHMENT_TOOL,
+} from "./intake-tools.js";
 import { withExactState } from "./plugin-state.js";
 import { hostAccess, withHostAccess } from "./host-access.js";
 import { KillSwitch } from "./kill-switch.js";
@@ -62,7 +68,6 @@ import {
 import { AsyncResource } from "node:async_hooks";
 import { applyProfileConfig, restrictRegistrations, type PluginProfile } from "./profile.js";
 import { DiscordAdapter } from "./adapter.js";
-import { processMediaMessage, type MediaAttachment } from "./media-pipeline.js";
 import { registerCommand, parseCommandMessage, executeCommand, listCommands } from "./custom-commands.js";
 import { registerWatch, checkWatches } from "./proactive-suggestions.js";
 import {
@@ -118,8 +123,6 @@ type DiscordConfig = {
   enableEscalations: boolean;
   escalationTimeoutMinutes: number;
   maxAgentsPerThread: number;
-  enableMediaPipeline: boolean;
-  mediaChannelIds: string[];
   enableCustomCommands: boolean;
   enableProactiveSuggestions: boolean;
   proactiveScanIntervalMinutes: number;
@@ -2331,7 +2334,6 @@ function gatewayNeedsMessages(config: DiscordConfig, intake: IntakeSettings | nu
   return (
     intake !== null ||
     config.enableInbound !== false ||
-    config.enableMediaPipeline === true ||
     config.enableCustomCommands === true ||
     config.enableProactiveSuggestions === true ||
     config.enableIntelligence === true
@@ -3170,6 +3172,7 @@ const plugin = definePlugin({
         surface: p.surface,
         severity: p.severity,
         details: p.details,
+        screenshots: p.screenshots,
         quote: p.quote,
       });
     });
@@ -3184,6 +3187,22 @@ const plugin = definePlugin({
         agentId: runCtx.agentId,
         task: typeof p.task === "string" ? p.task : "",
         reason: p.reason,
+      });
+    });
+
+    const { name: viewToolName, ...viewTool } = INTAKE_VIEW_ATTACHMENT_TOOL;
+    ctx.tools.register(viewToolName, viewTool, async (params, runCtx) => {
+      const rt = await ensureRuntime(ctx, runCtx.companyId);
+      if (!rt) return { error: RUNTIME_NOT_READY_MESSAGE };
+      if (!rt.intake) return { error: "Forum intake is off in this plugin configuration." };
+      const p = params as Record<string, unknown>;
+      return rt.intake.viewAttachment({
+        agentId: runCtx.agentId,
+        runId: runCtx.runId,
+        task: typeof p.task === "string" ? p.task : "",
+        message: p.message,
+        attachment: p.attachment,
+        key: p.key,
       });
     });
 

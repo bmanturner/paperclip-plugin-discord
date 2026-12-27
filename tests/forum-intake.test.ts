@@ -657,10 +657,11 @@ describe("filing a forum post", () => {
     expect(rig.discord.posts).toEqual([]);
   });
 
-  it("assigns the liaison when public replies are on, and labels feature requests", async () => {
+  it("assigns the liaison when public replies are on, with no project so the host makes no workspace, and labels feature requests", async () => {
     const rig = setup(modeConfig("draft"));
     await post(rig, THREAD, { forum: FEATURE_FORUM });
     expect(rig.issues[0]!.assigneeAgentId).toBe(LIAISON);
+    expect(rig.issues[0]).not.toHaveProperty("projectId");
     expect(rig.issues[0]!.title).toBe("Community feature request: Crash on settings");
     expect(rig.issues[0]!.description).toContain("with its triage form");
   });
@@ -1334,7 +1335,7 @@ describe("liaison replies by mode", () => {
   });
 
   it("welcome and logged with no text or slots use their fixed template in draft and live modes", async () => {
-    const welcomeText = "Thanks for the report. I'm getting it ready for the team and may ask a couple of quick questions first.";
+    const welcomeText = "Thanks for the report. It's going to the team now.";
     const drafted = setup(modeConfig("draft"));
     await post(drafted);
     expect(((await reply(drafted, { kind: "welcome" })) as Json).content).toMatch(/Queued for approval/);
@@ -1355,7 +1356,7 @@ describe("liaison replies by mode", () => {
     expect((welcome as Json).content).toMatch(/Posted/);
     const [sent] = rig.discord.postsIn(THREAD);
     expect(sent!.body.content).toBe(
-      `${DISCLOSURE}\nThanks for the report. I'm getting it ready for the team and may ask a couple of quick questions first.`,
+      `${DISCLOSURE}\nThanks for the report. It's going to the team now.`,
     );
 
     const freeText = await reply(rig, { kind: "logged", text: "Logged it for you, promise a fix tomorrow" });
@@ -1663,6 +1664,102 @@ describe("possible duplicates", () => {
     expect(record(rig, THREAD_B).duplicateOf).toEqual({ issueId: "issue-1", identifier: "FOG-1" });
   });
 
+  describe("earlier reports", () => {
+    const DESCRIPTIONS = { title: "Weird symbols on machines", content: "The Attack from Mars description is full of ?? marks." };
+    const TM = { title: "™ shows as ?? in machine descriptions", content: "Saw it on the Medieval Madness page too." };
+    const SUMMARY = "Trademark symbols show as ?? in machine descriptions";
+    const section = (rig: Rig, identifier: string) =>
+      /\*\*Earlier reports the team has seen\*\*[\s\S]*?(?=\n\n|$)/.exec(description(rig, identifier))?.[0] ?? null;
+
+    /** A post filed and triaged, its intake task closed; returns the triage task. THREAD by default: FOG-1, triage FOG-2. */
+    async function triagedReport(rig: Rig, threadId = THREAD, n = 1, summary = SUMMARY): Promise<Json> {
+      await post(rig, threadId, { ...DESCRIPTIONS, author: member(n) });
+      const intake = rig.issues.at(-1)!;
+      await rig.intake.fileTriage({ agentId: LIAISON, task: intake.identifier, summary });
+      intake.status = "done";
+      return rig.issues.at(-1)!;
+    }
+    /** Change a stored thread record, then start the plugin afresh so it reads the record back. */
+    function setRecord(rig: Rig, threadId: string, patch: Json): void {
+      rig.state.set(`company:${COMPANY}:intake_thread_${threadId}`, { ...record(rig, threadId), ...patch });
+      rig.intake = makeIntake(rig.host, modeConfig("live"));
+    }
+
+    it("lists a fixed triage task the new title matches, with the team's verdict, release and status, and no task IDs", async () => {
+      const rig = setup(modeConfig("live"));
+      const triage = await triagedReport(rig);
+      rig.commentAs(triage.id, "Looks like the IPDB import.", { agentId: ENGINEER }, "2026-12-02T00:00:00.000Z");
+      rig.commentAs(triage.id, "Verdict: Fixed\nPublic reason: Machine descriptions show their symbols again.", { agentId: SKILLSHOT }, "2026-12-03T00:00:00.000Z");
+      triage.status = "done";
+      triage.kvLabels = { released: "1.4.2" };
+      rig.ctx.issues.listComments.mockClear();
+
+      await post(rig, THREAD_B, { ...TM, author: member(2) });
+      const listed = section(rig, "FOG-3")!;
+      expect(listed).toContain(
+        `- Bug: ${SUMMARY}. Team verdict: Fixed, released in 1.4.2. Public reason: "Machine descriptions show their symbols again.". Status: done. [Discord thread](https://discord.com/channels/${GUILD}/${THREAD}) (score 0.67)`,
+      );
+      expect(listed).not.toMatch(/FOG-\d|IPDB/);
+      expect(description(rig, "FOG-3")).not.toContain("Possible duplicates");
+      expect(rig.ctx.issues.listComments).toHaveBeenCalledTimes(1);
+      expect(rig.paperclipText()).not.toMatch(/Medieval Madness|Attack from Mars/);
+    });
+
+    it("names only the verdict word and drops a public reason that could not be posted", async () => {
+      const rig = setup(modeConfig("live"));
+      const triage = await triagedReport(rig);
+      rig.commentAs(triage.id, "Verdict: Duplicate of FOG-9\nPublic reason: Same as FOG-9.", { agentId: SKILLSHOT }, "2026-12-03T00:00:00.000Z");
+
+      await post(rig, THREAD_B, { ...TM, author: member(2) });
+      const listed = section(rig, "FOG-3")!;
+      expect(listed).toContain(`- Bug: ${SUMMARY}. Team verdict: Duplicate. Status: todo.`);
+      expect(listed).not.toMatch(/FOG-\d|Public reason/);
+    });
+
+    it("leaves out triage tasks not updated in the window", async () => {
+      const rig = setup(modeConfig("live"));
+      const triage = await triagedReport(rig);
+      triage.updatedAt = new Date(Date.now() - 91 * 24 * 60 * 60 * 1000).toISOString();
+      await post(rig, THREAD_B, { ...TM, author: member(2) });
+      expect(section(rig, "FOG-3")).toBeNull();
+    });
+
+    it("shows the summary the liaison filed, never a retitled task's title, and hides an older title that can't be posted", async () => {
+      const rig = setup(modeConfig("live"));
+      const triage = await triagedReport(rig);
+      triage.title = `Bug: ${SUMMARY} (IPDB dump 404, FOG-173)`;
+      await post(rig, THREAD_B, { ...TM, author: member(2) });
+      expect(section(rig, "FOG-3")).toContain(`- Bug: ${SUMMARY}. No verdict yet. Status: todo.`);
+      expect(section(rig, "FOG-3")).not.toMatch(/IPDB|FOG-\d/);
+
+      // A task filed before the summary was stored: its title is shown only when it could be posted.
+      setRecord(rig, THREAD, { triage: record(rig).triage.map(({ summary: _, ...link }: Json) => link) });
+      await post(rig, THREAD_C, { ...TM, author: member(3) });
+      const listed = section(rig, rig.issues.at(-1)!.identifier)!;
+      expect(listed).toContain("- Bug (summary not shown). No verdict yet. Status: todo.");
+      expect(listed).not.toMatch(/IPDB|FOG-\d/);
+    });
+
+    it("keeps the best three after leaving out escalated, paused and deleted threads, and tasks handed to a person", async () => {
+      const rig = setup(modeConfig("live"));
+      await triagedReport(rig, THREAD, 1);
+      await triagedReport(rig, THREAD_B, 2);
+      await triagedReport(rig, THREAD_C, 3);
+      const personal = await triagedReport(rig, THREAD_D, 4);
+      await triagedReport(rig, THREAD_E, 5, "Odd ?? symbols in machine description text");
+      setRecord(rig, THREAD, { escalated: { at: "2026-12-01T00:00:00.000Z", reason: "security" } });
+      setRecord(rig, THREAD_B, { state: "paused" });
+      await rig.intake.handleThreadDelete({ id: THREAD_C, guild_id: GUILD });
+      personal.assigneeUserId = "user-1";
+
+      await post(rig, THREAD_F, { ...TM, author: member(6) });
+      const listed = section(rig, rig.issues.at(-1)!.identifier)!;
+      expect(listed.split("\n").filter((line) => line.startsWith("- "))).toEqual([
+        `- Bug: Odd ?? symbols in machine description text. No verdict yet. Status: todo. [Discord thread](https://discord.com/channels/${GUILD}/${THREAD_E}) (score 0.44)`,
+      ]);
+    });
+  });
+
   it("files the post without suggestions when the open tasks can't be read", async () => {
     const rig = setup(modeConfig("live"));
     await post(rig, THREAD, { ...CRASH, author: member(1) });
@@ -1806,6 +1903,7 @@ describe("sensitive content", () => {
     expect(rig.issues).toHaveLength(1);
     const stub = rig.issues[0]!;
     expect(stub.originKind).toBe(PRIVATE_ORIGIN);
+    expect(stub).not.toHaveProperty("projectId");
     // Assigned to the owner and woken, so someone in Paperclip is told; it holds no content.
     expect(stub.assigneeAgentId).toBe(SKILLSHOT);
     expect(rig.paperclipText()).not.toMatch(/want to die|app is broken|nothing works/);
@@ -2031,8 +2129,15 @@ describe("triage form", () => {
       details: { appVersion: "1.4.2" },
     })) as Json;
     expect(result.content).toBe("Filed the triage task FOG-2.");
+    expect(rig.issues[0]).not.toHaveProperty("projectId");
     const triage = rig.issues[1]!;
-    expect(triage).toMatchObject({ parentId: "issue-1", assigneeAgentId: SKILLSHOT, originKind: TRIAGE_ORIGIN, title: "Bug: Settings screen crashes on open" });
+    expect(triage).toMatchObject({
+      parentId: "issue-1",
+      assigneeAgentId: SKILLSHOT,
+      originKind: TRIAGE_ORIGIN,
+      projectId: PROJECT,
+      title: "Bug: Settings screen crashes on open",
+    });
     expect(triage.description).toContain("**Attachments:** 2 in the thread");
     expect(triage.description).toContain("- **App version:** 1.4.2");
     expect(triage.description).not.toContain("cdn.discordapp.com");
@@ -3042,6 +3147,124 @@ describe("relaying the team's verdict (FOG-179)", () => {
     const result = (await reply(rig, { kind: "status", slots: { status: "fix_coming" } })) as Json;
     expect(result.error).toBeDefined();
     expect(rig.discord.posts.length).toBe(before);
+  });
+});
+
+describe("the liaison's question budget (FOG-173)", () => {
+  const BRENDAN = "user-brendan";
+  const at = (minute: number) => Date.UTC(2026, 11, 27, 15, minute);
+  const question = { kind: "missing_details", text: "What went wrong when you opened it?" };
+
+  function clocked(config: Json) {
+    const clock = { now: at(0) };
+    return { rig: setup(config, { now: () => clock.now }), clock };
+  }
+  const posted = (rig: Rig) => rig.discord.postsIn(THREAD).length;
+  const fileTriage = (rig: Rig) => rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "Crash on settings" });
+  const ask = (rig: Rig, body: string, author: { agentId?: string; userId?: string }, minute: number) =>
+    rig.commentAs("issue-2", body, author, new Date(at(minute)).toISOString());
+
+  it("allows one question before triage is filed, then only file_triage, and none after filing without a team question", async () => {
+    const { rig } = clocked(modeConfig("live"));
+    await post(rig);
+    expect(((await reply(rig, question)) as Json).content).toMatch(/Posted/);
+    const sent = posted(rig);
+
+    const again = (await reply(rig, { ...question, text: "Which page was it on?" })) as Json;
+    expect(again.error).toMatch(/already asked the reporter.*call file_triage.*Nothing changed in Discord/);
+    expect(posted(rig)).toBe(sent);
+    // Correcting the question already asked is not a new one.
+    expect(((await reply(rig, { ...question, text: "What happened when you opened settings?", action: "correct", message: 2 })) as Json).content).toMatch(/Corrected/);
+
+    expect(((await fileTriage(rig)) as Json).content).toMatch(/Filed the triage task FOG-2/);
+    const unprompted = (await reply(rig, question)) as Json;
+    expect(unprompted.error).toMatch(/only the team asks the reporter for more.*Question for reporter:/);
+    expect(posted(rig)).toBe(sent);
+  });
+
+  it("after filing, asks once per newer team question, and only Skillshot's or intakeTeamUserIds' questions count", async () => {
+    const { rig, clock } = clocked(modeConfig("live", { intakeTeamUserIds: [BRENDAN] }));
+    await post(rig);
+    clock.now = at(5);
+    await reply(rig, question);
+    await fileTriage(rig);
+    rig.ctx.issues.requestWakeup.mockClear();
+
+    ask(rig, "Question for reporter: Which browser?", { agentId: ENGINEER }, 6);
+    ask(rig, "Question for reporter: Which device?", { userId: "someone-else" }, 7);
+    // Older than the question the liaison already sent.
+    ask(rig, "Question for reporter: Which machine was it?", { agentId: SKILLSHOT }, 4);
+    clock.now = at(10);
+    expect(((await reply(rig, question)) as Json).error).toMatch(/only the team asks/);
+
+    const skillshot = ask(rig, "Checked the data.\nQuestion for reporter: Which machine was it?", { agentId: SKILLSHOT }, 11);
+    expect(await rig.intake.handleTriageComment("issue-2", skillshot)).toBe(true);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledWith(
+      "issue-1",
+      COMPANY,
+      expect.objectContaining({ idempotencyKey: `discord-intake-question:${skillshot}` }),
+    );
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/The team posted a question for the reporter on \[FOG-2\].*read_triage/);
+    clock.now = at(12);
+    expect(((await reply(rig, { ...question, text: "Which machine was it on?" })) as Json).content).toMatch(/Posted/);
+    expect(((await reply(rig, question)) as Json).error).toMatch(/only the team asks/);
+
+    ask(rig, "Verdict: Triaged\nQuestion for reporter: Roughly when did it start?", { userId: BRENDAN }, 20);
+    clock.now = at(21);
+    expect(((await reply(rig, { ...question, text: "Roughly when did it start?" })) as Json).content).toMatch(/Posted/);
+    expect(record(rig).questions).toEqual({ beforeTriage: 1, lastAt: new Date(at(21)).toISOString() });
+  });
+
+  it("counts a drafted question when it is sent, not when it is drafted or rejected", async () => {
+    const { rig } = clocked(modeConfig("draft"));
+    await post(rig);
+    expect(((await reply(rig, question)) as Json).content).toMatch(/Queued for approval/);
+    await rejectLatestDraft(rig);
+    const retry = (await reply(rig, { ...question, text: "What happened when you opened settings?" })) as Json;
+    expect(retry.content).toMatch(/Queued for approval/);
+    await click(rig, buttonIds(rig.discord.postsIn(STAFF).at(-1)!.body).Send!);
+    expect(posted(rig)).toBe(1);
+    expect(((await reply(rig, question)) as Json).error).toMatch(/already asked the reporter/);
+  });
+
+  it("dates an approved question from its draft, so a team question written while it waited can still be asked", async () => {
+    const { rig, clock } = clocked(modeConfig("draft"));
+    await post(rig);
+    await fileTriage(rig);
+    ask(rig, "Question for reporter: Which machine was it?", { agentId: SKILLSHOT }, 5);
+    clock.now = at(6);
+    expect(((await reply(rig, { ...question, text: "Which machine was it?" })) as Json).content).toMatch(/Queued for approval/);
+    ask(rig, "Question for reporter: Roughly when did it start?", { agentId: SKILLSHOT }, 8);
+    clock.now = at(10);
+    await click(rig, buttonIds(rig.discord.postsIn(STAFF).at(-1)!.body).Send!);
+    const drafted = new Date(at(6)).toISOString();
+    expect(record(rig).questions.lastAt).toBe(drafted);
+    // read_triage reads the same time from the thread document.
+    expect(rig.doc("issue-1")).toContain(`kind: missing_details · drafted ${drafted} · ${new Date(at(10)).toISOString()}`);
+    clock.now = at(11);
+    expect(((await reply(rig, { ...question, text: "Roughly when did it start?" })) as Json).content).toMatch(/Queued for approval/);
+  });
+
+  it("lets only one of two questions sent at once through", async () => {
+    const { rig } = clocked(modeConfig("live"));
+    await post(rig);
+    const results = (await Promise.all([reply(rig, question), reply(rig, { ...question, text: "What happened when you opened settings?" })])) as Json[];
+    expect(results.filter((r) => r.content).length).toBe(1);
+    expect(results.find((r) => r.error)!.error).toMatch(/already asked the reporter/);
+    expect(posted(rig)).toBe(1);
+  });
+
+  it("corrects only the newest question, before anyone replies, and never turns another post into one", async () => {
+    const { rig } = clocked(modeConfig("live"));
+    await post(rig);
+    await reply(rig, { kind: "welcome" });
+    await reply(rig, question);
+    const reword = (message: number) =>
+      reply(rig, { kind: "missing_details", text: "What happened when you opened settings?", action: "correct", message }) as Promise<Json>;
+    expect((await reword(2)).error).toMatch(/can only reword your newest question/);
+    expect((await reword(3)).content).toMatch(/Corrected/);
+    await say(rig, "It just closes.");
+    expect((await reword(3)).error).toMatch(/before anyone has replied to it/);
   });
 });
 

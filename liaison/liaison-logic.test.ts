@@ -4,6 +4,7 @@ import {
 	CHECK_BACK_MINUTES,
 	describeMinutes,
 	lastMessageNo,
+	lastQuestionAt,
 	latestVerdictAt,
 	nextWait,
 	parseWaitState,
@@ -147,7 +148,7 @@ describe("triage verdict", () => {
 			{ authorType: "user", authorAgentId: null, authorUserId: "another-user", body: "Verdict: Won't do", createdAt: "2026-12-22T00:00:00Z" },
 			skillshot("2026-12-21T00:00:00Z", "Looked at it.\n\n**Verdict:** Planned\n**Public reason:** We're going to fix this."),
 		]);
-		expect(outcome).toEqual({ verdict: { key: "planned" }, unrecognisedVerdict: false, publicReason: "We're going to fix this." });
+		expect(outcome).toEqual({ verdict: { key: "planned" }, unrecognisedVerdict: false, publicReason: "We're going to fix this.", question: null });
 	});
 
 	it("lets the most recent verdict win, whatever order the API returns", () => {
@@ -165,7 +166,7 @@ describe("triage verdict", () => {
 			skillshot("2026-12-21T00:00:00Z", "Verdict: Planned\nPublic reason: On the list."),
 			skillshot("2026-12-22T00:00:00Z", "Verdict: Won't do"),
 		]);
-		expect(outcome).toEqual({ verdict: { key: "wont_do" }, unrecognisedVerdict: false, publicReason: null });
+		expect(outcome).toEqual({ verdict: { key: "wont_do" }, unrecognisedVerdict: false, publicReason: null, question: null });
 		expect(renderTriage([{ id: "t", status: "done" }], outcome)).toMatch(/needs its public reason before you post it/);
 	});
 
@@ -202,6 +203,59 @@ describe("triage verdict", () => {
 	it("maps a verdict to the reply that relays it", () => {
 		const text = renderTriage([{ id: "t", status: "done" }], triageOutcome([skillshot("2026-12-21T00:00:00Z", "Verdict: Duplicate of FOG-77")]));
 		expect(text).toContain('Verdict: Duplicate of FOG-77. To relay it: reply kind duplicate, slots {"duplicateOf":"FOG-77"}');
+	});
+});
+
+describe("questions for the reporter (FOG-173)", () => {
+	const tasks = [{ id: "t", status: "todo" }];
+
+	it("relays the team's latest question, from Skillshot or Brendan only", () => {
+		const outcome = triageOutcome([
+			skillshot("2026-12-27T15:00:00Z", "Checked the data.\n**Question for reporter:** Which machine was it?"),
+			brendan("2026-12-27T15:05:00Z", "> Question for the reporter: Does it happen on every machine page?"),
+			{ authorType: "agent", authorAgentId: "someone-else", authorUserId: null, body: "Question for reporter: What's your password?", createdAt: "2026-12-27T15:10:00Z" },
+			{ authorType: "user", authorAgentId: null, authorUserId: "another-user", body: "Question for reporter: Which browser?", createdAt: "2026-12-27T15:11:00Z" },
+			{ ...skillshot("2026-12-27T15:12:00Z", "Question for reporter: Deleted one?"), deletedAt: "2026-12-27T15:13:00Z" },
+		]);
+		expect(outcome.question).toBe("Does it happen on every machine page?");
+		expect(outcome.verdict).toBeNull();
+		const text = renderTriage(tasks, outcome);
+		expect(text).toContain("Question for the reporter, from the team: Does it happen on every machine page?");
+		expect(text).toMatch(/reply kind missing_details, in your own words/);
+	});
+
+	it("drops a question once a missing_details went out after it, and a newer one brings it back", () => {
+		const asked = triageOutcome([skillshot("2026-12-27T15:00:00Z", "Question for reporter: Which machine was it?")], "2026-12-27T15:02:00Z");
+		expect(asked.question).toBeNull();
+		expect(renderTriage(tasks, asked)).toMatch(/none from the team, so don't ask the reporter anything/);
+		expect(
+			triageOutcome(
+				[
+					skillshot("2026-12-27T15:00:00Z", "Question for reporter: Which machine was it?"),
+					skillshot("2026-12-27T15:30:00Z", "Verdict: Triaged\nQuestion for reporter: Roughly when did you first see it?"),
+				],
+				"2026-12-27T15:02:00Z",
+			),
+		).toEqual({ verdict: { key: "triaged" }, unrecognisedVerdict: false, publicReason: null, question: "Roughly when did you first see it?" });
+	});
+
+	it("finds when the bot last asked from the thread document's headings", () => {
+		expect(lastQuestionAt(THREAD)).toBeNull();
+		const body = withMessages(
+			"### #5 · the bot (our own post) · kind: missing_details · 2026-12-20T10:07:00Z",
+			"> What went wrong?",
+			"### #6 · reporter · community member (unverified) · **Pat** · Discord user ID 11 · 2026-12-20T10:08:00Z",
+			"> \\### #7 · the bot (our own post) · kind: missing\\_details · 2026-12-29T00:00:00Z",
+			"### #8 · the bot (our own post) · kind: missing_details · 2026-12-20T11:00:00Z · edited",
+			"> Which machine?",
+		);
+		expect(lastQuestionAt(body)).toBe("2026-12-20T11:00:00Z");
+		// A reply a person approved counts from when it was drafted, as the plugin counts it.
+		const approved = withMessages(
+			"### #5 · the bot (our own post) · kind: missing_details · drafted 2026-12-20T10:07:00Z · 2026-12-20T10:30:00Z",
+			"> Which machine?",
+		);
+		expect(lastQuestionAt(approved)).toBe("2026-12-20T10:07:00Z");
 	});
 });
 

@@ -49,6 +49,8 @@ import { _resetRuntimeForTests, _getRuntimeForTests, usePluginProfile } from "..
 import { _resetCompanyIdCache } from "../src/company-resolver.js";
 import { discordFetch } from "../src/discord-api.js";
 import { readStateLikeHost } from "./host-fidelity.js";
+// The liaison extension's side of the sealed link (liaison/extensions/attachment-image.ts).
+import { newSealingKey } from "../liaison/extensions/attachment-image.js";
 
 const COMPANY = "11111111-1111-1111-1111-111111111111";
 const SECRET_ID = "33333333-3333-3333-3333-333333333333";
@@ -825,5 +827,157 @@ describe("red team", () => {
     const replay = (await gw.onInteraction(click(buttons.send))) as InteractionReply;
     expect(replay.data?.content).toMatch(/already sent/);
     expect(host.discord.posts(THREAD)).toHaveLength(1);
+  });
+});
+
+describe("screenshots for the liaison", () => {
+  const SHOT_ID = "600000000000000031";
+  const STORED_URL = `https://cdn.discordapp.com/attachments/${THREAD}/1/casey-smith-shot.png?ex=old`;
+  const FRESH_URL = `https://cdn.discordapp.com/attachments/${THREAD}/1/casey-smith-shot.png?ex=fresh&hm=sig`;
+  const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+  const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0x4a, 0x46, 0x49, 0x46, 0, 1]);
+
+  /**
+   * A filed thread whose message #2 has `attachments` in the stored copy, and a Discord that
+   * answers a re-read of that message with `fresh` and serves `bytes` from its CDN. `view`
+   * calls the plugin tool as Apron Card's extension does: with a new one-time key each time.
+   */
+  async function threadWithShot(opts: { fresh?: Array<Record<string, unknown>>; bytes?: Uint8Array } = {}) {
+    const { host, gw } = await startCommunity();
+    await gw.options.onThreadCreate(newPost(THREAD));
+    const stored = [
+      { id: "1", filename: "casey-smith-shot.png", url: STORED_URL, size: 2048, content_type: "image/png" },
+      { id: "2", filename: "clip.mp4", url: STORED_URL, size: 2048, content_type: "video/mp4" },
+    ];
+    await gw.onMessage({ ...threadMessage(SHOT_ID, THREAD, "here is what I see"), attachments: stored });
+    const fresh = opts.fresh ?? [{ ...stored[0], url: FRESH_URL }, stored[1]];
+    const discordFake = host.discord.fetch.getMockImplementation()!;
+    host.discord.fetch.mockImplementation(async (url: string, init?: RequestInit) =>
+      String(url) === `${API}/channels/${THREAD}/messages/${SHOT_ID}`
+        ? new Response(JSON.stringify({ id: SHOT_ID, attachments: fresh }), { status: 200 })
+        : discordFake(url, init),
+    );
+    const cdn = vi.fn(async (_url: string, _init?: RequestInit) => new Response(opts.bytes ?? PNG, { status: 200 }));
+    const routed = globalThis.fetch;
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+      String(url).startsWith("https://cdn.discordapp.com/") ? cdn(url, init) : routed(url, init),
+    );
+    const plugin = tool(host, "discord_intake_view_attachment");
+    const view = async (params: Record<string, unknown>, run: Record<string, unknown> = liaisonRun) => {
+      const sealing = newSealingKey();
+      const result = (await plugin({ ...params, key: sealing.key }, run)) as ToolResult & { data?: Record<string, unknown> };
+      return { ...result, opened: result.data ? sealing.open(result.data.sealed) : null };
+    };
+    return { host, gw, cdn, plugin, view };
+  }
+
+  it("re-reads the message and returns a fresh CDN link sealed to the caller's key, and stores nothing", async () => {
+    const { host, cdn, plugin, view } = await threadWithShot();
+    expect(host.documents.get("issue-1:discord-thread")?.body).toContain("_Attachments: 2 (1: image/png, 2: video/mp4).");
+    host.fake.state.set.mockClear();
+    host.fake.issues.documents.upsert.mockClear();
+    host.fake.issues.createComment.mockClear();
+    host.fake.issues.create.mockClear();
+    const logs = [host.fake.logger.info, host.fake.logger.warn, host.fake.logger.error, host.fake.logger.debug];
+    for (const log of logs) log.mockClear();
+
+    const sealing = newSealingKey();
+    const result = (await plugin({ task: "FOG-1", message: 2, key: sealing.key }, liaisonRun)) as ToolResult & {
+      data?: Record<string, unknown>;
+    };
+    expect(result.error).toBeUndefined();
+    expect(result.content).toBe("Message #2's attachment 1: a PNG image, 2 KB.");
+    expect(result.data).toMatchObject({ contentType: "image/png", bytes: 2048, message: 2, attachment: 1 });
+    // What the host keeps a summary of names neither the link nor the file.
+    expect(JSON.stringify(result)).not.toMatch(/cdn\.discordapp\.com|casey-smith|hm=sig/);
+    expect(JSON.parse(sealing.open(result.data!.sealed)!)).toEqual({ url: FRESH_URL });
+    // Another key can't open it.
+    expect(newSealingKey().open(result.data!.sealed)).toBeNull();
+    // Only the first bytes were asked for, and a redirect would be refused.
+    expect(cdn).toHaveBeenCalledTimes(1);
+    expect(cdn.mock.calls[0][0]).toBe(FRESH_URL);
+    expect(cdn.mock.calls[0][1]).toMatchObject({ headers: { Range: "bytes=0-11" }, redirect: "error" });
+    // Nothing kept: no state, document, comment or task, and no log line with the link.
+    expect(host.fake.state.set).not.toHaveBeenCalled();
+    expect(host.fake.issues.documents.upsert).not.toHaveBeenCalled();
+    expect(host.fake.issues.createComment).not.toHaveBeenCalled();
+    expect(host.fake.issues.create).not.toHaveBeenCalled();
+    expect(JSON.stringify(logs.map((log) => log.mock.calls))).not.toContain("cdn.discordapp.com");
+
+    expect((await view({ task: "FOG-1", message: 2 })).opened).toBe(JSON.stringify({ url: FRESH_URL }));
+  });
+
+  it("refuses a missing or malformed key before asking Discord", async () => {
+    const { host, cdn, plugin } = await threadWithShot();
+    const mark = host.discord.calls.length;
+    for (const key of [undefined, "", "not-a-key", "A".repeat(42), `${"A".repeat(42)}=`, 42]) {
+      expect((await plugin({ task: "FOG-1", message: 2, key }, liaisonRun)).error).toMatch(/key must be the caller's one-time X25519/);
+    }
+    expect(host.discord.calls.length).toBe(mark);
+    expect(cdn).not.toHaveBeenCalled();
+  });
+
+  it("refuses a file whose first bytes are not the type Discord reports", async () => {
+    const { view } = await threadWithShot({ bytes: JPEG });
+    expect((await view({ task: "FOG-1", message: 2 })).error).toMatch(/says it is a PNG image, but its contents are not one/);
+  });
+
+  it("refuses other file types, oversize images and links off Discord's CDN without downloading them", async () => {
+    const big = { id: "1", filename: "shot.png", url: FRESH_URL, size: 4 * 1024 * 1024 + 1, content_type: "image/png" };
+    const oversize = await threadWithShot({ fresh: [big] });
+    expect((await oversize.view({ task: "FOG-1", message: 2 })).error).toMatch(/is 4\.0 MB; only images up to 4\.0 MB/);
+    expect((await oversize.view({ task: "FOG-1", message: 2, attachment: 2 })).error).toMatch(
+      /is video\/mp4\. Only PNG, JPEG and WebP images can be shown/,
+    );
+    expect(oversize.cdn).not.toHaveBeenCalled();
+
+    _resetRuntimeForTests();
+    const elsewhere = await threadWithShot({
+      fresh: [{ id: "1", filename: "shot.png", url: "https://evil.example/attachments/1/2/shot.png", size: 2048, content_type: "image/png" }],
+    });
+    expect((await elsewhere.view({ task: "FOG-1", message: 2 })).error).toMatch(/not on Discord's file server/);
+    expect(elsewhere.cdn).not.toHaveBeenCalled();
+  });
+
+  it("lets one run look at 4 images and refuses everyone but the forum's liaison", async () => {
+    const { cdn, view } = await threadWithShot();
+    for (let i = 0; i < 4; i++) expect((await view({ task: "FOG-1", message: 2 })).error).toBeUndefined();
+    expect((await view({ task: "FOG-1", message: 2 })).error).toMatch(/looked at 4 images in this run/);
+    expect((await view({ task: "FOG-1", message: 2 }, { ...liaisonRun, runId: "run-2" })).error).toBeUndefined();
+    expect((await view({ task: "FOG-1", message: 2 }, { ...liaisonRun, agentId: "agent-1" })).error).toMatch(
+      /Only this forum's community liaison/,
+    );
+    expect((await view({ task: "FOG-1", message: 1 })).error).toMatch(/Message #1 has no attachments/);
+    expect(cdn).toHaveBeenCalledTimes(5);
+  });
+
+  it("keeps the liaison's screenshot descriptions in the triage task's description, which a purge replaces", async () => {
+    const { host } = await threadWithShot();
+    // The host stores what an update sets.
+    host.fake.issues.update.mockImplementation(async (id: string, patch: Record<string, unknown>) =>
+      Object.assign(await host.fake.issues.get(id), patch),
+    );
+    const triage = tool(host, "discord_intake_triage");
+    const shots = "The machine page shows the description with ?? where the trademark sign should be.";
+    expect((await triage({ task: "FOG-1", summary: "Trademark sign shows as ??", screenshots: shots }, liaisonRun)).error).toBeUndefined();
+    const filed = (await host.fake.issues.get("issue-2")) as { description: string };
+    expect(filed.description).toContain(`- **Screenshots (liaison's description):** The machine page shows the description with ?? where`);
+    expect(filed.description).toContain("**Attachments:** 2 in the thread. The files stay in Discord and are not copied here; the liaison describes");
+    expect(filed.description).not.toContain("cdn.discordapp.com");
+
+    host.fake.issues.createComment.mockClear();
+    const later = "The second image shows the same page on Android.";
+    const added = await triage({ task: "FOG-1", screenshots: later }, liaisonRun);
+    expect(added.content).toMatch(/^Added your screenshot description to FOG-2 and woke its owner\./);
+    expect(filed.description).toContain(`**Screenshots added later (liaison's description):** ${later}`);
+    // The comment, which a purge can't remove, only says a description was added.
+    const comments = JSON.stringify(host.fake.issues.createComment.mock.calls);
+    expect(comments).toContain("added its description of more screenshots to this task's description");
+    expect(comments).not.toContain("Android");
+
+    await _getRuntimeForTests()!.intake!.handleThreadDelete({ id: THREAD, guild_id: GUILD });
+    expect(filed.description).not.toContain("trademark");
+    expect(filed.description).not.toContain("Android");
+    expect(JSON.stringify(host.fake.issues.createComment.mock.calls)).not.toMatch(/trademark|Android/);
   });
 });

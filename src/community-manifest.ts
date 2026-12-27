@@ -10,7 +10,7 @@ import { COMMUNITY_REGISTRATIONS } from "./profile.js";
  * built from the same code with the `community` profile. It asks for only the
  * host capabilities forum intake needs, offers only the intake settings, and
  * declares no webhook, only the intake sweep job and only the liaison's reply,
- * triage and escalate tools.
+ * triage, escalate and view-attachment tools.
  */
 
 const CAPABILITIES: PaperclipPluginManifestV1["capabilities"] = [

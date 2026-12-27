@@ -2,7 +2,8 @@
  * The team's word on a community triage task, as the plugin reads it (FOG-179).
  *
  * The owner writes a "Verdict:" line and a "Public reason:" line in a comment on
- * the triage task (see the triage task description in forum-intake.ts). Only the
+ * the triage task (see the triage task description in forum-intake.ts), and may
+ * ask the reporter something with a "Question for reporter:" line. Only the
  * forum's owner agent and the Paperclip users in `intakeTeamUserIds` count: any
  * other comment is ignored. The liaison's read_triage tool applies the same rule
  * (liaison/extensions/liaison-logic.ts), so the reason it shows is the reason
@@ -45,15 +46,21 @@ function plainLine(line: string): string {
     .trim();
 }
 
-/** The comment's last non-empty "Verdict:" and "Public reason:" values. */
-export function commentFields(body: string | null | undefined): { verdict?: string; reason?: string } {
-  const fields: { verdict?: string; reason?: string } = {};
+/**
+ * The comment's last non-empty "Verdict:", "Public reason:" and "Question for
+ * reporter:" values. The question is what the team wants the liaison to ask in
+ * the thread (FOG-173).
+ */
+export function commentFields(body: string | null | undefined): { verdict?: string; reason?: string; question?: string } {
+  const fields: { verdict?: string; reason?: string; question?: string } = {};
   for (const raw of (body ?? "").split("\n")) {
     const line = plainLine(raw);
     const verdict = /^verdict:\s*(.*)$/i.exec(line);
     if (verdict && verdict[1]!.trim()) fields.verdict = verdict[1]!.trim();
     const reason = /^public reason:\s*(.*)$/i.exec(line);
     if (reason && reason[1]!.trim()) fields.reason = reason[1]!.trim();
+    const question = /^question for (?:the )?reporter:\s*(.*)$/i.exec(line);
+    if (question && question[1]!.trim()) fields.question = question[1]!.trim();
   }
   return fields;
 }
@@ -77,4 +84,15 @@ export function teamPublicReason(comments: readonly TriageComment[], team: TeamA
   const verdictAt = newestFirst.findIndex((fields) => fields.verdict !== undefined);
   const candidates = verdictAt === -1 ? newestFirst : newestFirst.slice(0, verdictAt + 1);
   return candidates.find((fields) => fields.reason !== undefined)?.reason ?? null;
+}
+
+/** When the team's newest "Question for reporter:" was written (ms), or null when there is none. */
+export function latestTeamQuestionAt(comments: readonly TriageComment[], team: TeamAuthors): number | null {
+  let newest: number | null = null;
+  for (const comment of comments) {
+    if (!isTeamComment(comment, team) || commentFields(comment.body).question === undefined) continue;
+    const at = timeOf(comment.createdAt);
+    if (newest === null || at > newest) newest = at;
+  }
+  return newest;
 }

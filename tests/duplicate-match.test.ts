@@ -36,4 +36,14 @@ describe("rankDuplicates", () => {
     expect(ranked[0]!.score).toBe(1);
     expect(duplicateScore(post, others[0]!.words)!).toBeLessThan(DUPLICATE_SCORE_THRESHOLD);
   });
+
+  it("scores a short summary on the post's title too, keeping the better score", () => {
+    const post = matchWords("™ shows as ?? in machine descriptions\nSaw it on Medieval Madness, Attack from Mars, Twilight Zone and Monster Bash.");
+    const title = matchWords("™ shows as ?? in machine descriptions");
+    const summary = matchWords("Trademark symbols show as ?? in machine descriptions");
+    expect(duplicateScore(post, summary)!).toBeLessThan(DUPLICATE_SCORE_THRESHOLD);
+    expect(rankDuplicates(post, [{ item: "report", words: summary }])).toEqual([]);
+    const ranked = rankDuplicates(post, [{ item: "report", words: summary, titleWords: summary }], title);
+    expect(ranked).toEqual([{ item: "report", score: expect.closeTo(0.67, 2) }]);
+  });
 });

@@ -36,12 +36,18 @@ export interface TranscriptEntry {
   /** The staff or bot name this author's names imitate, if any. */
   imitates: string | null;
   text: string;
-  /** Attachment media types only: the files stay in Discord, for people to open there. */
+  /** Attachment media types only, in Discord's order: the files stay in Discord. */
   attachments: string[];
   at: string;
   edited: boolean;
   /** The bot's reply kind, for its own posts. */
   kind?: ReplyKind | string;
+  /**
+   * For a bot post a person approved, when its draft was written. A question
+   * counts as asked from then (FOG-173), so a team question written while it
+   * waited still shows as unasked.
+   */
+  draftedAt?: string;
 }
 
 export interface Transcript {
@@ -84,14 +90,15 @@ export function roleLabel(entry: Pick<TranscriptEntry, "role">): string {
 
 function attachmentLine(entry: TranscriptEntry): string | null {
   if (!entry.attachments.length) return null;
-  const kinds = entry.attachments.map((type) => escapeMarkdown(type || "file")).join(", ");
-  return `_Attachments: ${entry.attachments.length} (${kinds}). For people only: open them in the Discord thread. They are not copied here, and agents must not try to open them._`;
+  const kinds = entry.attachments.map((type, i) => `${i + 1}: ${escapeMarkdown(type || "file")}`).join(", ");
+  return `_Attachments: ${entry.attachments.length} (${kinds}). The files stay in the Discord thread and are not copied here._`;
 }
 
 function entryHeading(entry: TranscriptEntry): string {
   const parts = [`#${entry.no}`, roleLabel(entry)];
   if (entry.role === "bot") {
     if (entry.kind) parts.push(`kind: ${entry.kind}`);
+    if (entry.draftedAt) parts.push(`drafted ${entry.draftedAt}`);
   } else {
     parts.push(`**${escapeMarkdown(entry.name)}**`);
     if (entry.authorId) parts.push(`Discord user ID ${entry.authorId}`);

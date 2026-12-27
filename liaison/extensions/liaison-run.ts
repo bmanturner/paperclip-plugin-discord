@@ -1,8 +1,10 @@
 // What Apron Card's three extension files share at run time: the run's own task (from the
 // environment Paperclip sets for the run, checked to be assigned to this agent), calls to
-// the community Discord plugin's tools, reading the thread document, and the "read up to"
-// cursor that stops wait_for_reply and finish_task from closing over unread or edited messages.
+// the community Discord plugin's tools, reading the thread document, the "read up to"
+// cursor that stops wait_for_reply and finish_task from closing over unread or edited messages,
+// and the screenshots view_attachment holds for this run.
 // The model never passes a task, URL or agent to anything here.
+import type { HeldImage } from "./attachment-image.js";
 import {
 	type ChildIssue,
 	classifyThreadDocument,
@@ -54,8 +56,18 @@ export async function ownTask(tool: string): Promise<{ run: Run; issue: Record<s
 	return { run: { taskId, agentId, runId, companyId, apiUrl, headers }, issue };
 }
 
-/** Calls one of the plugin's tools as this run, on this task. */
+/** Calls one of the plugin's tools as this run, on this task, and returns the tool's text for the model. */
 export async function callPlugin(run: Run, tool: string, parameters: Record<string, unknown>) {
+	const result = await pluginResult(run, tool, parameters);
+	return text(result.content, { data: result.data });
+}
+
+/** Calls one of the plugin's tools as this run, on this task. Throws with the plugin's refusal. */
+export async function pluginResult(
+	run: Run,
+	tool: string,
+	parameters: Record<string, unknown>,
+): Promise<{ content: string; data: unknown }> {
 	const res = await fetch(`${run.apiUrl}/api/plugins/tools/execute`, {
 		method: "POST",
 		headers: run.headers,
@@ -71,7 +83,30 @@ export async function callPlugin(run: Run, tool: string, parameters: Record<stri
 	};
 	if (!res.ok) throw new Error(body.error ?? `The Discord bot refused (HTTP ${res.status}).`);
 	if (body.result?.error) throw new Error(body.result.error);
-	return text(body.result?.content ?? "Done.", { data: body.result?.data ?? null });
+	return { content: body.result?.content ?? "Done.", data: body.result?.data ?? null };
+}
+
+// The screenshots view_attachment downloaded in this run, by the tool call that showed each,
+// for intake-tools.ts's `context` hook to add to the provider request. Process memory only, on
+// globalThis for the same reason as the cursor below, and keyed to the run so nothing carries
+// over. Never written to a tool result, a file or a log.
+const IMAGES = Symbol.for("flippd.community-liaison.held-images");
+const held = globalThis as { [IMAGES]?: { runId: string; images: Map<string, HeldImage> } };
+
+/** Keep an image for the rest of this run, shown with the result of tool call `toolCallId`. */
+export function holdImage(run: Run, toolCallId: string, image: HeldImage): void {
+	let store = held[IMAGES];
+	if (store?.runId !== run.runId) {
+		store = { runId: run.runId, images: new Map() };
+		held[IMAGES] = store;
+	}
+	store.images.set(toolCallId, image);
+}
+
+/** The images held for the run this process is doing. */
+export function heldImages(): ReadonlyMap<string, HeldImage> {
+	const store = held[IMAGES];
+	return store && store.runId === process.env.PAPERCLIP_RUN_ID ? store.images : new Map();
 }
 
 /** The thread document on this task, or `{ kind: "unreadable", status }` when Paperclip returned an error. */

@@ -78,8 +78,6 @@ function buildPluginContext(configOverrides: Record<string, unknown> = {}, state
     enableEscalations: false,
     escalationTimeoutMinutes: 30,
     maxAgentsPerThread: 5,
-    enableMediaPipeline: false,
-    mediaChannelIds: [],
     enableCustomCommands: false,
     enableProactiveSuggestions: false,
     proactiveScanIntervalMinutes: 15,

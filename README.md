@@ -3,7 +3,7 @@
 [![npm](https://img.shields.io/npm/v/paperclip-plugin-discord)](https://www.npmjs.com/package/paperclip-plugin-discord)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Bidirectional Discord integration for [Paperclip](https://github.com/paperclipai/paperclip). Push agent notifications to Discord, receive slash commands, approve requests with interactive buttons, gather community intelligence, run multi-agent sessions in threads, process media attachments, register custom commands, and deploy proactive agent suggestions.
+Bidirectional Discord integration for [Paperclip](https://github.com/paperclipai/paperclip). Push agent notifications to Discord, receive slash commands, approve requests with interactive buttons, gather community intelligence, run multi-agent sessions in threads, register custom commands, and deploy proactive agent suggestions.
 
 Built on the Paperclip plugin SDK and the domain event bridge ([PR #909](https://github.com/paperclipai/paperclip/pull/909)).
 
@@ -97,15 +97,6 @@ This is that plugin.
 - **Output sequencing** - queued output with 500ms flush delay to prevent interleaving in multi-agent threads
 - Per-agent join/leave/complete/fail embeds in-thread
 
-### Phase 3: Media-to-Task Pipeline
-- Detects audio, video, and image attachments in Discord messages
-- Audio/video files are sent to a Whisper transcription agent, then routed to the Brief Agent for summarization
-- Images are routed directly to the Brief Agent for analysis
-- Supports common formats: mp3, wav, ogg, flac, mp4, webm, mov, png, jpg, gif, webp, and more
-- Content-type and file-extension detection
-- Configure which channels to monitor via `mediaChannelIds`
-- Enable with `enableMediaPipeline: true`
-
 ### Reply routing
 - Reply to any bot notification to route your message back to Paperclip
 - Replies to issue notifications create issue comments automatically
@@ -120,6 +111,7 @@ This is that plugin.
 - Any other post files one Paperclip task, owned by the forum's **liaison agent** when public replies are on, or its **owner agent** (Skillshot by default) when they are off. The liaison files the owner's triage task from a fixed form
 - Posts made while the bot was offline are filed when it reconnects: each new gateway session (and `/community resume`) checks the forums for posts made since the last check, oldest first and at most 25 at a time; `/community status` shows the last check. A forum's clock starts when this version first runs with it configured: posts already in the forum then are never filed
 - The post and every reply are stored in a **Discord thread** document on the task, labelled untrusted. Comments only say a message arrived, from whom (Discord user ID, "community member (unverified)") and flag names that imitate staff. When someone edits or deletes a message in Discord, the stored copy is replaced or purged
+- Attachments are never copied into Paperclip; the document lists only their types. The liaison can look at a PNG, JPEG or WebP screenshot with `discord_intake_view_attachment` (up to 4 MB, 4 per run, 12 per thread a day), which hands its tool a fresh Discord CDN link rather than the file, sealed to a one-time key the tool makes for that call so Paperclip's audit copy of the result names no file, and writes what it shows into the triage form. The team gets that description, in the triage task's description (which a purge replaces), not the image
 - Task comments and task status never reach Discord. Only the liaison can answer in the thread or set its forum tag, with the `discord_intake_reply` tool. Public replies are **off by default**; a person approves anything the bot can't send on its own, and `intakeApproveSensitiveReplies` can turn those approvals off (see [the public-reply rule](#the-public-reply-rule))
 - Everything the bot sends passes the same outbound safety, staff channels included, and a moderator can stop it instantly with `/community stop`
 - Community members never get Paperclip access. Bot and webhook messages are ignored, posts and replies are rate-limited per user, and only the reporter and moderators can wake the liaison
@@ -198,8 +190,8 @@ curl -X POST http://127.0.0.1:3100/api/plugins/install \
 
 The repository also builds a second, stripped-down plugin for a bot that sits on a public Discord server: **Discord Community Bot** (`paperclip-plugin-discord-community`). It installs next to the team bot, with its own Discord application, bot token and settings.
 
-- It runs [forum intake](#forum-intake-community-bug-reports-and-feature-requests), the `discord_intake_reply`, `discord_intake_triage` and `discord_intake_escalate` tools, the draft buttons and the moderators' `/community` command, nothing else.
-- `/community` is its only slash command (it replaces any others registered in its server). It has no other buttons, notifications, digests, `escalate_to_human` escalations, reply routing, ACP, workflows, handoffs, discussions, watches, custom commands, intelligence scans, media pipeline or voice, and no interactions webhook. Its settings can't turn any of these on.
+- It runs [forum intake](#forum-intake-community-bug-reports-and-feature-requests), the `discord_intake_reply`, `discord_intake_triage`, `discord_intake_escalate` and `discord_intake_view_attachment` tools, the draft buttons and the moderators' `/community` command, nothing else.
+- `/community` is its only slash command (it replaces any others registered in its server). It has no other buttons, notifications, digests, `escalate_to_human` escalations, reply routing, ACP, workflows, handoffs, discussions, watches, custom commands, intelligence scans or voice, and no interactions webhook. Its settings can't turn any of these on.
 - It has a [kill switch](#the-kill-switch) under every request it makes to Discord.
 - It doesn't ask for the direct-messages intent, so Discord doesn't deliver DMs to it, and it never answers one.
 - It doesn't use a Paperclip board API key.
@@ -267,14 +259,12 @@ The bot can act with your Paperclip board API key, so it trusts people by their 
 | `dailyDigestTime` | No | UTC time for daily digest, HH:MM (default: 09:00) |
 | `bidailySecondTime` | No | Second digest time for bidaily mode (default: 17:00) |
 | `tridailyTimes` | No | Comma-separated HH:MM times for tridaily (default: 07:00,13:00,19:00) |
-| `enableMediaPipeline` | No | Detect and process media attachments (default: false) |
-| `mediaChannelIds` | No | Channel IDs to monitor for media (empty = all) |
 | `enableCustomCommands` | No | Allow agents to register !commands (default: false) |
 | `enableProactiveSuggestions` | No | Allow agents to register watch conditions (default: false) |
 | `proactiveScanIntervalMinutes` | No | How often to check watches (default: 15, min: 5, max: 60) |
 | `paperclipBaseUrl` | No | Base URL for Paperclip API calls (default: http://localhost:3100) |
 | `intakeForums` | No | Forum channels whose posts become triage tasks: a list of `{ channelId, kind, ownerAgent?, projectId?, liaisonAgent?, publicReplyMode? }`, where `kind` is `bug` or `feature`. The optional fields override the settings below for one forum. Empty = forum intake off |
-| `intakeProjectId` | No | Project ID for intake tasks, unless a forum names its own (default: none) |
+| `intakeProjectId` | No | Project ID for triage tasks, and for intake tasks the owner works itself when a forum has no liaison, unless a forum names its own. Intake tasks the liaison owns and private-route stubs get no project, so the host makes no workspace for them (default: none) |
 | `intakeOwnerAgent` | No | Agent ID, name or URL key that intake tasks are assigned to, unless a forum names its own (default: `Skillshot`) |
 | `intakeLiaisonAgent` | No | Agent ID, name or URL key of the only agent that may reply in intake threads, unless a forum names its own (default: none, so no agent can reply) |
 | `intakeApproveSensitiveReplies` | No | Whether won't-do, apology, safety and free-text replies wait for an approver even in `live` mode. Off: in `live` mode every reply posts on its own and no approvers are needed (default: true) |
@@ -368,8 +358,8 @@ Triage and the public voice are separate. The **owner agent** triages the task; 
   | Won't do / closed | ➖ | the liaison posts `wont_do`, or the thread gets the Won't do tag |
 
   A reply's own status wins over its tag's. Tags set by hand in Discord count too. The emoji live in one table (`src/post-status.ts`). Nothing changes while public replies are `off` or the kill switch is stopped. The current status is stored with the thread, so a restart doesn't lose it, and a reaction that went missing from Discord is put back the next time that status is set. Adding and removing are audited like sends (`status_reaction`); if Discord refuses (no Add Reactions permission, or the post is gone) a warning is logged and nothing else is held up. Drafts show the status reaction they set on send.
-- **Possible duplicates:** when a post is filed, the plugin compares its title and first message with the open posts in the same forum (filed threads whose task isn't `done` or `cancelled`) by the words they share, ignoring case, punctuation and common words; no model is called. Up to 3 posts that share at least two words and score 0.35 or more (Dice similarity) are listed on the new task under **Possible duplicates**, with their task, thread link and score. The plugin never tags or posts on its own: if one really is the same issue, the liaison replies with `kind: "duplicate"` and that task in the `duplicateOf` slot. Once sent, that reply sets the thread's Duplicate tag (unless the liaison names another tag), comments the link on both tasks, and keeps the post out of later suggestions.
-- **Triage form:** the liaison calls `discord_intake_triage` with a one-line summary, surface, severity and short details in its own words. The plugin files the owner's triage task under the intake task, quotes the reporter's exact messages (the numbers the liaison picks) in a labelled **Reporter's words** document, and leaves attachments in Discord for people to open. The task asks its owner to comment, when they decide, a `Verdict:` line (Triaged, Planned, In progress, Fixed, Won't do, or Duplicate of another report's intake task) and a `Public reason:` line the liaison can share. Once the triage task exists, calling the form again with the reporter's new message numbers adds them to its **Reporter's words** document, comments "The reporter added details: #n" there (never their words), reopens it if it was `done`, and wakes its owner.
+- **Possible duplicates:** when a post is filed, the plugin compares its title and first message with the open posts in the same forum (filed threads whose task isn't `done` or `cancelled`) by the words they share, ignoring case, punctuation and common words; no model is called. Up to 3 posts that share at least two words and score 0.35 or more (Dice similarity) are listed on the new task under **Possible duplicates**, with their task, thread link and score. The plugin never tags or posts on its own: if one really is the same issue, the liaison replies with `kind: "duplicate"` and that task in the `duplicateOf` slot. Once sent, that reply sets the thread's Duplicate tag (unless the liaison names another tag), comments the link on both tasks, and keeps the post out of later suggestions. The new task also lists up to 3 **Earlier reports the team has seen**: community triage tasks updated in the last 90 days, open or finished (one list call), whose summary (from the task title, since list descriptions are cut short) shares enough words with the post or its title. Each line has the liaison's filed summary and the team's verdict word, plus the release, the public reason (only if it passes the outbound checks), the status and the thread link. Escalated threads and tasks assigned to a person are left out. The list is for the team; the liaison tells the reporter nothing from it.
+- **Triage form:** the liaison calls `discord_intake_triage` with a one-line summary, surface, severity and short details in its own words. The plugin files the owner's triage task under the intake task, quotes the reporter's exact messages (the numbers the liaison picks) in a labelled **Reporter's words** document, and leaves attachments in Discord; the liaison can describe screenshots it looked at with `discord_intake_view_attachment` in the form's `screenshots` field. The task asks its owner to comment, when they decide, a `Verdict:` line (Triaged, Planned, In progress, Fixed, Won't do, or Duplicate of another report's intake task) and a `Public reason:` line the liaison can share. Once the triage task exists, calling the form again with the reporter's new message numbers adds them to its **Reporter's words** document, comments "The reporter added details: #n" there (never their words), reopens it if it was `done`, and wakes its owner.
 - **Escalation:** when a thread needs a person, the liaison calls `discord_intake_escalate` with a reason in plain words. The staff channel gets an alert with the reason, the thread link and the task, and the reason is commented on the intake task. Nothing reaches the community. From then on new messages in the thread are still recorded, but they no longer wake the liaison or reopen the task. If the alert can't be posted, nothing is escalated and the liaison is told so.
 - **Audit log:** every message the bot sends, edits or deletes is written to Paperclip's activity log with its channel, thread, kind, text hash, approver and time (never the text).
 
@@ -520,7 +510,8 @@ Not in this phase: text-to-speech output, per-agent voices, cost guards.
 | `register_custom_command` | 4 | Register a !command for Discord users |
 | `register_watch` | 5 | Register a watch condition for proactive suggestions |
 | `discord_intake_reply` | - | Reply (from a template or as a draft for approval), correct or delete the bot's post, and set the forum tag in an intake thread; only the forum's liaison agent, as its public-reply mode allows |
-| `discord_intake_triage` | - | File the owner's triage task for an intake thread from a fixed form, or add the reporter's later messages to it; only the forum's liaison agent |
+| `discord_intake_triage` | - | File the owner's triage task for an intake thread from a fixed form (with the liaison's description of any screenshots it looked at), or add the reporter's later messages or a screenshot description to it; only the forum's liaison agent |
+| `discord_intake_view_attachment` | - | Check one PNG, JPEG or WebP image a person attached in an intake thread (Discord's reported type and the file's first bytes, size, count) and return a fresh Discord CDN link to it, never the file, sealed to the caller's one-time X25519 key; only the forum's liaison agent |
 | `discord_intake_escalate` | - | Hand an intake thread to the team: a staff-channel alert with the liaison's reason, and the thread stops waking the liaison; only the forum's liaison agent |
 
 ## Credits
@@ -569,7 +560,7 @@ pnpm test
 pnpm build
 ```
 
-323 tests covering formatters, commands, intelligence, session registry, media pipeline, custom commands, proactive suggestions, retry logic, workflow engine, and Telegram-parity features.
+323 tests covering formatters, commands, intelligence, session registry, custom commands, proactive suggestions, retry logic, workflow engine, and Telegram-parity features.
 
 ## Contributing
 

@@ -49,7 +49,6 @@ function everythingOn(overrides: Record<string, unknown> = {}) {
     enableEscalations: true,
     enableIntelligence: true,
     intelligenceChannelIds: ["400000000000000001"],
-    enableMediaPipeline: true,
     enableCustomCommands: true,
     enableProactiveSuggestions: true,
     notifyOnIssueCreated: true,
@@ -148,12 +147,13 @@ afterEach(() => {
 });
 
 describe("community install", () => {
-  it("registers only the liaison's reply, triage and escalate tools, the intake sweep and the triage-comment event, and no actions or data handlers", async () => {
+  it("registers only the liaison's reply, triage, escalate and view-attachment tools, the intake sweep and the triage-comment event, and no actions or data handlers", async () => {
     const { ctx } = await start("community", everythingOn());
     expect(ctx.tools.register.mock.calls.map((call: any[]) => call[0])).toEqual([
       "discord_intake_reply",
       "discord_intake_triage",
       "discord_intake_escalate",
+      "discord_intake_view_attachment",
     ]);
     expect(ctx.jobs.register.mock.calls.map((call: any[]) => call[0])).toEqual(["discord-intake-sweep"]);
     expect(ctx.actions.register).not.toHaveBeenCalled();
@@ -286,7 +286,12 @@ describe("community install", () => {
     expect(communityManifest.id).not.toBe(fullManifest.id);
     expect(communityManifest.webhooks).toEqual([]);
     expect(communityManifest.jobs?.map((job) => job.jobKey)).toEqual(["discord-intake-sweep"]);
-    expect(communityManifest.tools?.map((tool) => tool.name)).toEqual(["discord_intake_reply", "discord_intake_triage", "discord_intake_escalate"]);
+    expect(communityManifest.tools?.map((tool) => tool.name)).toEqual([
+      "discord_intake_reply",
+      "discord_intake_triage",
+      "discord_intake_escalate",
+      "discord_intake_view_attachment",
+    ]);
     // What intake, the outbox audit, purges and the kill switch need, and nothing that runs agents.
     expect(communityManifest.capabilities).toEqual(
       expect.arrayContaining([

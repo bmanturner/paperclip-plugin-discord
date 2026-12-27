@@ -9,7 +9,13 @@ import {
   WEBHOOK_KEYS,
 } from "./constants.js";
 import { ROUTINE_KINDS } from "./community-templates.js";
-import { INTAKE_ESCALATE_TOOL, INTAKE_REPLY_TOOL, INTAKE_SWEEP_JOB, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
+import {
+  INTAKE_ESCALATE_TOOL,
+  INTAKE_REPLY_TOOL,
+  INTAKE_SWEEP_JOB,
+  INTAKE_TRIAGE_TOOL,
+  INTAKE_VIEW_ATTACHMENT_TOOL,
+} from "./intake-tools.js";
 
 const manifest: PaperclipPluginManifestV1 = {
   id: PLUGIN_ID,
@@ -17,7 +23,7 @@ const manifest: PaperclipPluginManifestV1 = {
   version: PLUGIN_VERSION,
   displayName: "Discord Bot",
   description:
-    "Bidirectional Discord integration: push notifications on agent events, receive slash commands, gather community intelligence, multi-agent sessions, media pipeline, custom commands, and proactive suggestions.",
+    "Bidirectional Discord integration: push notifications on agent events, receive slash commands, gather community intelligence, multi-agent sessions, custom commands, and proactive suggestions.",
   author: "mvanhorn",
   categories: ["connector", "automation"],
   capabilities: [
@@ -226,20 +232,6 @@ const manifest: PaperclipPluginManifestV1 = {
         minimum: 1,
         maximum: 10,
       },
-      enableMediaPipeline: {
-        type: "boolean",
-        title: "Enable media pipeline (Phase 3)",
-        description:
-          "Detect audio/video/image attachments in Discord messages, transcribe with Whisper, and route to Brief Agent.",
-        default: false,
-      },
-      mediaChannelIds: {
-        type: "array",
-        items: { type: "string" },
-        title: "Media pipeline channels",
-        description: "Channel IDs to monitor for media attachments. Falls back to all channels.",
-        default: [],
-      },
       enableCustomCommands: {
         type: "boolean",
         title: "Enable custom commands (Phase 4)",
@@ -338,7 +330,7 @@ const manifest: PaperclipPluginManifestV1 = {
             projectId: {
               type: "string",
               title: "Project ID",
-              description: "Project for this forum's tasks. Defaults to the intake project below.",
+              description: "Project for this forum's triage tasks, and its intake tasks when no liaison replies. Defaults to the intake project below.",
             },
             liaisonAgent: {
               type: "string",
@@ -360,7 +352,7 @@ const manifest: PaperclipPluginManifestV1 = {
       intakeProjectId: {
         type: "string",
         title: "Forum intake: project ID",
-        description: "Paperclip project that intake tasks are filed in. Leave empty to file them without a project.",
+        description: "Paperclip project for triage tasks, and for intake tasks when no liaison replies. Intake tasks the liaison owns get no project, so no workspace. Leave empty to file without a project.",
         default: "",
       },
       intakeOwnerAgent: {
@@ -431,7 +423,7 @@ const manifest: PaperclipPluginManifestV1 = {
         type: "array",
         title: "Forum intake: team user IDs",
         description:
-          "Paperclip user IDs whose \"Verdict:\" and \"Public reason:\" comments on a triage task count, besides the forum's owner agent. A verdict from one of them wakes the liaison, and status updates quote the latest public reason.",
+          "Paperclip user IDs whose \"Verdict:\", \"Public reason:\" and \"Question for reporter:\" comments on a triage task count, besides the forum's owner agent. A verdict or question from one of them wakes the liaison, and status updates quote the latest public reason.",
         items: { type: "string" },
         default: [],
       },
@@ -672,6 +664,7 @@ const manifest: PaperclipPluginManifestV1 = {
     INTAKE_REPLY_TOOL,
     INTAKE_TRIAGE_TOOL,
     INTAKE_ESCALATE_TOOL,
+    INTAKE_VIEW_ATTACHMENT_TOOL,
   ],
   webhooks: [
     {

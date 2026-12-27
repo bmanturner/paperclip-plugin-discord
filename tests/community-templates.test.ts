@@ -32,12 +32,8 @@ function refused(result: RenderResult): string {
 // The approved golden-example text (FOG-125, Dec 26, 2026), word for word.
 describe("renderTemplate: the approved wording", () => {
   it("welcome", () => {
-    expect(ok(renderTemplate("welcome", {}, bug))).toBe(
-      "Thanks for the report. I'm getting it ready for the team and may ask a couple of quick questions first.",
-    );
-    expect(ok(renderTemplate("welcome", undefined, feature))).toBe(
-      "Thanks for the idea. I'm getting it ready for the team and may ask a couple of quick questions first.",
-    );
+    expect(ok(renderTemplate("welcome", {}, bug))).toBe("Thanks for the report. It's going to the team now.");
+    expect(ok(renderTemplate("welcome", undefined, feature))).toBe("Thanks for the idea. I'm passing it to the team.");
   });
 
   it("logged", () => {
