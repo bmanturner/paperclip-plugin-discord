@@ -28,6 +28,11 @@
  * Trust boundary: community members never act in Paperclip. Their messages are
  * untrusted data on their own thread's task; only the reporter and moderators
  * can wake the liaison, and not often.
+ *
+ * Posts made while the bot was offline: Discord does not replay them to a new
+ * gateway session, so after each one `catchUp` lists the forums and files every
+ * post made since it last looked, the same way a live post is filed. Posts that
+ * predate a forum's first catch-up clock are never filed.
  */
 import { setTimeout as delay } from "node:timers/promises";
 import type { Issue, PluginContext, ToolResult } from "@paperclipai/plugin-sdk";
@@ -122,6 +127,15 @@ const CACHE_LIMIT = 5000;
 const SUMMARY_LIMIT = 120;
 const DETAIL_LIMIT = 500;
 const MAX_QUOTES = 10;
+/** Posts one catch-up files at most, oldest first; the rest wait for the next catch-up. */
+export const CATCH_UP_MAX_POSTS = 25;
+/** How far before its last check a catch-up looks again, so clock drift can't open a gap. */
+const CATCH_UP_OVERLAP_MS = 5 * 60 * 1000;
+/** Pages of a forum's archived posts one catch-up reads, 100 posts each. */
+const CATCH_UP_ARCHIVE_PAGES = 10;
+const CATCH_UP_KEY = "intake_catch_up";
+/** Discord IDs count milliseconds from the start of 2015 in their top bits. */
+const DISCORD_EPOCH_MS = 1_420_070_400_000n;
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -599,6 +613,40 @@ interface DiscordThreadChannel {
   thread_metadata?: { archived?: boolean };
 }
 
+/** A thread as Discord lists it in the active and archived thread lists. */
+interface DiscordListedThread {
+  id: string;
+  guild_id?: string;
+  parent_id?: string | null;
+  name?: string;
+  owner_id?: string;
+  thread_metadata?: { archive_timestamp?: string };
+}
+
+/** Each forum's catch-up clock, saved in plugin state. */
+interface CatchUpState {
+  forums: Record<
+    string,
+    {
+      /** Only posts made after this are ever caught up. Set once per forum, never moved earlier. */
+      since: string;
+      /** Every post made before this was seen by a catch-up; null before the first one. */
+      caughtUpTo: string | null;
+    }
+  >;
+}
+
+/** What the last catch-up did, for the log and `/community status`. */
+export interface CatchUpReport {
+  at: string;
+  /** Posts made while the bot was offline that it picked up (filed, routed privately or refused by the post limit). */
+  pickedUp: number;
+  /** Posts past the per-catch-up cap, left for the next catch-up. */
+  waiting: number;
+  /** What kept a forum, or part of one, from being checked. */
+  problems: string[];
+}
+
 interface DiscordStarterMessage {
   id: string;
   content?: string;
@@ -692,6 +740,23 @@ function agentNameHint(agents: readonly AgentSummary[], ref: string): string {
     : "Use the agent's exact name or URL key.";
 }
 
+/** When Discord made the thing with this ID; NaN for anything that isn't a Discord ID. */
+function snowflakeTime(id: string): number {
+  return SNOWFLAKE.test(id) ? Number((BigInt(id) >> 22n) + DISCORD_EPOCH_MS) : Number.NaN;
+}
+
+/** Why a catch-up couldn't read a forum's archived posts to the end, with the fix. */
+function archivedProblem(label: string, forumId: string, problem: number | "too_many"): string {
+  if (problem === "too_many") {
+    return `The ${label} (channel ${forumId}) had more archived posts to check than one catch-up reads; the next catch-up checks them again.`;
+  }
+  if (problem === 403) {
+    return `The bot can't read the archived posts in the ${label} (channel ${forumId}), so posts archived while it was offline were missed. Give it Read Message History there.`;
+  }
+  const answer = problem ? `Discord answered ${problem}` : "Discord could not be reached";
+  return `Could not list the archived posts in the ${label} (channel ${forumId}): ${answer}.`;
+}
+
 /** Why the bot couldn't open a channel it needs, with the fix. */
 function channelProblem(label: string, channelId: string, status: number): string {
   if (status === 403) {
@@ -731,6 +796,11 @@ export class ForumIntake {
   private readonly wakeTimers = new Map<string, NodeJS.Timeout>();
   /** What the last `checkSetup` found wrong; empty when nothing was, or before the first check. */
   setupProblems: readonly string[] = [];
+  /** The last catch-up's outcome; null before the first one. */
+  lastCatchUp: CatchUpReport | null = null;
+  private catchUpState: CatchUpState | null = null;
+  private catchUpRun: Promise<void> | null = null;
+  private catchUpAgain = false;
 
   constructor(options: ForumIntakeOptions) {
     this.ctx = options.ctx;
@@ -901,9 +971,277 @@ export class ForumIntake {
       threadId: thread.id,
       forumId: forum.channelId,
     });
-    const work = this.fileThread(forum, thread).finally(() => this.filing.delete(thread.id));
+    return this.file(forum, thread);
+  }
+
+  /** File a post once, however many deliveries (live or catch-up) ask for it at the same time. */
+  private file(forum: IntakeForum, thread: ThreadCreateEvent, starter?: DiscordStarterMessage): Promise<void> {
+    const inFlight = this.filing.get(thread.id);
+    if (inFlight) return inFlight;
+    const work = this.fileThread(forum, thread, starter).finally(() => this.filing.delete(thread.id));
     this.filing.set(thread.id, work);
     return work;
+  }
+
+  // --- Posts made while the bot was offline --------------------------------
+
+  /**
+   * Start each forum's catch-up clock, the first time a forum is configured,
+   * so a catch-up never files the posts that were already there. A clock is
+   * never moved earlier. Forums no longer configured are dropped, so adding
+   * one back starts a fresh clock rather than filing what was posted meanwhile.
+   * Resolves to null when the saved clocks can't be read or the first one
+   * can't be saved: without them a catch-up could file the history.
+   */
+  async startCatchUpClock(): Promise<CatchUpState | null> {
+    let saved = this.catchUpState;
+    if (!saved) {
+      try {
+        saved = ((await this.ctx.state.get(this.scope(CATCH_UP_KEY))) as CatchUpState | null) ?? { forums: {} };
+      } catch (error) {
+        this.ctx.logger.error("Discord intake: could not read when it last caught up on forum posts", {
+          error: errorMessage(error),
+        });
+        return null;
+      }
+    }
+    const now = new Date(this.now()).toISOString();
+    const next: CatchUpState = { forums: {} };
+    let changed = Object.keys(saved.forums).some((forumId) => !this.settings.forums.has(forumId));
+    for (const forumId of this.settings.forums.keys()) {
+      const clock = saved.forums[forumId];
+      if (!clock) changed = true;
+      next.forums[forumId] = clock ?? { since: now, caughtUpTo: null };
+    }
+    if (changed) {
+      try {
+        await this.ctx.state.set(this.scope(CATCH_UP_KEY), next);
+      } catch (error) {
+        this.ctx.logger.error("Discord intake: could not save when to catch up on forum posts from", {
+          error: errorMessage(error),
+        });
+        return null;
+      }
+    }
+    this.catchUpState = next;
+    return next;
+  }
+
+  /**
+   * File the posts made while the bot was offline: every post in a watched
+   * forum made since the last catch-up (and after the forum's clock started)
+   * that has no intake record yet, oldest first and at most
+   * CATCH_UP_MAX_POSTS at a time. Runs after each new gateway session and when
+   * the kill switch is lifted; does nothing while the bot is stopped. Calls
+   * that overlap share one run, plus one more after it. Never rejects.
+   */
+  catchUp(): Promise<void> {
+    if (this.catchUpRun) {
+      this.catchUpAgain = true;
+      return this.catchUpRun;
+    }
+    const run = (async () => {
+      do {
+        this.catchUpAgain = false;
+        try {
+          await this.runCatchUp();
+        } catch (error) {
+          this.ctx.logger.error("Discord intake: catching up on forum posts failed", { error: errorMessage(error) });
+        }
+      } while (this.catchUpAgain);
+    })().finally(() => {
+      this.catchUpRun = null;
+    });
+    this.catchUpRun = run;
+    return run;
+  }
+
+  private async runCatchUp(): Promise<void> {
+    const at = new Date(this.now()).toISOString();
+    const state = await this.startCatchUpClock();
+    if (!state) {
+      this.lastCatchUp = {
+        at,
+        pickedUp: 0,
+        waiting: 0,
+        problems: ["Could not read or save when it last caught up, so posts made while it was offline were not checked."],
+      };
+      return;
+    }
+    if (this.killSwitch && this.killSwitch.current !== "running") {
+      this.ctx.logger.info("Discord intake: posts made while the bot was offline wait until the bot is running again");
+      return;
+    }
+    const scanStart = this.now();
+    const problems: string[] = [];
+    /** Forums whose every post since the window start was listed. */
+    const listedAll = new Set<string>();
+    const candidates: Array<{ forum: IntakeForum; event: ThreadCreateEvent; createdAt: number }> = [];
+
+    const guilds = new Map<string, IntakeForum[]>();
+    for (const forum of this.settings.forums.values()) {
+      const label = `${forum.kind} forum`;
+      const channel = await this.discord<{ guild_id?: string }>("GET", `/channels/${forum.channelId}`);
+      if (!channel.ok) {
+        problems.push(channelProblem(label, forum.channelId, channel.status));
+        continue;
+      }
+      const guildId = channel.data?.guild_id ?? this.guildId;
+      if (!guildId) {
+        problems.push(`Could not tell which server the ${label} (channel ${forum.channelId}) is in.`);
+        continue;
+      }
+      guilds.set(guildId, [...(guilds.get(guildId) ?? []), forum]);
+    }
+    for (const [guildId, forums] of guilds) {
+      const active = await this.discord<{ threads?: DiscordListedThread[] }>("GET", `/guilds/${guildId}/threads/active`);
+      if (!active.ok) {
+        problems.push(
+          `Could not list the server's open posts (${active.status ? `Discord answered ${active.status}` : "Discord could not be reached"}), so only archived posts were checked.`,
+        );
+      }
+      for (const forum of forums) {
+        const clock = state.forums[forum.channelId]!;
+        const since = Date.parse(clock.since);
+        const windowStart = clock.caughtUpTo ? Math.max(since, Date.parse(clock.caughtUpTo) - CATCH_UP_OVERLAP_MS) : since;
+        const archived = await this.archivedThreads(forum.channelId, windowStart);
+        if (archived.problem) problems.push(archivedProblem(`${forum.kind} forum`, forum.channelId, archived.problem));
+        if (active.ok && !archived.problem) listedAll.add(forum.channelId);
+        const seen = new Set<string>();
+        for (const thread of [...(active.data?.threads ?? []), ...archived.threads]) {
+          if (thread.parent_id !== forum.channelId || seen.has(thread.id)) continue;
+          seen.add(thread.id);
+          const createdAt = snowflakeTime(thread.id);
+          if (!(createdAt > windowStart)) continue;
+          candidates.push({
+            forum,
+            createdAt,
+            event: {
+              id: thread.id,
+              guild_id: thread.guild_id ?? guildId,
+              parent_id: forum.channelId,
+              name: thread.name ?? "",
+              owner_id: thread.owner_id,
+            },
+          });
+        }
+      }
+    }
+    // Oldest first; IDs made in the same millisecond still sort in the order Discord made them.
+    candidates.sort((a, b) => a.createdAt - b.createdAt || (a.event.id < b.event.id ? -1 : 1));
+
+    let pickedUp = 0;
+    let waiting = 0;
+    /** Per forum, the oldest post this catch-up left for the next one. */
+    const leftFrom = new Map<string, number>();
+    const leave = (forumId: string, createdAt: number) =>
+      leftFrom.set(forumId, Math.min(leftFrom.get(forumId) ?? Infinity, createdAt));
+    for (const { forum, event, createdAt } of candidates) {
+      // A live delivery of the same post may be filing it right now.
+      await this.filing.get(event.id)?.catch(() => undefined);
+      // Filed live, refused, routed privately, deleted or erased: never filed again.
+      if (await this.threadRecord(event.id)) continue;
+      if (this.killSwitch && this.killSwitch.current !== "running") {
+        leave(forum.channelId, createdAt);
+        continue;
+      }
+      if (pickedUp >= CATCH_UP_MAX_POSTS) {
+        waiting += 1;
+        leave(forum.channelId, createdAt);
+        continue;
+      }
+      const starter = await this.discord<DiscordStarterMessage>("GET", `/channels/${event.id}/messages/${event.id}`);
+      if (starter.status === 404) {
+        this.ctx.logger.info("Discord intake: skipped a post made while the bot was offline; its first message was deleted", {
+          threadId: event.id,
+          forumId: forum.channelId,
+        });
+        continue;
+      }
+      if (!starter.ok || !starter.data) {
+        leave(forum.channelId, createdAt);
+        continue;
+      }
+      if (starter.data.author.bot) {
+        this.ctx.logger.info("Discord intake: skipped a post made while the bot was offline; a bot wrote it", {
+          threadId: event.id,
+          forumId: forum.channelId,
+        });
+        continue;
+      }
+      this.ctx.logger.info(`Discord intake: picking up a post made in the ${forum.kind} forum while the bot was offline`, {
+        threadId: event.id,
+        forumId: forum.channelId,
+        postedAt: new Date(createdAt).toISOString(),
+      });
+      try {
+        await this.file(forum, event, starter.data);
+      } catch (error) {
+        this.ctx.logger.error("Discord intake: could not file a post made while the bot was offline", {
+          threadId: event.id,
+          error: errorMessage(error),
+        });
+      }
+      if (await this.threadRecord(event.id)) pickedUp += 1;
+      else leave(forum.channelId, createdAt);
+    }
+
+    // Move each fully listed forum's mark up to where this catch-up got to.
+    const latest = this.catchUpState ?? state;
+    for (const forumId of listedAll) {
+      const clock = latest.forums[forumId];
+      if (!clock) continue;
+      const left = leftFrom.get(forumId);
+      clock.caughtUpTo = new Date(left === undefined ? scanStart : left - 1).toISOString();
+    }
+    try {
+      await this.ctx.state.set(this.scope(CATCH_UP_KEY), latest);
+    } catch (error) {
+      this.ctx.logger.error("Discord intake: could not save how far it caught up on forum posts", {
+        error: errorMessage(error),
+      });
+    }
+
+    this.lastCatchUp = { at, pickedUp, waiting, problems };
+    for (const problem of problems) this.ctx.logger.error(`Discord intake: catching up on forum posts: ${problem}`);
+    if (waiting) {
+      this.ctx.logger.warn(
+        `Discord intake: ${waiting} more ${waiting === 1 ? "post" : "posts"} made while the bot was offline ${waiting === 1 ? "is" : "are"} waiting; the next catch-up files ${waiting === 1 ? "it" : "them"}`,
+        { pickedUp, waiting, cap: CATCH_UP_MAX_POSTS },
+      );
+    }
+    this.ctx.logger.info("Discord intake: caught up on posts made while the bot was offline", {
+      pickedUp,
+      waiting,
+      problems: problems.length,
+    });
+  }
+
+  /**
+   * A forum's archived posts, most recently archived first, back to the first
+   * one archived before `since` (it was posted earlier still). `problem` is set
+   * when the list could not be read to the end.
+   */
+  private async archivedThreads(
+    forumId: string,
+    since: number,
+  ): Promise<{ threads: DiscordListedThread[]; problem: number | "too_many" | null }> {
+    const threads: DiscordListedThread[] = [];
+    let before: string | null = null;
+    for (let page = 0; page < CATCH_UP_ARCHIVE_PAGES; page++) {
+      const query: string = before ? `?limit=100&before=${encodeURIComponent(before)}` : "?limit=100";
+      const result = await this.discord<{ threads?: DiscordListedThread[]; has_more?: boolean }>(
+        "GET",
+        `/channels/${forumId}/threads/archived/public${query}`,
+      );
+      if (!result.ok) return { threads, problem: result.status };
+      const batch = result.data?.threads ?? [];
+      threads.push(...batch);
+      const last = batch.at(-1)?.thread_metadata?.archive_timestamp;
+      if (!result.data?.has_more || !last || Date.parse(last) < since) return { threads, problem: null };
+      before = last;
+    }
+    return { threads, problem: "too_many" };
   }
 
   /**
@@ -1055,7 +1393,12 @@ export class ForumIntake {
     await this.purgeThread(record, "The Discord post was deleted");
   }
 
-  private async fileThread(forum: IntakeForum, thread: ThreadCreateEvent): Promise<void> {
+  /** `prefetched` is the post's first message when the caller already read it. */
+  private async fileThread(
+    forum: IntakeForum,
+    thread: ThreadCreateEvent,
+    prefetched?: DiscordStarterMessage,
+  ): Promise<void> {
     if (await this.threadRecord(thread.id)) return;
     const guildId = thread.guild_id ?? "";
 
@@ -1066,7 +1409,7 @@ export class ForumIntake {
       const record = this.newRecord(forum, thread.id, guildId, "filed", adopted, thread.owner_id ?? null);
       await this.saveRecord(record);
       if (!(await this.loadTranscript(thread.id))) {
-        const starter = await this.fetchStarterMessage(thread.id);
+        const starter = prefetched ?? (await this.fetchStarterMessage(thread.id));
         await this.startTranscript(record, thread.name, starter);
       }
       return;
@@ -1079,7 +1422,7 @@ export class ForumIntake {
       return;
     }
 
-    const starter = await this.fetchStarterMessage(thread.id);
+    const starter = prefetched ?? (await this.fetchStarterMessage(thread.id));
     if (starter?.author.bot) {
       this.ctx.logger.info("Discord intake: skipped a post whose first message was written by a bot", {
         threadId: thread.id,
