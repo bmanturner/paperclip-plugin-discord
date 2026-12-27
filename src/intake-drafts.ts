@@ -5,7 +5,8 @@
  * channel shows exactly that text with Send, Edit and Reject buttons. The Send
  * button carries a hash of the text, so an approval only ever releases the text
  * the approver saw: editing it re-renders the buttons with a new hash, and a
- * fresh Send is needed. Only the named approvers' Discord user IDs can press.
+ * fresh Send is needed. Reject asks for a reason, which the liaison reads on
+ * the task. Only the named approvers' Discord user IDs can press.
  */
 import { randomBytes } from "node:crypto";
 import type { ReplyKind } from "./community-templates.js";
@@ -44,8 +45,10 @@ export const DRAFT_ID_PREFIX = "intake:";
 const HASH_IN_ID = 16;
 /** Discord's text input limit is 4000; replies are kept well under one message. */
 export const DRAFT_TEXT_LIMIT = 1800;
+const REJECT_REASON_LIMIT = 500;
 
-export type DraftButton = "send" | "edit" | "reject" | "save";
+/** Buttons, plus the two modal submits: save (an edit) and decline (a rejection with its reason). */
+export type DraftButton = "send" | "edit" | "reject" | "save" | "decline";
 
 export function newDraftId(): string {
   return randomBytes(6).toString("hex");
@@ -59,7 +62,7 @@ export function draftCustomId(button: DraftButton, draft: Pick<IntakeDraft, "id"
 
 export function parseDraftCustomId(customId: unknown): { button: DraftButton; draftId: string; hash: string | null } | null {
   if (typeof customId !== "string") return null;
-  const match = /^intake:(send|edit|reject|save):([0-9a-f]{12})(?::([0-9a-f]{16}))?$/.exec(customId);
+  const match = /^intake:(send|edit|reject|save|decline):([0-9a-f]{12})(?::([0-9a-f]{16}))?$/.exec(customId);
   if (!match) return null;
   const button = match[1] as DraftButton;
   if ((button === "send") !== Boolean(match[3])) return null;
@@ -136,15 +139,42 @@ export function editModal(draft: IntakeDraft): unknown {
   };
 }
 
-/** The text a modal submit carries. */
-export function modalText(data: unknown): string | null {
+/** The Reject button's modal: why the draft is rejected, for the liaison. */
+export function rejectModal(draft: IntakeDraft): unknown {
+  return {
+    type: 9,
+    data: {
+      custom_id: draftCustomId("decline", draft),
+      title: "Reject the reply",
+      components: [
+        {
+          type: 1,
+          components: [
+            {
+              type: 4,
+              custom_id: "reason",
+              style: 2,
+              label: "Why? The liaison reads this on the task",
+              min_length: 0,
+              max_length: REJECT_REASON_LIMIT,
+              required: false,
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+/** The value of one text field (by its custom_id) in a modal submit. */
+export function modalText(data: unknown, field = "text"): string | null {
   for (const row of listField(data, "components")) {
     for (const input of listField(row, "components")) {
       if (
         input &&
         typeof input === "object" &&
         "custom_id" in input &&
-        input.custom_id === "text" &&
+        input.custom_id === field &&
         "value" in input &&
         typeof input.value === "string"
       ) {

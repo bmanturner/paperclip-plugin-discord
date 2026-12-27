@@ -8,7 +8,9 @@
  * private route (an approved fixed reply, or silence) and never become a real task. Any
  * other post files one task, owned by the liaison agent when public replies
  * are on (the owner agent otherwise). The liaison files the owner's triage
- * task from a fixed form (`discord_intake_triage`).
+ * task from a fixed form (`discord_intake_triage`), adds the reporter's later
+ * details to it with the same form, and hands a thread to the team with
+ * `discord_intake_escalate`.
  *
  * Where community words live: only in task documents the plugin can purge
  * (src/intake-transcript.ts). Comments, titles and descriptions never quote a
@@ -63,6 +65,7 @@ import {
   newDraftId,
   parseDraftCustomId,
   pendingDraftMessage,
+  rejectModal,
   sendMatchesDraft,
   type IntakeDraft,
 } from "./intake-drafts.js";
@@ -121,6 +124,21 @@ const CACHE_LIMIT = 5000;
 const SUMMARY_LIMIT = 120;
 const DETAIL_LIMIT = 500;
 const MAX_QUOTES = 10;
+const ESCALATION_REASON_LIMIT = 500;
+/** Tries per task document write; the host refuses a write now and then (a timeout, a busy worker). */
+const DOC_WRITE_ATTEMPTS = 3;
+const DOC_RETRY_DELAY_MS = 500;
+/** Plugin state listing the threads that got a waking message while the bot was stopped. */
+const OWED_WAKES_KEY = "intake_owed_wakes";
+const REPORT_NOT_WRITTEN =
+  "The Reporter's words document could not be written yet; the plugin rewrites it with the thread's next change.";
+
+/**
+ * The body the `discord-thread` document keeps once its post is purged. The
+ * document stays, so a missing one only ever means "not written yet" or a
+ * failed read, never "deleted". No community words.
+ */
+export const PURGED_THREAD_BODY = "This Discord post was deleted, and its stored copy was removed.";
 
 // ---------------------------------------------------------------------------
 // Settings
@@ -253,6 +271,39 @@ function stringList(value: unknown, field: string, fallback: readonly string[], 
   return value.map((entry) => trimmedString(entry)).filter((entry): entry is string => entry !== null);
 }
 
+/** A hostname from an entry written as a hostname or a URL ("flippd.gg", "https://flippd.gg/path"); null if it has none. */
+function hostnameOf(entry: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(entry) ? entry : `https://${entry}`);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  return /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(host) ? host : null;
+}
+
+/** The sites links may point at, as lower-case hostnames, however each entry was written. */
+function linkHosts(value: unknown, errors: string[]): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    errors.push("intakeAllowedLinkHosts must be a list");
+    return [];
+  }
+  const hosts: string[] = [];
+  value.forEach((entry: unknown, index: number) => {
+    const text = trimmedString(entry);
+    const host = text ? hostnameOf(text) : null;
+    if (!host) {
+      errors.push(`intakeAllowedLinkHosts[${index}] must be a website's hostname, such as flippd.gg`);
+      return;
+    }
+    if (!hosts.includes(host)) hosts.push(host);
+  });
+  return hosts;
+}
+
 function templateKinds(value: unknown, errors: string[]): Set<TemplateKind> {
   const kinds = new Set<TemplateKind>();
   for (const entry of stringList(value, "intakeTemplateKinds", INTAKE_DEFAULTS.templateKinds, errors)) {
@@ -355,9 +406,7 @@ export function parseIntakeSettings(config: Record<string, unknown>): {
       approveSensitiveReplies,
       moderatorIds: snowflakeList(config.moderatorUserIds, "moderatorUserIds", errors),
       templateKinds: templateKinds(config.intakeTemplateKinds, errors),
-      allowedLinkHosts: stringList(config.intakeAllowedLinkHosts, "intakeAllowedLinkHosts", [], errors).map((host) =>
-        host.toLowerCase(),
-      ),
+      allowedLinkHosts: linkHosts(config.intakeAllowedLinkHosts, errors),
       staffNames: stringList(config.intakeStaffNames, "intakeStaffNames", [], errors),
       wakeCooldownMs: limitValue(config.intakeWakeCooldownMinutes, INTAKE_DEFAULTS.wakeCooldownMinutes) * 60 * 1000,
       maxWakesPerThreadPerDay: limitValue(config.intakeMaxWakesPerThreadPerDay, INTAKE_DEFAULTS.maxWakesPerThreadPerDay),
@@ -411,11 +460,11 @@ export function buildTaskDescription(input: {
     "---",
     "**How this task talks to Discord**",
     "- New messages in the thread are added to the **Discord thread** document, with a short notice comment here. When a member edits or deletes a message, the stored copy is replaced or purged.",
-    "- Comments on this task never reach Discord. Only the forum's community liaison agent can answer in the thread or set its forum tag, with the `discord_intake_reply` tool. A person approves anything the bot cannot send on its own.",
+    "- Comments on this task never reach Discord. Only the forum's community liaison agent can answer in the thread or set its forum tag, with the liaison's reply tool. A person approves anything the bot cannot send on its own.",
     "- This task's status never reaches Discord: closing it changes no tag. The liaison sets the thread's tag (for example Fixed) once the outcome is real for the community.",
   ];
   if (input.liaisonOwns) {
-    howItTalks.push("- The liaison files the triage task for the owner agent with the `discord_intake_triage` form.");
+    howItTalks.push("- The liaison files the triage task for the owner agent with its triage form.");
   }
   const sections = [
     `**Community ${KIND_LABELS[input.kind].noun}** from Discord.\nDiscord thread: ${input.link}`,
@@ -566,6 +615,15 @@ export interface IntakeThreadRecord {
   triage?: TriageLink[];
   /** The intake task this post was marked a duplicate of with the liaison's `duplicate` reply. */
   duplicateOf?: { issueId: string; identifier: string | null } | null;
+  /**
+   * Set when the liaison escalates the thread to the team. Later messages are
+   * still recorded, but they wake nobody and never reopen the task.
+   */
+  escalated?: { at: string; reason: string } | null;
+  /** The staff draft waiting for a decision. A thread has at most one. */
+  pendingDraft?: { id: string; kind: string } | null;
+  /** A task document write failed; the next write, or the liaison's next tool call here, rewrites them. */
+  documentsStale?: boolean;
 }
 
 export interface ForumIntakeOptions {
@@ -718,10 +776,17 @@ export class ForumIntake {
   /** Outlives configuration saves: a settings edit must not reset anyone's budget. */
   private readonly limiter: SlidingWindowLimiter;
   readonly outbox: CommunityOutbox;
+  /**
+   * Escalation alerts: the private staff channel may name the Paperclip task,
+   * which community posts never may. Shares the send budget with `outbox`.
+   */
+  private readonly staffOutbox: CommunityOutbox;
   /** Thread filings in progress, so concurrent deliveries share one. */
   private readonly filing = new Map<string, Promise<void>>();
   /** Per-thread work queue: transcript writes, tag edits and sends never race on one thread. */
   private readonly threadQueues = new Map<string, Promise<unknown>>();
+  /** Per-thread wake queue, so two messages at once can't both pass the cooldown. */
+  private readonly wakeQueues = new Map<string, Promise<unknown>>();
   private readonly threadCache = new BoundedCache<string, IntakeThreadRecord | null>(CACHE_LIMIT);
   /** Task id or identifier -> its thread, for tasks known to be intake tasks. */
   private readonly taskThreads = new BoundedCache<string, string>(CACHE_LIMIT);
@@ -756,6 +821,15 @@ export class ForumIntake {
       limiter: new OutboundLimiter(this.settings.outboundLimits, this.now),
       now: this.now,
     });
+    this.staffOutbox = new CommunityOutbox({
+      ctx: this.ctx,
+      companyId: this.companyId,
+      token: this.token,
+      killSwitch: this.killSwitch,
+      policy: this.staffPolicy(),
+      limiter: this.outbox.limiter,
+      now: this.now,
+    });
   }
 
   /** Apply a saved configuration without losing rate-limit history or caches. */
@@ -775,6 +849,12 @@ export class ForumIntake {
       killSwitch: this.killSwitch,
       policy: this.policy(DISCORD_MESSAGE_LIMIT),
     });
+    this.staffOutbox.reconfigure({
+      ctx: this.ctx,
+      token: this.token,
+      killSwitch: this.killSwitch,
+      policy: this.staffPolicy(),
+    });
     this.outbox.limiter.setLimits(this.settings.outboundLimits);
     this.forumTags.clear();
     this.tagWarnings.clear();
@@ -788,6 +868,10 @@ export class ForumIntake {
       guildId: this.guildId,
       maxLength,
     };
+  }
+
+  private staffPolicy(): OutboundPolicy {
+    return { ...this.policy(DISCORD_MESSAGE_LIMIT), taskPrefixes: [] };
   }
 
   /**
@@ -999,20 +1083,28 @@ export class ForumIntake {
       await this.routeReplyPrivately(record, event.author?.id ?? null, category);
       return;
     }
-    const entry = await this.serial(record.threadId, async () => {
+    const text = stripInvisible(event.content).trim();
+    const edit = await this.serial(record.threadId, async () => {
       const transcript = await this.loadTranscript(record.threadId);
-      if (!transcript) return null;
-      const edited = replaceEntryText(transcript, event.id, stripInvisible(event.content ?? ""));
-      if (!edited) return null;
-      if (event.attachments) edited.attachments = attachmentTypes(event.attachments);
+      const stored = transcript?.entries.find((e) => e.messageId === event.id);
+      if (!transcript || !stored) return null;
+      const attachments = event.attachments ? attachmentTypes(event.attachments) : stored.attachments;
+      const textChanged = stored.text !== text;
+      // Discord also sends an update when it adds a link preview: the member changed nothing.
+      if (!textChanged && attachments.join("\n") === stored.attachments.join("\n")) return null;
+      const edited = replaceEntryText(transcript, event.id, text)!;
+      edited.attachments = attachments;
       await this.saveTranscript(record, transcript);
-      return edited;
+      return { entry: edited, textChanged };
     });
-    if (entry) {
-      await this.note(
-        record.issueId,
-        `Message #${entry.no} was edited in Discord. The Discord thread document now holds the new version; the old one is not kept.`,
-      );
+    if (!edit) return;
+    await this.note(
+      record.issueId,
+      `Message #${edit.entry.no} was edited in Discord. The Discord thread document now holds the new version; the old one is not kept.`,
+    );
+    // A reporter who edits in new details is answered like one who writes them in a new message.
+    if (edit.textChanged && edit.entry.role === "reporter") {
+      await this.maybeWake(record.threadId, `discord-intake-edit:${event.id}:${textHash(text)}`);
     }
   }
 
@@ -1051,7 +1143,8 @@ export class ForumIntake {
   /** The whole post was deleted: everything stored from it is purged. */
   async handleThreadDelete(event: ThreadDeleteEvent): Promise<void> {
     const record = await this.threadRecord(event.id);
-    if (!record || record.state === "deleted") return;
+    if (!record) return;
+    if (record.state === "deleted") return this.repairDocuments(record);
     await this.purgeThread(record, "The Discord post was deleted");
   }
 
@@ -1359,14 +1452,17 @@ export class ForumIntake {
     });
     const record = this.newRecord(forum, threadId, guildId, "paused", null, reporterId);
     record.pausedFor = category;
+    // Assigned to the owner so somebody in Paperclip is told, besides the staff alert.
+    const ownerId = await this.resolveAgentId(forum.ownerAgent).catch(() => null);
     try {
       const stub = await this.ctx.issues.create({
         companyId: this.companyId,
         ...(forum.projectId ? { projectId: forum.projectId } : {}),
         title: `Private report from Discord (${SENSITIVE_ROUTES[category].title})`,
         description: [
-          `A new post in a Discord forum matched the sensitive-content screen (${SENSITIVE_ROUTES[category].label}). It was routed privately: none of its content is stored in Paperclip, and no agent was told about it.`,
+          `A new post in a Discord forum matched the sensitive-content screen (${SENSITIVE_ROUTES[category].label}). It was routed privately: none of its content is stored in Paperclip.`,
           "- Staff were alerted in the Discord staff channel, with a link to the thread.",
+          "- This task is assigned to the forum's owner agent so the team is told. There is nothing here for an agent to work on: a person follows up in Discord. Make sure a person on the team has seen it.",
           SENSITIVE_ROUTES[category].reply
             ? "- The poster got the approved fixed reply for this kind of report (unless public replies are off)."
             : "- The bot posted nothing in the thread: this kind of report gets no public reply.",
@@ -1374,10 +1470,12 @@ export class ForumIntake {
           `Discord thread: ${link}`,
         ].join("\n"),
         status: "todo",
+        ...(ownerId ? { assigneeAgentId: ownerId } : {}),
         originKind: this.privateOriginKind,
         originId: threadId,
       });
       record.stubIssueId = stub.id;
+      if (ownerId) await this.wakeIssue(stub.id, `discord-intake-private:${threadId}`);
     } catch (error) {
       this.ctx.logger.error("Discord intake: could not create the private-route stub", {
         threadId,
@@ -1536,6 +1634,55 @@ export class ForumIntake {
     return { content: result.summary };
   }
 
+  /**
+   * The liaison hands a thread to the team (the `discord_intake_escalate`
+   * tool): a staff alert with its reason, a comment on the task, and the thread
+   * stops waking the liaison. Nothing reaches the community.
+   */
+  async escalate(input: { agentId: string; task: string; reason?: unknown }): Promise<ToolResult> {
+    const gate = await this.liaisonGate(input.agentId, input.task);
+    if ("error" in gate) return { error: gate.error.replace("reply in or tag its Discord threads", "escalate its Discord threads") };
+    const { record } = gate;
+    const reason = typeof input.reason === "string" ? stripInvisible(input.reason).replace(/\s+/g, " ").trim() : "";
+    if (!reason) return { error: "reason is required: say in plain words what the team needs to decide or do. Nothing was escalated." };
+    if (reason.length > ESCALATION_REASON_LIMIT) {
+      return { error: `reason is longer than ${ESCALATION_REASON_LIMIT} characters. Nothing was escalated.` };
+    }
+    if (record.escalated) {
+      return {
+        error: `This thread was already escalated to the team (${record.escalated.reason}). Nothing new was sent. Finish the task; the team takes it from here.`,
+      };
+    }
+    const staffChannelId = this.settings.staffChannelId;
+    if (!staffChannelId) return { error: "No staff channel is set (intakeStaffChannelId), so the team could not be alerted. Nothing was escalated." };
+
+    const agentName = await this.agentName(input.agentId);
+    const alert = [
+      `**Escalated by ${escapeMarkdown(agentName)}** (the community liaison): ${reason}`,
+      `Discord thread: ${threadUrl(record.guildId, record.threadId)}`,
+      `Paperclip task: ${record.identifier ?? "the thread's community intake task"}`,
+    ].join("\n");
+    const sent = await this.staffOutbox.send({
+      channelId: staffChannelId,
+      text: alert,
+      kind: "staff_escalation",
+      issueId: record.issueId,
+      threadId: record.threadId,
+      critical: true,
+      staffChannel: true,
+    });
+    if (!sent.ok) return { error: `The staff alert could not be posted: ${sent.reason} Nothing was escalated.` };
+
+    record.escalated = { at: new Date(this.now()).toISOString(), reason };
+    this.clearWakeTimer(record.threadId);
+    await this.saveRecord(record);
+    await this.note(
+      record.issueId,
+      `**${escapeMarkdown(agentName)}** escalated this thread to the team: ${escapeMarkdown(reason)}\n\nStaff were alerted in Discord. New messages in the thread are still added to the Discord thread document, but they no longer wake the liaison or reopen this task.`,
+    );
+    return { content: `Escalated to the team: ${reason.replace(/[.!?]+$/, "")}. Staff were alerted in Discord.` };
+  }
+
   /** The caller is this forum's liaison, the task is a live intake thread, and public replies are on. */
   private async liaisonGate(
     agentId: string,
@@ -1554,9 +1701,11 @@ export class ForumIntake {
         error: "Only this forum's community liaison agent can reply in or tag its Discord threads. Nothing changed in Discord.",
       };
     }
+    await this.repairDocuments(record);
     if (record.state === "paused") {
       return {
-        error: "This thread is paused: a message in it was routed privately and a person is handling it. Nothing was sent.",
+        error:
+          "This thread is paused for the team: a message in it was routed privately and a person is handling it. Nothing was sent. Finish the intake task; the team takes it from here.",
       };
     }
     if (record.state !== "filed") return { error: "The Discord post was deleted. Nothing was sent." };
@@ -1678,12 +1827,22 @@ export class ForumIntake {
     return { content: `Deleted the bot's post #${entry.no} from the Discord thread.` };
   }
 
-  /** Put a reply in front of the approvers in the staff channel. */
-  private async createDraft(record: IntakeThreadRecord & { issueId: string }, delivery: Delivery): Promise<ToolResult> {
+  /** Put a reply in front of the approvers in the staff channel; a thread has at most one waiting. */
+  private createDraft(record: IntakeThreadRecord & { issueId: string }, delivery: Delivery): Promise<ToolResult> {
+    return this.serial(record.threadId, () => this.createDraftNow(record, delivery));
+  }
+
+  private async createDraftNow(record: IntakeThreadRecord & { issueId: string }, delivery: Delivery): Promise<ToolResult> {
     const staffChannelId = this.settings.staffChannelId;
     if (!staffChannelId) return { error: "No staff channel is set for drafts (intakeStaffChannelId). Nothing was sent." };
     if (this.settings.approverIds.size === 0) {
       return { error: "No draft approvers are set (intakeDraftApproverIds), so nobody could approve this. Nothing was sent." };
+    }
+    const waiting = await this.pendingDraft(record);
+    if (waiting) {
+      return {
+        error: `A reply is already waiting for staff approval in this thread (${waiting.kind}). Nothing new was drafted. Wait for the team's decision.`,
+      };
     }
     const draft: IntakeDraft = {
       id: newDraftId(),
@@ -1718,6 +1877,8 @@ export class ForumIntake {
     if (!posted.ok) return { error: `The draft could not be posted for approval: ${posted.reason}` };
     draft.staffMessageId = posted.messageId;
     await this.saveDraft(draft);
+    record.pendingDraft = { id: draft.id, kind: draft.kind };
+    await this.saveRecord(record);
     const agentName = await this.agentName(delivery.agentId);
     const what = delivery.action === "correct" ? `correction of the bot's post #${delivery.targetNo}` : `${delivery.kind} reply`;
     const lines = [
@@ -1726,33 +1887,48 @@ export class ForumIntake {
     if (delivery.tag) lines.push(`Tag it sets on send: **${escapeMarkdown(delivery.tag)}**`);
     if (delivery.text) lines.push(quote(delivery.text));
     await this.note(record.issueId, lines.join("\n\n"));
-    return {
-      content: `Queued for approval in the staff channel. A person approves the exact text before anything reaches the thread; you'll see the outcome on ${record.identifier ?? "the task"}.`,
-    };
+    const queued = `Queued for approval in the staff channel. A person approves the exact text before anything reaches the thread; you'll see the outcome on ${record.identifier ?? "the task"}.`;
+    return { content: delivery.text ? `${queued}\nText drafted:\n${delivery.text}` : queued };
+  }
+
+  /** The thread's draft still waiting for a decision, or null. Forgets a pointer to a decided or lost draft. */
+  private async pendingDraft(record: IntakeThreadRecord): Promise<IntakeDraft | null> {
+    if (!record.pendingDraft) return null;
+    const draft = await this.loadDraft(record.pendingDraft.id);
+    if (draft?.status === "pending") return draft;
+    record.pendingDraft = null;
+    await this.saveRecord(record);
+    return null;
   }
 
   /** Post (or correct) and tag in the thread, on the thread's queue. */
   private deliver(
     record: IntakeThreadRecord & { issueId: string },
     delivery: Delivery,
-  ): Promise<{ summary: string } | { error: string }> {
+  ): Promise<{ summary: string; tagError: string | null } | { error: string }> {
     return this.serial(record.threadId, () => this.deliverNow(record, delivery));
   }
 
-  /** `deliver` for callers already on the thread's queue. The text is already clean. */
+  /**
+   * `deliver` for callers already on the thread's queue. The text is already
+   * clean. The tag goes first, so a text Discord refuses never follows a
+   * stale tag silently; a tag Discord refuses never holds back the text, and
+   * the summary says the tag was not set.
+   */
   private async deliverNow(
     record: IntakeThreadRecord & { issueId: string },
     delivery: Delivery,
-  ): Promise<{ summary: string } | { error: string }> {
+  ): Promise<{ summary: string; tagError: string | null } | { error: string }> {
     {
       const stopped = this.outbox.blocked();
       if (stopped) return { error: stopped };
       const link = threadUrl(record.guildId, record.threadId);
-      // The tag goes first: if Discord refuses it, nothing has been said yet.
+      let tagError: string | null = null;
       if (delivery.tag) {
-        const tagError = await this.applyTag(record, delivery.tag);
-        if (tagError) return { error: tagError };
+        tagError = await this.applyTag(record, delivery.tag);
+        if (tagError && !delivery.text) return { error: tagError };
       }
+      const tagSet = delivery.tag && !tagError ? ` The tag "${delivery.tag}" was set.` : "";
       let sentText: string | null = null;
       if (delivery.text) {
         const transcript = (await this.loadTranscript(record.threadId)) ?? emptyTranscript(record.threadId);
@@ -1778,19 +1954,27 @@ export class ForumIntake {
           await this.saveTranscript(record, transcript);
         } else {
           const sent = await this.postInThread(record, transcript, delivery.text, delivery.kind, delivery.approverId);
-          if (!sent.ok) return { error: sent.reason };
+          if (!sent.ok) return { error: `${sent.reason}${tagSet}` };
           sentText = sent.text;
         }
       }
+      const tagFailure = tagError ? `The tag could not be set: ${tagError.replace(/[.!?]+$/, "")}.` : null;
       const agentName = await this.agentName(delivery.agentId);
       const approved = delivery.approverId ? `, approved by Discord user ID ${delivery.approverId}` : "";
-      const tagNote = delivery.tag ? ` and set its tag to **${escapeMarkdown(delivery.tag)}**` : "";
+      const tagNote = delivery.tag && !tagError ? ` and set its tag to **${escapeMarkdown(delivery.tag)}**` : "";
       const verb = delivery.action === "correct" ? `corrected the bot's post #${delivery.targetNo} in` : sentText ? "replied in" : "tagged";
-      const head = `**${escapeMarkdown(agentName)}** ${verb} the [Discord thread](${link})${tagNote} (${delivery.kind}${approved}).`;
+      const head = `**${escapeMarkdown(agentName)}** ${verb} the [Discord thread](${link})${tagNote} (${delivery.kind}${approved}).${tagFailure ? ` ${tagFailure}` : ""}`;
       await this.note(record.issueId, sentText ? `${head}\n\n${quote(sentText)}` : head);
       if (delivery.duplicateOf && sentText) await this.linkDuplicate(record, delivery.duplicateOf);
-      if (!sentText) return { summary: `Set the tag "${delivery.tag}" in the Discord thread: ${link}` };
-      return { summary: `Posted to the Discord thread${delivery.tag ? ` and set the tag "${delivery.tag}"` : ""}: ${link}` };
+      if (!sentText) return { summary: `Set the tag "${delivery.tag}" in the Discord thread: ${link}`, tagError: null };
+      const lines = [
+        delivery.action === "correct"
+          ? `Corrected the bot's post #${delivery.targetNo} in the Discord thread: ${link}`
+          : `Posted in the Discord thread: ${link}`,
+      ];
+      if (delivery.tag) lines.push(tagFailure ?? `Set the tag "${delivery.tag}".`);
+      lines.push("Text sent:", sentText);
+      return { summary: lines.join("\n"), tagError: tagFailure };
     }
   }
 
@@ -1871,7 +2055,9 @@ export class ForumIntake {
     const first = await this.loadDraft(parsed.draftId);
     if (!first) return ephemeral("This draft is no longer stored.");
 
-    return this.serial(first.threadId, async () => {
+    // A decision wakes the liaison once the thread's queue is free, so it sees the outcome.
+    let decided = false;
+    const response = await this.serial(first.threadId, async () => {
       const draft = await this.loadDraft(parsed.draftId);
       if (!draft) return ephemeral("This draft is no longer stored.");
       const record = await this.threadRecord(draft.threadId);
@@ -1899,12 +2085,21 @@ export class ForumIntake {
         return this.updateStaffMessage(pendingDraftMessage(draft, link));
       }
 
-      if (parsed.button === "reject") {
+      // Reject asks for a reason first; submitting the reason rejects.
+      if (parsed.button === "reject") return rejectModal(draft);
+
+      if (parsed.button === "decline") {
+        const reason = stripInvisible(modalText(interaction.data, "reason") ?? "").trim();
         draft.status = "rejected";
         draft.decidedBy = userId;
         draft.decidedAt = new Date(this.now()).toISOString();
         await this.saveDraft(draft);
-        await this.note(record.issueId, `A person rejected the draft ${draft.kind} reply. Nothing was posted.`);
+        await this.clearPendingDraft(record, draft.id);
+        await this.note(
+          record.issueId,
+          `A person rejected the draft ${draft.kind} reply. Nothing was posted. ${reason ? `Their reason:\n\n${quote(reason)}` : "No reason was given."}`,
+        );
+        decided = true;
         return this.updateStaffMessage(
           decidedDraftMessage(draft, link, `Rejected by Discord user ID ${userId}. Nothing was posted.`),
         );
@@ -1929,8 +2124,19 @@ export class ForumIntake {
       draft.decidedBy = userId;
       draft.decidedAt = new Date(this.now()).toISOString();
       await this.saveDraft(draft);
-      return this.updateStaffMessage(decidedDraftMessage(draft, link, `Sent. Approved by Discord user ID ${userId}.`));
+      await this.clearPendingDraft(record, draft.id);
+      decided = true;
+      const outcome = `Sent. Approved by Discord user ID ${userId}.${result.tagError ? ` ${result.tagError}` : ""}`;
+      return this.updateStaffMessage(decidedDraftMessage(draft, link, outcome));
     });
+    if (decided) await this.maybeWake(first.threadId, `discord-intake-draft:${first.id}`);
+    return response;
+  }
+
+  private async clearPendingDraft(record: IntakeThreadRecord, draftId: string): Promise<void> {
+    if (record.pendingDraft?.id !== draftId) return;
+    record.pendingDraft = null;
+    await this.saveRecord(record);
   }
 
   /** Update the staff message in place; its text passes the same outbound safety. */
@@ -1952,7 +2158,8 @@ export class ForumIntake {
   /**
    * The liaison's triage form (the `discord_intake_triage` tool): the plugin
    * files the owner's triage task from fixed fields, with the reporter's own
-   * words quoted and labelled in a purgeable document.
+   * words quoted and labelled in a purgeable document. Once that task exists,
+   * the form adds the reporter's later messages to it instead.
    */
   async fileTriage(input: {
     agentId: string;
@@ -1966,12 +2173,11 @@ export class ForumIntake {
     const gate = await this.liaisonGate(input.agentId, input.task);
     if ("error" in gate) return { error: gate.error.replace("reply in or tag its Discord threads", "file triage tasks for its threads") };
     const { record, forum } = gate;
-    if (record.triage?.length) {
-      return { error: `The triage task for this thread is already filed: ${record.triage.map((t) => t.identifier ?? t.issueId).join(", ")}.` };
-    }
+    const triage = record.triage?.at(-1);
+    if (triage) return this.triageFollowUp(record, triage, input);
 
-    const summary = typeof input.summary === "string" ? stripInvisible(input.summary).replace(/\s+/g, " ").trim() : "";
-    if (summary.length < 3 || summary.length > SUMMARY_LIMIT) {
+    const summary = triageSummary(input.summary);
+    if (summary === null) {
       return { error: `summary must be your own one-line description of the report, 3-${SUMMARY_LIMIT} characters.` };
     }
     const surfaces = [...Object.keys(SURFACES), "unknown"];
@@ -1993,16 +2199,8 @@ export class ForumIntake {
       }
     }
     const transcript = (await this.loadTranscript(record.threadId)) ?? emptyTranscript(record.threadId);
-    const requested = input.quote === undefined ? [1] : input.quote;
-    if (!Array.isArray(requested) || requested.length > MAX_QUOTES || !requested.every((n) => Number.isInteger(n))) {
-      return { error: `quote must list up to ${MAX_QUOTES} message numbers from the Discord thread document (default [1], the post).` };
-    }
-    const quotedNos = [...new Set(requested as number[])];
-    for (const no of quotedNos) {
-      const entry = transcript.entries.find((e) => e.no === no);
-      if (!entry) return { error: `There is no message #${no} stored for this thread.` };
-      if (entry.role === "bot") return { error: `Message #${no} is the bot's own post; quote what community members wrote.` };
-    }
+    const quotedNos = quotedMessages(input.quote === undefined ? [1] : input.quote, transcript);
+    if (typeof quotedNos === "string") return { error: quotedNos };
 
     const ownerId = await this.resolveAgentId(forum.ownerAgent).catch(() => null);
     const link = threadUrl(record.guildId, record.threadId);
@@ -2035,9 +2233,9 @@ export class ForumIntake {
     }
     record.triage = [{ issueId: issue.id, identifier: issue.identifier ?? null, quotedNos }];
     await this.saveRecord(record);
-    await this.serial(record.threadId, async () => {
+    const written = await this.serial(record.threadId, async () => {
       const current = (await this.loadTranscript(record.threadId)) ?? transcript;
-      await this.writeReportDocuments(record, current);
+      return this.writeReportDocuments(record, current);
     });
     try {
       await this.ctx.issues.update(record.issueId, { title: `Community ${KIND_LABELS[forum.kind].noun}: ${summary}` }, this.companyId);
@@ -2045,7 +2243,50 @@ export class ForumIntake {
       this.ctx.logger.warn("Discord intake: could not retitle the intake task", { errorMessage: errorMessage(error) });
     }
     await this.note(record.issueId, `Triage task filed for the owner: ${taskLink(issue.identifier ?? null)}.`);
-    return { content: `Filed the triage task ${issue.identifier ?? issue.id}${ownerId ? "" : " (unassigned: the owner agent was not found)"}.` };
+    const filed = `Filed the triage task ${issue.identifier ?? issue.id}${ownerId ? "" : " (unassigned: the owner agent was not found)"}.`;
+    return { content: written ? filed : `${filed} ${REPORT_NOT_WRITTEN}` };
+  }
+
+  /** The reporter's later messages, added to the thread's triage task, whose owner is woken to read them. */
+  private async triageFollowUp(
+    record: IntakeThreadRecord & { issueId: string },
+    triage: TriageLink,
+    input: { summary?: unknown; quote?: unknown },
+  ): Promise<ToolResult> {
+    const name = triage.identifier ?? triage.issueId;
+    if (input.quote === undefined || input.quote === null || (Array.isArray(input.quote) && input.quote.length === 0)) {
+      return {
+        error: `The triage task ${name} is already filed. To add the reporter's new details to it, pass quote with their message numbers from the Discord thread document. Nothing changed.`,
+      };
+    }
+    const summary = input.summary === undefined || input.summary === null ? "" : triageSummary(input.summary);
+    if (summary === null) {
+      return { error: `summary must be your own one-line description of what is new, 3-${SUMMARY_LIMIT} characters. Nothing changed.` };
+    }
+    const transcript = (await this.loadTranscript(record.threadId)) ?? emptyTranscript(record.threadId);
+    const quoted = quotedMessages(input.quote, transcript);
+    if (typeof quoted === "string") return { error: `${quoted} Nothing changed.` };
+    const added = quoted.filter((no) => !triage.quotedNos.includes(no));
+    if (added.length === 0) {
+      return { error: `Messages ${quoted.map((no) => `#${no}`).join(", ")} are already quoted in ${name}. Nothing changed.` };
+    }
+    const addedList = added.map((no) => `#${no}`).join(", ");
+
+    triage.quotedNos = [...triage.quotedNos, ...added].sort((a, b) => a - b);
+    await this.saveRecord(record);
+    const written = await this.serial(record.threadId, async () => {
+      const current = (await this.loadTranscript(record.threadId)) ?? transcript;
+      return this.writeReportDocuments(record, current);
+    });
+    await this.note(
+      triage.issueId,
+      `The reporter added details: ${addedList}. They are quoted in the **Reporter's words** document.${summary ? `\n\nThe liaison's summary: ${escapeMarkdown(summary)}` : ""}`,
+    );
+    const woke = await this.wakeIssue(triage.issueId, `discord-intake-triage-follow-up:${triage.issueId}:${added.join("-")}`);
+    const head = woke.queued
+      ? `Added messages ${addedList} to ${name} and woke its owner.`
+      : `Added messages ${addedList} to ${name}. Its owner could not be woken (${woke.reason}); the comment on ${name} tells the team.`;
+    return { content: written ? head : `${head} ${REPORT_NOT_WRITTEN}` };
   }
 
   // --- Deletion requests and moderator tools -------------------------------
@@ -2059,6 +2300,9 @@ export class ForumIntake {
     const report: ForgetReport = { threads: 0, messagesRemoved: 0, threadsPurged: 0, verified: false, problems: [] };
     const threadIds = ((await this.ctx.state.get(this.scope(userKey(userId)))) as string[] | null) ?? [];
     const removedTexts: string[] = [];
+    const purgeProblems: string[] = [];
+    /** Threads whose purge failed stay in the user's index, so running the request again retries them. */
+    const unfinished: string[] = [];
     for (const threadId of threadIds) {
       const record = await this.threadRecord(threadId);
       if (!record) continue;
@@ -2066,7 +2310,12 @@ export class ForumIntake {
       if (record.reporterId === userId) {
         const transcript = await this.loadTranscript(threadId);
         for (const entry of transcript?.entries ?? []) if (entry.text) removedTexts.push(entry.text);
-        if (record.state !== "deleted") await this.purgeThread(record, "A deletion request covered this thread's post");
+        const failed = record.state === "deleted" ? [] : await this.purgeThread(record, "A deletion request covered this thread's post");
+        if (failed.length) {
+          purgeProblems.push(`thread ${threadId}: could not delete ${failed.join(" and ")}`);
+          unfinished.push(threadId);
+          continue;
+        }
         // The purged record keeps no trace of who posted it.
         record.reporterId = null;
         await this.saveRecord(record);
@@ -2084,9 +2333,10 @@ export class ForumIntake {
         await this.note(record.issueId, `A deletion request purged ${removed.length} message${removed.length === 1 ? "" : "s"} from this task's documents.`);
       }
     }
-    await this.ctx.state.delete(this.scope(userKey(userId)));
+    if (unfinished.length) await this.ctx.state.set(this.scope(userKey(userId)), unfinished);
+    else await this.ctx.state.delete(this.scope(userKey(userId)));
     await this.ctx.state.delete(this.scope(dmRedirectKey(userId)));
-    report.problems = await this.verifyForgotten(userId, threadIds, removedTexts);
+    report.problems = [...purgeProblems, ...(await this.verifyForgotten(userId, threadIds, removedTexts))];
     report.verified = report.problems.length === 0;
     return report;
   }
@@ -2109,8 +2359,15 @@ export class ForumIntake {
       for (const triage of record.triage ?? []) docs.push([triage.issueId, REPORT_DOC_KEY]);
       for (const [issueId, key] of docs) {
         if (!issueId) continue;
-        const doc = await this.ctx.issues.documents.get(issueId, key, this.companyId).catch(() => null);
-        if (doc && contains(doc.body)) problems.push(`thread ${threadId}: the ${key} document still holds a copy`);
+        let body: string | null;
+        try {
+          body = (await this.ctx.issues.documents.get(issueId, key, this.companyId))?.body ?? null;
+        } catch (error) {
+          // A failed read proves nothing: the copy may still be there.
+          problems.push(`thread ${threadId}: the ${key} document could not be read back to check it (${errorMessage(error)})`);
+          continue;
+        }
+        if (body !== null && contains(body)) problems.push(`thread ${threadId}: the ${key} document still holds a copy`);
       }
     }
     return problems;
@@ -2164,19 +2421,31 @@ export class ForumIntake {
     });
   }
 
-  /** Purge everything stored from a thread: transcript, documents, quotes and indexes. */
-  private async purgeThread(record: IntakeThreadRecord, why: string): Promise<void> {
+  /**
+   * Purge everything stored from a thread: transcript, documents, quotes and
+   * indexes. The Discord thread document is left holding only
+   * PURGED_THREAD_BODY. Returns what could not be removed; while anything is
+   * left, the thread is not marked deleted and its authors stay indexed, so a
+   * deletion request can find it again and retry.
+   */
+  private async purgeThread(record: IntakeThreadRecord, why: string): Promise<string[]> {
     this.clearWakeTimer(record.threadId);
-    await this.serial(record.threadId, async () => {
+    const failed = await this.serial(record.threadId, async () => {
+      const left: string[] = [];
       const transcript = await this.loadTranscript(record.threadId);
       const authors = new Set<string>();
       if (record.reporterId) authors.add(record.reporterId);
       for (const entry of transcript?.entries ?? []) if (entry.authorId) authors.add(entry.authorId);
 
       await this.ctx.state.delete(this.scope(transcriptKey(record.threadId)));
-      if (record.issueId) await this.deleteDocument(record.issueId, TRANSCRIPT_DOC_KEY);
+      if (record.issueId) {
+        const replaced = await this.replaceDocument(record.issueId, TRANSCRIPT_DOC_KEY, TRANSCRIPT_DOC_TITLE, PURGED_THREAD_BODY);
+        if (!replaced.deleted) left.push(`the Discord thread document on ${record.identifier ?? record.issueId}`);
+        record.documentsStale = !replaced.written;
+      }
       for (const triage of record.triage ?? []) {
-        await this.deleteDocument(triage.issueId, REPORT_DOC_KEY);
+        const name = triage.identifier ?? triage.issueId;
+        if (!(await this.deleteDocument(triage.issueId, REPORT_DOC_KEY))) left.push(`the Reporter's words document on ${name}`);
         try {
           await this.ctx.issues.update(
             triage.issueId,
@@ -2184,6 +2453,7 @@ export class ForumIntake {
             this.companyId,
           );
         } catch (error) {
+          left.push(`the description of ${name}`);
           this.ctx.logger.error("Discord intake: could not purge a triage task's description", {
             issueId: triage.issueId,
             errorMessage: errorMessage(error),
@@ -2191,43 +2461,83 @@ export class ForumIntake {
         }
         await this.note(triage.issueId, `${why}. Its quoted words and details were purged from this task.`);
       }
-      for (const author of authors) await this.unindexUser(author, record.threadId);
-      record.state = "deleted";
-      record.disclosedTo = [];
+      if (left.length === 0) {
+        for (const author of authors) await this.unindexUser(author, record.threadId);
+        record.state = "deleted";
+        record.disclosedTo = [];
+      }
       await this.saveRecord(record);
+      return left;
     });
-    if (record.issueId) {
-      await this.note(record.issueId, `${why}. Everything stored from the thread was purged: the Discord thread document and any quoted report.`);
+    if (failed.length) {
+      this.ctx.logger.error("Discord intake: a purge left stored copies behind", { threadId: record.threadId, left: failed });
     }
+    if (record.issueId) {
+      await this.note(
+        record.issueId,
+        failed.length
+          ? `${why}. The purge is not finished: ${failed.join(" and ")} could not be removed and may still hold community words. A moderator's /community forget for the poster retries it.`
+          : `${why}. Everything stored from the thread was purged: the Discord thread document now says only that the post was deleted, and any quoted report is gone.`,
+      );
+    }
+    return failed;
   }
 
   private async deleteDocument(issueId: string, key: string): Promise<boolean> {
-    try {
-      await this.ctx.issues.documents.delete(issueId, key, this.companyId);
-      return true;
-    } catch (error) {
-      this.ctx.logger.error("Discord intake: could not delete a document", { issueId, key, errorMessage: errorMessage(error) });
-      return false;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        // The host answers a missing document with success.
+        await this.ctx.issues.documents.delete(issueId, key, this.companyId);
+        return true;
+      } catch (error) {
+        if (attempt === DOC_WRITE_ATTEMPTS) {
+          this.ctx.logger.error("Discord intake: could not delete a document", { issueId, key, errorMessage: errorMessage(error) });
+          return false;
+        }
+      }
+      await this.sleep(DOC_RETRY_DELAY_MS * attempt);
     }
   }
 
   /**
    * Write a document so that no earlier version survives: deleting removes it
-   * with all its revisions, then it is created fresh.
+   * with all its revisions, then it is created fresh. The host refuses to
+   * overwrite a document without its revision id, which the plugin SDK cannot
+   * pass, so the delete has to come first. Both steps are retried; a failure
+   * is logged, and the caller marks the thread so the next write repairs it.
+   * `deleted` says the old copy is gone, `written` that the new one is stored.
    */
-  private async replaceDocument(issueId: string, key: string, title: string, body: string): Promise<void> {
-    await this.deleteDocument(issueId, key);
-    try {
-      await this.ctx.issues.documents.upsert({ issueId, key, title, body, format: "markdown", companyId: this.companyId });
-    } catch (error) {
-      this.ctx.logger.error("Discord intake: could not write a document", { issueId, key, errorMessage: errorMessage(error) });
+  private async replaceDocument(
+    issueId: string,
+    key: string,
+    title: string,
+    body: string,
+  ): Promise<{ deleted: boolean; written: boolean }> {
+    if (!(await this.deleteDocument(issueId, key))) return { deleted: false, written: false };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await this.ctx.issues.documents.upsert({ issueId, key, title, body, format: "markdown", companyId: this.companyId });
+        return { deleted: true, written: true };
+      } catch (error) {
+        if (attempt === DOC_WRITE_ATTEMPTS) {
+          this.ctx.logger.error("Discord intake: could not write a document; the next write to its thread retries", {
+            issueId,
+            key,
+            errorMessage: errorMessage(error),
+          });
+          return { deleted: true, written: false };
+        }
+      }
+      await this.sleep(DOC_RETRY_DELAY_MS * attempt);
     }
   }
 
-  private async writeReportDocuments(record: IntakeThreadRecord, transcript: Transcript): Promise<void> {
+  /** Rewrite each triage task's quoted report. False when any write failed. */
+  private async writeReportDocuments(record: IntakeThreadRecord, transcript: Transcript): Promise<boolean> {
     const link = threadUrl(record.guildId, record.threadId);
+    let ok = true;
     for (const triage of record.triage ?? []) {
-      await this.replaceDocument(
+      const replaced = await this.replaceDocument(
         triage.issueId,
         REPORT_DOC_KEY,
         REPORT_DOC_TITLE,
@@ -2237,7 +2547,25 @@ export class ForumIntake {
           threadLink: link,
         }),
       );
+      ok &&= replaced.written;
     }
+    return ok;
+  }
+
+  /** Rewrite a thread's documents after a failed write, from what plugin state holds. */
+  private async repairDocuments(record: IntakeThreadRecord): Promise<void> {
+    if (!record.documentsStale || !record.issueId) return;
+    const issueId = record.issueId;
+    await this.serial(record.threadId, async () => {
+      if (record.state === "deleted") {
+        const replaced = await this.replaceDocument(issueId, TRANSCRIPT_DOC_KEY, TRANSCRIPT_DOC_TITLE, PURGED_THREAD_BODY);
+        record.documentsStale = !replaced.written;
+        await this.saveRecord(record);
+        return;
+      }
+      const transcript = await this.loadTranscript(record.threadId);
+      if (transcript) await this.saveTranscript(record, transcript);
+    });
   }
 
   // --- Wakes -------------------------------------------------------------------
@@ -2245,13 +2573,22 @@ export class ForumIntake {
   /**
    * Wake the task's owner at most once per cooldown and a few times a day per
    * thread. A wake held back by the cooldown fires when it ends (in memory: a
-   * restart drops it, and the next reporter message asks again).
+   * restart drops it, and the next reporter message asks again). Paused,
+   * escalated and deleted threads wake nobody. Only a wake the host queued
+   * counts toward the cooldown and the daily cap.
    */
-  private async maybeWake(threadId: string, idempotencyKey: string): Promise<void> {
+  private maybeWake(threadId: string, idempotencyKey: string): Promise<void> {
+    return this.serialOn(this.wakeQueues, threadId, () => this.maybeWakeNow(threadId, idempotencyKey));
+  }
+
+  private async maybeWakeNow(threadId: string, idempotencyKey: string): Promise<void> {
     const record = await this.threadRecord(threadId);
-    if (!record?.issueId || record.state !== "filed") return;
-    // A stopped bot's liaison is paused; queued wakes would all fire on resume.
-    if (this.killSwitch && this.killSwitch.current !== "running") return;
+    if (!record?.issueId || record.state !== "filed" || record.escalated) return;
+    // A stopped bot's liaison is paused, so the wake waits for /community resume.
+    if (this.killSwitch && this.killSwitch.current !== "running") {
+      await this.oweWake(threadId);
+      return;
+    }
     const now = this.now();
     const day = utcDay(now);
     const wakes = record.wakes?.day === day ? { ...record.wakes } : { lastAt: record.wakes?.lastAt ?? null, day, count: 0 };
@@ -2271,11 +2608,39 @@ export class ForumIntake {
       }
       return;
     }
+    if (!(await this.wakeIssue(record.issueId, idempotencyKey)).queued) return;
     wakes.lastAt = now;
     wakes.count += 1;
     record.wakes = wakes;
     await this.saveRecord(record);
-    await this.wake(record.issueId, idempotencyKey);
+  }
+
+  /** Remember a thread that got a waking message while the bot was stopped. */
+  private oweWake(threadId: string): Promise<void> {
+    return this.serialOn(this.wakeQueues, OWED_WAKES_KEY, async () => {
+      const owed = ((await this.ctx.state.get(this.scope(OWED_WAKES_KEY))) as string[] | null) ?? [];
+      if (!owed.includes(threadId)) await this.ctx.state.set(this.scope(OWED_WAKES_KEY), [...owed, threadId]);
+    });
+  }
+
+  /**
+   * After /community resume: wake each thread that got a waking message while
+   * the bot was stopped, once, within the usual cooldown and daily cap. Only
+   * asks the host for wakes, never Discord. Never throws.
+   */
+  async wakeOwedThreads(): Promise<void> {
+    try {
+      const owed = await this.serialOn(this.wakeQueues, OWED_WAKES_KEY, async () => {
+        const list = ((await this.ctx.state.get(this.scope(OWED_WAKES_KEY))) as string[] | null) ?? [];
+        if (list.length) await this.ctx.state.delete(this.scope(OWED_WAKES_KEY));
+        return list;
+      });
+      for (const threadId of owed) await this.maybeWake(threadId, `discord-intake-resume:${threadId}:${this.now()}`);
+    } catch (error) {
+      this.ctx.logger.error("Discord intake: could not wake the threads that got messages while the bot was stopped", {
+        errorMessage: errorMessage(error),
+      });
+    }
   }
 
   private clearWakeTimer(threadId: string): void {
@@ -2284,25 +2649,32 @@ export class ForumIntake {
     this.wakeTimers.delete(threadId);
   }
 
-  private async wake(issueId: string, idempotencyKey: string): Promise<void> {
+  /**
+   * Reopen a closed task and ask the host to wake its assignee. Cancelled and
+   * backlog tasks stay as they are. A refusal (no assignee, blocked, over
+   * budget, a paused agent) is logged; whatever prompted the wake is already
+   * recorded either way.
+   */
+  private async wakeIssue(issueId: string, idempotencyKey: string): Promise<{ queued: boolean; reason: string }> {
     try {
       // A reply on a closed task ("still broken") reopens it so the owner wakes.
-      // Cancelled and backlog tasks stay as they are.
       const issue = await this.ctx.issues.get(issueId, this.companyId);
       if (issue?.status === "done") await this.ctx.issues.update(issueId, { status: "todo" }, this.companyId);
     } catch (error) {
       this.ctx.logger.warn("Discord intake: could not reopen a closed task", { issueId, errorMessage: errorMessage(error) });
     }
     try {
-      await this.ctx.issues.requestWakeup(issueId, this.companyId, {
+      const result = await this.ctx.issues.requestWakeup(issueId, this.companyId, {
         reason: "discord_forum_intake",
         contextSource: "discord.forum-intake",
         idempotencyKey,
       });
+      if (result.queued) return { queued: true, reason: "" };
+      this.ctx.logger.warn("Discord intake: the host did not queue a wakeup", { issueId });
+      return { queued: false, reason: "Paperclip did not queue a run" };
     } catch (error) {
-      // Closed, blocked, or over-budget tasks are not wakeable; the message is
-      // already recorded either way.
-      this.ctx.logger.debug("Discord intake: owner wakeup skipped", { issueId, errorMessage: errorMessage(error) });
+      this.ctx.logger.warn("Discord intake: the host refused a wakeup", { issueId, errorMessage: errorMessage(error) });
+      return { queued: false, reason: errorMessage(error) };
     }
   }
 
@@ -2384,11 +2756,15 @@ export class ForumIntake {
 
   /** Run `work` after everything already queued for `key` (a thread id). */
   private serial<T>(key: string, work: () => Promise<T>): Promise<T> {
-    const previous = this.threadQueues.get(key) ?? Promise.resolve();
+    return this.serialOn(this.threadQueues, key, work);
+  }
+
+  private serialOn<T>(queues: Map<string, Promise<unknown>>, key: string, work: () => Promise<T>): Promise<T> {
+    const previous = queues.get(key) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(work);
-    this.threadQueues.set(key, next);
+    queues.set(key, next);
     const release = () => {
-      if (this.threadQueues.get(key) === next) this.threadQueues.delete(key);
+      if (queues.get(key) === next) queues.delete(key);
     };
     next.then(release, release);
     return next;
@@ -2483,18 +2859,27 @@ export class ForumIntake {
     return ((await this.ctx.state.get(this.scope(transcriptKey(threadId)))) as Transcript | null) ?? null;
   }
 
-  /** Save the transcript and rewrite every document built from it. Callers hold the thread's queue. */
+  /**
+   * Save the transcript and rewrite every document built from it. Callers hold
+   * the thread's queue. A failed write marks the thread, and the next save (or
+   * `repairDocuments`) writes everything again from state.
+   */
   private async saveTranscript(record: IntakeThreadRecord, transcript: Transcript): Promise<void> {
     await this.ctx.state.set(this.scope(transcriptKey(record.threadId)), transcript);
+    let written = true;
     if (record.issueId) {
-      await this.replaceDocument(
+      const replaced = await this.replaceDocument(
         record.issueId,
         TRANSCRIPT_DOC_KEY,
         TRANSCRIPT_DOC_TITLE,
         renderTranscriptDocument(transcript, threadUrl(record.guildId, record.threadId)),
       );
+      written = replaced.written;
     }
-    await this.writeReportDocuments(record, transcript);
+    if (!(await this.writeReportDocuments(record, transcript))) written = false;
+    if (Boolean(record.documentsStale) === !written) return;
+    record.documentsStale = !written;
+    await this.saveRecord(record);
   }
 
   private async indexUser(userId: string, threadId: string): Promise<void> {
@@ -2556,6 +2941,26 @@ function draftHash(text: string | null, tag: string | null): string {
   return textHash(text ?? `tag:${tag ?? ""}`);
 }
 
+/** The liaison's one-line summary, cleaned; null when it is not 3 to SUMMARY_LIMIT characters. */
+function triageSummary(value: unknown): string | null {
+  const summary = typeof value === "string" ? stripInvisible(value).replace(/\s+/g, " ").trim() : "";
+  return summary.length >= 3 && summary.length <= SUMMARY_LIMIT ? summary : null;
+}
+
+/** The transcript numbers a triage form quotes, or why they can't be quoted. */
+function quotedMessages(requested: unknown, transcript: Transcript): number[] | string {
+  if (!Array.isArray(requested) || requested.length > MAX_QUOTES || !requested.every((n) => Number.isInteger(n))) {
+    return `quote must list up to ${MAX_QUOTES} message numbers from the Discord thread document (default [1], the post).`;
+  }
+  const quotedNos = [...new Set(requested as number[])];
+  for (const no of quotedNos) {
+    const entry = transcript.entries.find((e) => e.no === no);
+    if (!entry) return `There is no message #${no} stored for this thread.`;
+    if (entry.role === "bot") return `Message #${no} is the bot's own post; quote what community members wrote.`;
+  }
+  return quotedNos;
+}
+
 function triageDescription(input: {
   kind: IntakeKind;
   agentName: string;
@@ -2582,7 +2987,12 @@ function triageDescription(input: {
     `**Discord thread:** ${input.link}`,
     `**Community thread task:** ${taskLink(input.intakeIdentifier)} (the liaison relays your outcome to the community).`,
     "",
-    'When you decide, add a line starting "Public reason:" that the liaison can share with the community. Never put task IDs, links or internal details in it.',
+    "**When you decide**, comment exactly these two lines, each at the start of its own line and without formatting. The liaison reads the latest pair and tells the community:",
+    "",
+    "Verdict: <Triaged | Planned | In progress | Fixed | Won't do | Duplicate of ABC-123>",
+    "Public reason: <one or two sentences the community can read>",
+    "",
+    "For Duplicate, name the other report's Discord intake task (its community thread task, not a triage or engineering task). Never put task IDs, links or internal details in the public reason.",
   );
   return lines.join("\n");
 }

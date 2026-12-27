@@ -32,13 +32,16 @@ function makeCtx() {
   return { ctx: fake as unknown as PluginContext, fake };
 }
 
-function makeIntake(overrides: Partial<Record<"liaisonAgentIds" | "forgetUser" | "releaseThread", unknown>> = {}) {
+function makeIntake(
+  overrides: Partial<Record<"liaisonAgentIds" | "forgetUser" | "releaseThread" | "wakeOwedThreads", unknown>> = {},
+) {
   const fake = {
     liaisonAgentIds: vi.fn(async () => ["agent-2"]),
     forgetUser: vi.fn(
       async (): Promise<ForgetReport> => ({ threads: 2, threadsPurged: 1, messagesRemoved: 3, verified: true, problems: [] }),
     ),
     releaseThread: vi.fn(async () => "Released: filed as a normal report (FOG-9 in Paperclip)."),
+    wakeOwedThreads: vi.fn(async () => {}),
     ...overrides,
   };
   return { intake: fake as unknown as ForumIntake, fake };

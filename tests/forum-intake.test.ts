@@ -7,7 +7,7 @@ import {
   SECURITY_REPLY,
   THREAT_MESSAGE,
 } from "../src/approved-texts.js";
-import { dmRedirectKey, ForumIntake, parseIntakeSettings, SlidingWindowLimiter } from "../src/forum-intake.js";
+import { dmRedirectKey, ForumIntake, parseIntakeSettings, PURGED_THREAD_BODY, SlidingWindowLimiter } from "../src/forum-intake.js";
 import { KillSwitch } from "../src/kill-switch.js";
 import { readStateLikeHost } from "./host-fidelity.js";
 import type { MessageCreateEvent } from "../src/gateway.js";
@@ -112,6 +112,8 @@ class FakeDiscord {
       }
     }
     if ((match = path.match(/^\/channels\/(\d+)\/messages$/)) && method === "POST") {
+      const error = this.channelErrors.get(match[1]!);
+      if (error) return respond(error, { message: "Missing Access" });
       const id = snowflake("9000000000");
       this.posts.push({ channelId: match[1]!, id, body });
       return respond(200, { id });
@@ -242,11 +244,21 @@ function buildHost() {
         comments.push({ issueId, body });
         return { id: `c-${comments.length}`, issueId, body };
       }),
-      requestWakeup: vi.fn(async () => ({ queued: true, runId: null })),
+      // Refuses as the host does: no assignee, or a status nobody can be woken in.
+      requestWakeup: vi.fn(async (issueId: string) => {
+        const issue = issues.find((i) => i.id === issueId);
+        if (!issue?.assigneeAgentId) throw new Error("Issue has no assigned agent to wake");
+        if (["backlog", "done", "cancelled"].includes(issue.status)) throw new Error(`Issue is not wakeable in status: ${issue.status}`);
+        return { queued: true, runId: `run-${issueId}` };
+      }),
       documents: {
         get: vi.fn(async (issueId: string, key: string) => docs.get(`${issueId}/${key}`) ?? null),
         list: vi.fn(async (issueId: string) => [...docs.values()].filter((d) => d.issueId === issueId)),
         upsert: vi.fn(async (input: Json) => {
+          // The host refuses to overwrite a document without its latest revision id, which the SDK cannot pass.
+          if (docs.has(`${input.issueId}/${input.key}`)) {
+            throw new Error("Document update requires baseRevisionId. GET the current document, read its body and latestRevisionId, then set baseRevisionId to that latestRevisionId when updating.");
+          }
           revision += 1;
           const doc = { issueId: input.issueId, key: input.key, title: input.title, body: input.body, revision };
           docs.set(`${input.issueId}/${input.key}`, doc);
@@ -356,6 +368,16 @@ function submitEdit(rig: Rig, customId: string, text: string, userId = APPROVER)
   }) as Promise<Json>;
 }
 
+/** Reject the latest staff-channel draft: the Reject button, then its reason modal. */
+async function rejectLatestDraft(rig: Rig, reason = "", userId = APPROVER): Promise<Json> {
+  const modal = await click(rig, buttonIds(rig.discord.postsIn(STAFF).at(-1)!.body).Reject!, userId);
+  return rig.intake.handleDraftInteraction({
+    type: 5,
+    data: { custom_id: modal.data.custom_id, components: [{ type: 1, components: [{ type: 4, custom_id: "reason", value: reason }] }] },
+    member: { user: { id: userId } },
+  }) as Promise<Json>;
+}
+
 function drafts(rig: Rig): Json[] {
   return [...rig.state.entries()].filter(([key]) => key.includes(":intake_draft_")).map(([, value]) => value as Json);
 }
@@ -433,6 +455,23 @@ describe("parseIntakeSettings", () => {
     ).toMatch(/intakeDraftApproverIds is empty/);
   });
 
+  it("reads allowed link sites written as URLs as their hostnames, and rejects entries with no hostname", () => {
+    const { settings, errors } = parseIntakeSettings({
+      intakeForums: forums,
+      intakeAllowedLinkHosts: ["https://flippd.gg", "https://Flippd.gg/path?x=1", "help.flippd.gg", "http://status.flippd.gg:8080/"],
+    });
+    expect(errors).toEqual([]);
+    expect(settings!.allowedLinkHosts).toEqual(["flippd.gg", "help.flippd.gg", "status.flippd.gg"]);
+
+    const bad = parseIntakeSettings({ intakeForums: forums, intakeAllowedLinkHosts: ["flippd.gg", "https://", "not a site", "ftp://files.flippd.gg"] });
+    expect(bad.settings!.allowedLinkHosts).toEqual(["flippd.gg"]);
+    expect(bad.errors).toEqual([
+      "intakeAllowedLinkHosts[1] must be a website's hostname, such as flippd.gg",
+      "intakeAllowedLinkHosts[2] must be a website's hostname, such as flippd.gg",
+      "intakeAllowedLinkHosts[3] must be a website's hostname, such as flippd.gg",
+    ]);
+  });
+
   it("rejects unknown template kinds", () => {
     const { settings, errors } = parseIntakeSettings({ intakeForums: forums, intakeTemplateKinds: ["status", "apology"] });
     expect([...settings!.templateKinds]).toEqual(["status"]);
@@ -467,14 +506,14 @@ describe("filing a forum post", () => {
     await post(rig, THREAD, { forum: FEATURE_FORUM });
     expect(rig.issues[0]!.assigneeAgentId).toBe(LIAISON);
     expect(rig.issues[0]!.title).toBe("Community feature request from Discord");
-    expect(rig.issues[0]!.description).toContain("discord_intake_triage");
+    expect(rig.issues[0]!.description).toContain("with its triage form");
   });
 
   it("files for the owner, with no public replies, when the liaison name matches no agent", async () => {
     const rig = setup(modeConfig("live", { intakeLiaisonAgent: "Apron" }));
     await post(rig);
     expect(rig.issues[0]!.assigneeAgentId).toBe(SKILLSHOT);
-    expect(rig.issues[0]!.description).not.toContain("discord_intake_triage");
+    expect(rig.issues[0]!.description).not.toContain("triage form");
     expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
   });
 
@@ -695,6 +734,164 @@ describe("waking the liaison", () => {
     expect(host.ctx.issues.requestWakeup).not.toHaveBeenCalled();
     expect(host.issues).toHaveLength(1);
   });
+
+  it("counts a wake toward the cooldown and cap only when the host queued it, and warns when it did not", async () => {
+    const rig = setup(modeConfig("live", { intakeMaxWakesPerThreadPerDay: 2 }));
+    const wake = rig.ctx.issues.requestWakeup;
+    // The liaison is paused, say: the host answers without queueing a run.
+    wake.mockResolvedValueOnce({ queued: false, runId: null });
+    await post(rig);
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(record(rig).wakes).toBeUndefined();
+    expect(rig.ctx.logger.warn).toHaveBeenCalledWith("Discord intake: the host did not queue a wakeup", { issueId: "issue-1" });
+
+    // Not held back by a cooldown the refused wake never earned.
+    await say(rig, "hello?");
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(record(rig).wakes).toMatchObject({ count: 1 });
+
+    wake.mockRejectedValueOnce(new Error("Agent is over budget"));
+    await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+    await say(rig, "anyone?");
+    expect(rig.ctx.logger.warn).toHaveBeenCalledWith("Discord intake: the host refused a wakeup", {
+      issueId: "issue-1",
+      errorMessage: "Agent is over budget",
+    });
+    expect(record(rig).wakes).toMatchObject({ count: 1 });
+    await say(rig, "still there?");
+    expect(wake).toHaveBeenCalledTimes(4);
+    expect(record(rig).wakes).toMatchObject({ count: 2 });
+  });
+
+  it("wakes for a reporter's edit that changes their words, not for a link preview or a member's edit", async () => {
+    const rig = setup(modeConfig("live"));
+    const wake = rig.ctx.issues.requestWakeup;
+    await post(rig);
+    const theirs = await say(rig, "a member's words", NEIGHBOUR);
+    expect(wake).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+    await rig.intake.handleMessageUpdate({ id: THREAD, channel_id: THREAD, content: "Crashes on settings. Version 1.4.2, iPhone 15.", author: REPORTER });
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(rig.doc("issue-1")).toContain("Version 1.4.2, iPhone 15.");
+
+    // Discord's update when it adds a link preview: same words.
+    await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+    const notes = rig.commentsOn("issue-1").length;
+    await rig.intake.handleMessageUpdate({ id: THREAD, channel_id: THREAD, content: "Crashes on settings. Version 1.4.2, iPhone 15.", author: REPORTER });
+    await rig.intake.handleMessageUpdate({ id: theirs.id, channel_id: THREAD, content: "a member's new words", author: NEIGHBOUR });
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(rig.commentsOn("issue-1")).toHaveLength(notes + 1);
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/Message #2 was edited/);
+  });
+
+  it("records messages while the bot is stopped and wakes each such thread once on resume", async () => {
+    const rig = setup(modeConfig("live"));
+    const killSwitch = await runningSwitch(rig);
+    const intake = makeIntake(rig.host, modeConfig("live"), { killSwitch });
+    const wake = rig.ctx.issues.requestWakeup;
+    await intake.handleThreadCreate(rig.discord.newPost(THREAD));
+    await intake.handleThreadCreate(rig.discord.newPost(THREAD_B, { author: NEIGHBOUR }));
+    await intake.handleThreadCreate(rig.discord.newPost("500000000000000003"));
+    expect(wake).toHaveBeenCalledTimes(3);
+
+    await killSwitch.stop(rig.ctx, COMPANY, MODERATOR.id);
+    await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+    const said = (content: string, author: Json, threadId: string) =>
+      intake.handleMessage({ id: snowflake("4000000000"), channel_id: threadId, guild_id: GUILD, type: 0, content, author } as MessageCreateEvent);
+    await said("any news?", REPORTER, THREAD);
+    await said("and another thing", REPORTER, THREAD);
+    await said("me too", NEIGHBOUR, THREAD_B);
+    // A member's message never wakes anyone, stopped or not.
+    await said("just a member", NEIGHBOUR, "500000000000000003");
+    expect(rig.doc("issue-1")).toContain("and another thing");
+    expect(rig.doc("issue-2")).toContain("me too");
+    expect(wake).toHaveBeenCalledTimes(3);
+
+    await killSwitch.resume(rig.ctx, COMPANY, MODERATOR.id);
+    await intake.wakeOwedThreads();
+    expect(wake.mock.calls.slice(3).map((call: unknown[]) => call[0])).toEqual(["issue-1", "issue-2"]);
+    await intake.wakeOwedThreads();
+    expect(wake).toHaveBeenCalledTimes(5);
+  });
+
+  it("wakes nobody for a paused thread, and tells the liaison to finish", async () => {
+    const rig = setup(modeConfig("live"));
+    const wake = rig.ctx.issues.requestWakeup;
+    await post(rig);
+    await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+    await say(rig, "i hacked the admin panel");
+    expect(record(rig).state).toBe("paused");
+    wake.mockClear();
+
+    await vi.advanceTimersByTimeAsync(11 * 60 * 1000);
+    await say(rig, "hello??");
+    await rig.intake.handleMessageUpdate({ id: THREAD, channel_id: THREAD, content: "new details in my post", author: REPORTER });
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+    expect(wake).not.toHaveBeenCalled();
+    expect(await reply(rig, { kind: "logged", text: "Thanks!" })).toEqual({
+      error:
+        "This thread is paused for the team: a message in it was routed privately and a person is handling it. Nothing was sent. Finish the intake task; the team takes it from here.",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe("escalating a thread", () => {
+  const escalate = (rig: Rig, reason: unknown, agentId = LIAISON) =>
+    rig.intake.escalate({ agentId, task: "FOG-1", reason }) as Promise<Json>;
+
+  it("alerts staff with the reason, comments it on the task, and later messages wake nobody and reopen nothing", async () => {
+    const rig = setup(modeConfig("live", { intakeWakeCooldownMinutes: 0 }));
+    await post(rig);
+    const result = await escalate(rig, "The reporter says they were charged twice; billing needs a person.");
+    expect(result).toEqual({
+      content: "Escalated to the team: The reporter says they were charged twice; billing needs a person. Staff were alerted in Discord.",
+    });
+    const [alert] = rig.discord.postsIn(STAFF);
+    expect(alert!.body.content).toBe(
+      [
+        "**Escalated by Apron Card** (the community liaison): The reporter says they were charged twice; billing needs a person.",
+        `Discord thread: <https://discord.com/channels/${GUILD}/${THREAD}>`,
+        "Paperclip task: FOG-1",
+      ].join("\n"),
+    );
+    expect(rig.discord.postsIn(THREAD)).toEqual([]);
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/escalated this thread to the team: The reporter says they were charged twice/);
+    expect(record(rig).escalated).toMatchObject({ reason: "The reporter says they were charged twice; billing needs a person." });
+
+    rig.issues[0]!.status = "done";
+    rig.ctx.issues.requestWakeup.mockClear();
+    await say(rig, "still waiting on my refund");
+    expect(rig.doc("issue-1")).toContain("still waiting on my refund");
+    expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
+    expect(rig.issues[0]!.status).toBe("done");
+
+    expect((await escalate(rig, "Again.")).error).toMatch(/already escalated/);
+    expect(rig.discord.postsIn(STAFF)).toHaveLength(1);
+  });
+
+  it("escalates nothing when the staff alert can't be posted", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    rig.discord.channelErrors.set(STAFF, 403);
+    const result = await escalate(rig, "Needs a person.");
+    expect(result.error).toBe(
+      "The staff alert could not be posted: Discord refused: the bot lacks permission in that channel. Nothing was escalated.",
+    );
+    expect(record(rig).escalated).toBeUndefined();
+    expect(rig.commentsOn("issue-1").join("\n")).not.toMatch(/escalated/);
+  });
+
+  it("needs a reason from the forum's liaison", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    expect((await escalate(rig, "  ")).error).toMatch(/reason is required/);
+    expect((await escalate(rig, "x".repeat(501))).error).toMatch(/longer than 500 characters/);
+    expect((await escalate(rig, "Needs a person.", SKILLSHOT)).error).toMatch(/can escalate its Discord threads/);
+    expect(rig.discord.postsIn(STAFF)).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -773,7 +970,9 @@ describe("liaison replies by mode", () => {
     const other = await reply(rig, { task: "FOG-99", kind: "logged", text: "hi" });
     expect((other as Json).error).toMatch(/not a Discord forum intake task/);
     const byId = await reply(rig, { task: "issue-1", kind: "logged", text: "Thanks for the report." });
-    expect((byId as Json).content).toMatch(/Posted to the Discord thread/);
+    expect((byId as Json).content).toBe(
+      `Posted in the Discord thread: https://discord.com/channels/${GUILD}/${THREAD}\nText sent:\n${DISCLOSURE}\nThanks for the report.`,
+    );
     expect(rig.discord.postsIn(THREAD)).toHaveLength(1);
   });
 
@@ -831,6 +1030,7 @@ describe("liaison replies by mode", () => {
     expect(rig.discord.postsIn(THREAD)[1]!.body.content).toMatch(/- What steps lead to it, starting from opening Flippd\?/);
     expect(rig.discord.postsIn(STAFF)).toHaveLength(1);
 
+    await rejectLatestDraft(rig);
     const apology = await reply(rig, { kind: "apology", text: "Sorry about this." });
     expect((apology as Json).content).toMatch(/Queued for approval/);
   });
@@ -841,6 +1041,7 @@ describe("liaison replies by mode", () => {
     expect(((await reply(rig, { kind: "logged", text: "Thanks, logged for the team." })) as Json).content).toMatch(/Posted/);
     for (const kind of ["wont_do", "apology", "other"]) {
       expect(((await reply(rig, { kind, text: `A ${kind} reply.` })) as Json).content).toMatch(/Queued for approval/);
+      await rejectLatestDraft(rig);
     }
     // Safety is the approved fixed message, never the agent's words, and still waits for a person.
     expect(((await reply(rig, { kind: "safety", text: "Please call me." })) as Json).error).toMatch(/fixed, approved wording/);
@@ -908,9 +1109,26 @@ describe("liaison replies by mode", () => {
     await post(rig);
     rig.discord.threads.get(THREAD)!.applied_tags = ["800"];
     const result = (await reply(rig, { kind: "status", slots: { status: "triaged" }, tag: "triaged" })) as Json;
-    expect(result.content).toMatch(/set the tag "Triaged"/);
+    expect(result.content).toMatch(/^Posted in the Discord thread: \S+\nSet the tag "Triaged"\.\nText sent:\n/);
     expect(rig.discord.tagNames(THREAD)).toEqual(["Triaged", "Crash"]);
     expect(((await reply(rig, { kind: "logged", tag: "Secret" })) as Json).error).toMatch(/not a tag you can set/);
+  });
+
+  it("posts the text when the tag can't be set, and says the tag was not set", async () => {
+    const rig = setup(modeConfig("live", { intakeAllowedLinkHosts: ["https://flippd.gg"] }));
+    await post(rig);
+    // Without access to the forum, its tags can't be read.
+    rig.discord.channelErrors.set(BUG_FORUM, 403);
+    const result = (await reply(rig, { kind: "status", text: "Fixed in 1.4.3, see https://flippd.gg/changelog", tag: "Fixed" })) as Json;
+    const sent = `${DISCLOSURE}\nFixed in 1.4.3, see <https://flippd.gg/changelog>`;
+    expect(result).toEqual({
+      content: `Posted in the Discord thread: https://discord.com/channels/${GUILD}/${THREAD}\nThe tag could not be set: Could not read the forum's tags from Discord.\nText sent:\n${sent}`,
+    });
+    expect(rig.discord.postsIn(THREAD).map((p) => p.body.content)).toEqual([sent]);
+    expect(rig.discord.tagNames(THREAD)).toEqual([]);
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/replied in the \[Discord thread\].*The tag could not be set/);
+    // A tag-only reply that fails changes nothing.
+    expect(((await reply(rig, { kind: "status", tag: "Fixed" })) as Json).error).toMatch(/Could not read the forum's tags/);
   });
 
   it("corrects and deletes the bot's own posts, and only those", async () => {
@@ -1062,7 +1280,7 @@ describe("possible duplicates", () => {
     expect(description(rig, "FOG-2")).toContain("[FOG-1](/FOG/issues/FOG-1)");
 
     const result = (await reply(rig, { task: "FOG-2", kind: "duplicate", slots: { duplicateOf: "FOG-1" } })) as Json;
-    expect(result.content).toMatch(/Posted to the Discord thread and set the tag "Duplicate"/);
+    expect(result.content).toMatch(/^Posted in the Discord thread: \S+\nSet the tag "Duplicate"\.\nText sent:\n/);
     expect(rig.discord.tagNames(THREAD_B)).toEqual(["Duplicate"]);
     expect(rig.commentsOn("issue-2").at(-1)).toMatch(/^Marked as a duplicate of \[FOG-1\]\(\/FOG\/issues\/FOG-1\)/);
     expect(rig.commentsOn("issue-1").at(-1)).toMatch(/^\[FOG-2\]\(\/FOG\/issues\/FOG-2\) .* was marked as a duplicate of this task/);
@@ -1122,7 +1340,8 @@ describe("possible duplicates", () => {
 
 describe("draft buttons", () => {
   async function drafted(text = "We can't take this on right now.", extra: Json = {}) {
-    const rig = setup(modeConfig("draft"));
+    // No cooldown, so the liaison's wake on a decision is not held back behind the filing's.
+    const rig = setup(modeConfig("draft", { intakeWakeCooldownMinutes: 0 }));
     await post(rig);
     await reply(rig, { kind: "wont_do", text, ...extra });
     return { rig, ids: buttonIds(rig.discord.postsIn(STAFF)[0]!.body) };
@@ -1191,14 +1410,39 @@ describe("draft buttons", () => {
     expect(sent!.body.content).not.toMatch(/<@|\u200B/);
   });
 
-  it("Reject posts nothing", async () => {
+  it("Reject asks for a reason, posts nothing, puts the reason on the task and wakes the liaison", async () => {
     const { rig, ids } = await drafted();
-    const response = await click(rig, ids.Reject!);
+    const modal = await click(rig, ids.Reject!);
+    expect(modal.type).toBe(9);
+    expect(drafts(rig)[0]!.status).toBe("pending");
+    rig.ctx.issues.requestWakeup.mockClear();
+
+    const response = await rejectLatestDraft(rig, "Too blunt; say we'll look again next season.");
     expect(response.data.content).toMatch(/Rejected by Discord user ID/);
     expect(rig.discord.postsIn(THREAD)).toEqual([]);
     expect((await click(rig, ids.Send!)).data.content).toMatch(/already rejected/);
     expect(rig.discord.postsIn(THREAD)).toEqual([]);
-    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/rejected the draft/);
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/rejected the draft wont_do reply.*\n\n> Too blunt; say we'll look again next season\./s);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledWith("issue-1", COMPANY, expect.anything());
+  });
+
+  it("allows one waiting draft per thread, and a new one once staff decide", async () => {
+    const { rig, ids } = await drafted();
+    const second = await reply(rig, { kind: "apology", text: "Sorry about that." });
+    expect(second).toEqual({
+      error: "A reply is already waiting for staff approval in this thread (wont_do). Nothing new was drafted. Wait for the team's decision.",
+    });
+    expect(rig.discord.postsIn(STAFF)).toHaveLength(1);
+
+    rig.ctx.issues.requestWakeup.mockClear();
+    expect((await click(rig, ids.Send!)).data.content).toMatch(/^Sent\./m);
+    // The liaison is woken to see the outcome.
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
+    const third = (await reply(rig, { kind: "apology", text: "Sorry about that." })) as Json;
+    expect(third.content).toBe(
+      "Queued for approval in the staff channel. A person approves the exact text before anything reaches the thread; you'll see the outcome on FOG-1.\nText drafted:\nSorry about that.",
+    );
   });
 });
 
@@ -1212,7 +1456,8 @@ describe("sensitive content", () => {
     expect(rig.issues).toHaveLength(1);
     const stub = rig.issues[0]!;
     expect(stub.originKind).toBe(PRIVATE_ORIGIN);
-    expect(stub.assigneeAgentId).toBeUndefined();
+    // Assigned to the owner and woken, so someone in Paperclip is told; it holds no content.
+    expect(stub.assigneeAgentId).toBe(SKILLSHOT);
     expect(rig.paperclipText()).not.toMatch(/want to die|app is broken|nothing works/);
     expect(rig.docs.size).toBe(0);
     expect(rig.storedText()).not.toMatch(/want to die/);
@@ -1221,7 +1466,8 @@ describe("sensitive content", () => {
     expect(rig.discord.postsIn(PRIVATE_ALERTS)).toHaveLength(1);
     const [fixed] = rig.discord.postsIn(THREAD);
     expect(fixed!.body.content).toBe(`${DISCLOSURE}\n${SAFETY_MESSAGE}`);
-    expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledWith(stub.id, COMPANY, expect.anything());
 
     expect(((await reply(rig, { kind: "logged", text: "hi" })) as Json).error).toMatch(/not a Discord forum intake task/);
     await say(rig, "are you there?");
@@ -1254,7 +1500,8 @@ describe("sensitive content", () => {
       expect(alert.includes("Moderators: please hide the post.")).toBe(hide);
       expect(rig.discord.postsIn(PRIVATE_ALERTS)).toHaveLength(1);
       expect(rig.discord.postsIn(THREAD).map((p) => p.body.content)).toEqual(fixedReply ? [`${DISCLOSURE}\n${fixedReply}`] : []);
-      expect(rig.ctx.issues.requestWakeup).not.toHaveBeenCalled();
+      // Only the content-free stub's owner is woken.
+      expect(rig.ctx.issues.requestWakeup.mock.calls.map((call: unknown[]) => call[0])).toEqual([rig.issues[0]!.id]);
     });
   }
 
@@ -1371,8 +1618,9 @@ describe("edits, deletes and purges", () => {
     await say(rig, "more words from me", NEIGHBOUR);
     await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "Settings crash on open", details: { steps: "open settings" } });
     await rig.intake.handleThreadDelete({ id: THREAD, guild_id: GUILD });
-    expect(rig.docs.size).toBe(0);
-    expect(rig.revisions).toEqual([]);
+    // Only the placeholder is left, so a missing document never reads as "deleted".
+    expect([...rig.docs.values()].map((d) => [d.issueId, d.key, d.body])).toEqual([["issue-1", "discord-thread", PURGED_THREAD_BODY]]);
+    expect(rig.revisions.map((r) => r.body)).toEqual([PURGED_THREAD_BODY]);
     expect(rig.storedText()).not.toMatch(/more words from me|crashes when I open settings|open settings/);
     expect(record(rig).state).toBe("deleted");
     expect(rig.state.has(`company:${COMPANY}:intake_user_${NEIGHBOUR.id}`)).toBe(false);
@@ -1429,6 +1677,101 @@ describe("triage form", () => {
       /file triage tasks/,
     );
     expect(rig.issues).toHaveLength(1);
+  });
+
+  it("asks the owner for a parseable verdict and a public reason", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "Settings crash on open" });
+    const lines = rig.issues[1]!.description.split("\n");
+    expect(lines).toContain("Verdict: <Triaged | Planned | In progress | Fixed | Won't do | Duplicate of ABC-123>");
+    expect(lines).toContain("Public reason: <one or two sentences the community can read>");
+  });
+
+  it("a follow-up adds the reporter's new messages to the triage task, reopens it and wakes its owner", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "Settings crash on open" });
+    const triage = rig.issues[1]!;
+    triage.status = "done";
+    await say(rig, "It also happens on my iPad since 1.4.3");
+    await say(rig, "and on the web app");
+    rig.ctx.issues.requestWakeup.mockClear();
+
+    const missing = (await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1" })) as Json;
+    expect(missing.error).toMatch(/already filed.*pass quote with their message numbers/);
+
+    const result = (await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", quote: [2, 3], summary: "Also on iPad and web" })) as Json;
+    expect(result).toEqual({ content: "Added messages #2, #3 to FOG-2 and woke its owner." });
+    const report = rig.doc("issue-2", "discord-report")!;
+    expect(report).toContain("The app crashes when I open settings.");
+    expect(report).toContain("It also happens on my iPad since 1.4.3");
+    expect(report).toContain("and on the web app");
+    const comment = rig.commentsOn("issue-2").at(-1)!;
+    expect(comment).toMatch(/^The reporter added details: #2, #3\./);
+    expect(comment).toContain("Also on iPad and web");
+    expect(rig.paperclipText()).not.toMatch(/iPad since|web app/);
+    expect(triage.status).toBe("todo");
+    expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledWith("issue-2", COMPANY, expect.anything());
+    expect(rig.issues).toHaveLength(2);
+
+    expect(((await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", quote: [3] })) as Json).error).toMatch(
+      /#3 are already quoted in FOG-2/,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe("task documents on a host that can refuse a write", () => {
+  it("retries a refused document write", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    rig.ctx.issues.documents.upsert.mockRejectedValueOnce(new Error("timeout"));
+    await say(rig, "second message");
+    expect(rig.doc("issue-1")).toContain("second message");
+    expect(record(rig).documentsStale).toBeFalsy();
+    expect(rig.ctx.logger.error).not.toHaveBeenCalled();
+  });
+
+  it("logs a write that keeps failing, and the thread's next write or liaison call repairs it", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    const refuse = () => {
+      for (let i = 0; i < 3; i++) rig.ctx.issues.documents.upsert.mockRejectedValueOnce(new Error("timeout"));
+    };
+    refuse();
+    await say(rig, "second message");
+    expect(rig.doc("issue-1")).toBeNull();
+    expect(record(rig).documentsStale).toBe(true);
+    expect(rig.ctx.logger.error).toHaveBeenCalledWith(
+      "Discord intake: could not write a document; the next write to its thread retries",
+      expect.objectContaining({ issueId: "issue-1", key: "discord-thread" }),
+    );
+
+    await say(rig, "third message");
+    expect(rig.doc("issue-1")).toContain("second message");
+    expect(record(rig).documentsStale).toBe(false);
+
+    refuse();
+    await say(rig, "fourth message", NEIGHBOUR);
+    expect(rig.doc("issue-1")).toBeNull();
+    // A tag-only reply writes no transcript; the liaison's call repairs the document first.
+    await reply(rig, { kind: "status", tag: "Triaged" });
+    expect(rig.doc("issue-1")).toContain("fourth message");
+    expect(record(rig).documentsStale).toBe(false);
+  });
+
+  it("a purged thread keeps a placeholder, repaired if writing it failed", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    for (let i = 0; i < 3; i++) rig.ctx.issues.documents.upsert.mockRejectedValueOnce(new Error("timeout"));
+    await rig.intake.handleThreadDelete({ id: THREAD, guild_id: GUILD });
+    expect(record(rig)).toMatchObject({ state: "deleted", documentsStale: true });
+    expect(rig.doc("issue-1")).toBeNull();
+    expect(((await reply(rig, { kind: "logged", text: "hi" })) as Json).error).toMatch(/deleted/);
+    expect(rig.doc("issue-1")).toBe(PURGED_THREAD_BODY);
+    expect(record(rig).documentsStale).toBe(false);
   });
 });
 
@@ -1560,6 +1903,39 @@ describe("red team", () => {
     expect(rig.doc("issue-3", "discord-report")).toContain("The app crashes when I open settings.");
     expect(record(rig, THREAD_B).state).toBe("deleted");
     expect(rig.paperclipText()).not.toMatch(/Drew's first|Drew's edited|Drew's own map/);
+  });
+
+  it("(4b) a deletion request that can't read a document back is not confirmed", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await say(rig, "Drew's reply", NEIGHBOUR);
+    rig.ctx.issues.documents.get.mockRejectedValue(new Error("host unavailable"));
+    const report = await rig.intake.forgetUser(NEIGHBOUR.id);
+    expect(report.verified).toBe(false);
+    expect(report.problems).toEqual([
+      `thread ${THREAD}: the discord-thread document could not be read back to check it (host unavailable)`,
+    ]);
+  });
+
+  it("(4c) a purge whose delete fails leaves the thread undeleted, says what is still stored, and a re-run finishes it", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD_B, { author: NEIGHBOUR, content: "Drew's own map freezes at home" });
+    rig.ctx.issues.documents.delete.mockRejectedValue(new Error("host unavailable"));
+    const report = await rig.intake.forgetUser(NEIGHBOUR.id);
+    expect(report.verified).toBe(false);
+    expect(report.threadsPurged).toBe(0);
+    expect(report.problems).toContain(`thread ${THREAD_B}: could not delete the Discord thread document on FOG-1`);
+    expect(report.problems).toContain(`thread ${THREAD_B}: the discord-thread document still holds a copy`);
+    expect(record(rig, THREAD_B).state).toBe("filed");
+    expect(rig.commentsOn("issue-1").at(-1)).toMatch(/The purge is not finished: the Discord thread document on FOG-1 could not be removed/);
+
+    rig.ctx.issues.documents.delete.mockImplementation(async (issueId: string, key: string) => {
+      rig.docs.delete(`${issueId}/${key}`);
+    });
+    const again = await rig.intake.forgetUser(NEIGHBOUR.id);
+    expect(again).toMatchObject({ threadsPurged: 1, verified: true, problems: [] });
+    expect(record(rig, THREAD_B).state).toBe("deleted");
+    expect(rig.doc("issue-1")).toBe(PURGED_THREAD_BODY);
   });
 });
 

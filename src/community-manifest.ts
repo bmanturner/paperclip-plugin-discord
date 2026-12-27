@@ -9,7 +9,8 @@ import { COMMUNITY_REGISTRATIONS } from "./profile.js";
  * It is a separate plugin (its own id, so it installs next to the team bot)
  * built from the same code with the `community` profile. It asks for only the
  * host capabilities forum intake needs, offers only the intake settings, and
- * declares no jobs, no webhook and only the liaison's reply and triage tools.
+ * declares no jobs, no webhook and only the liaison's reply, triage and
+ * escalate tools.
  */
 
 const CAPABILITIES: PaperclipPluginManifestV1["capabilities"] = [

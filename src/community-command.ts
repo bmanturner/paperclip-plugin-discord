@@ -93,6 +93,8 @@ export async function handleCommunityCommand(deps: CommunityCommandDeps, interac
     case "resume": {
       const saved = await deps.killSwitch.resume(deps.ctx, deps.companyId, userId);
       if (!saved) return reply("Could not save the resume, so the bot stays stopped. Try again, and check the plugin logs.");
+      // Not awaited: the moderator's answer must not wait on host calls. It never throws.
+      if (deps.intake) void deps.intake.wakeOwedThreads();
       return reply(
         "The community bot can send again. The liaison agent stays paused: resume it in Paperclip when you're ready, ideally one stage lower.",
       );
