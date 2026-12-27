@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { cleanOutboundText, OutboundLimiter, type OutboundPolicy } from "../src/outbound-safety.js";
 import { DISCLOSURE_LINE } from "../src/approved-texts.js";
-import { renderTemplate, MISSING_FIELDS, STATUS_VALUES, type ReportKind } from "../src/community-templates.js";
+import { renderTemplate, STATUS_VALUES, type ReportKind } from "../src/community-templates.js";
 import { SENSITIVE_ROUTES } from "../src/sensitive-screen.js";
 import { textHash } from "../src/text-safety.js";
 
@@ -181,9 +181,6 @@ describe("cleanOutboundText: whitespace and idempotence", () => {
       const slotSets: [Parameters<typeof renderTemplate>[0], unknown][] = [
         ["welcome", {}],
         ["logged", {}],
-        ...Object.keys(MISSING_FIELDS).map(
-          (field) => ["missing_details", { fields: [field] }] as [Parameters<typeof renderTemplate>[0], unknown],
-        ),
         ...Object.keys(STATUS_VALUES).map((status) => ["status", { status }] as [Parameters<typeof renderTemplate>[0], unknown]),
         ["safety", { message: "self_harm" }],
         ["safety", { message: "threat" }],

@@ -2,12 +2,13 @@ import { describe, expect, it } from "vitest";
 import { SAFETY_MESSAGE, THREAT_MESSAGE } from "../src/approved-texts.js";
 import {
   SENSITIVE_KINDS,
-  MISSING_FIELDS,
   REPLY_KINDS,
+  ROUTINE_KINDS,
   STATUS_VALUES,
   TEMPLATE_KINDS,
   describeTemplates,
   isReplyKind,
+  isRoutineKind,
   isTemplateKind,
   renderTemplate,
   type RenderResult,
@@ -46,33 +47,6 @@ describe("renderTemplate: the approved wording", () => {
     expect(ok(renderTemplate("logged", {}, feature))).toBe(
       "Logged. The team reviews feature requests and decides which ones to take on. I'll post the decision here.",
     );
-  });
-
-  it("missing_details: the filled example", () => {
-    expect(ok(renderTemplate("missing_details", { fields: ["surface", "steps", "screenshot"] }, bug))).toBe(
-      [
-        "Thanks, that helps. A few more details for the team:",
-        "- Was this on the website, the TV Board or a phone app?",
-        "- What steps lead to it, starting from opening Flippd?",
-        "- Could you add a screenshot? Please crop out any personal info first.",
-      ].join("\n"),
-    );
-  });
-
-  it("missing_details: every question", () => {
-    expect(MISSING_FIELDS).toEqual({
-      surface: "Was this on the website, the TV Board or a phone app?",
-      browser_os: "Which browser and operating system were you using?",
-      page_url: "Which page were you on? The address from the top of the browser is perfect.",
-      app_version: "Which app version is it? It's under More options → About.",
-      device: "Which phone or tablet was it?",
-      steps: "What steps lead to it, starting from opening Flippd?",
-      expected_actual: "What did you expect to happen, and what happened instead?",
-      when: "Roughly when did it happen?",
-      where: "Which venue or event was it?",
-      game: "Which game was it on?",
-      screenshot: "Could you add a screenshot? Please crop out any personal info first.",
-    });
   });
 
   it("status, the same for bugs and feature requests", () => {
@@ -153,11 +127,6 @@ describe("renderTemplate: refusals", () => {
     ["a wrong-case value", "status", { status: "Triaged" }, /got free text/],
     ["a prototype key", "status", { status: "constructor" }, /got free text/],
     ["an object value", "status", { status: { x: 1 } }, /got a object/],
-    ["fields not a list", "missing_details", { fields: "steps" }, /must be a list of 1 to 3/],
-    ["empty fields", "missing_details", { fields: [] }, /must be a list of 1 to 3/],
-    ["four fields", "missing_details", { fields: ["surface", "steps", "game", "when"] }, /must be a list of 1 to 3/],
-    ["a repeated field", "missing_details", { fields: ["steps", "steps"] }, /lists "steps" twice/],
-    ["a field not on the list", "missing_details", { fields: ["your password"] }, /got free text/],
     ["missing status", "status", {}, /"status" slot is required/],
     ["slots as an array", "status", ["triaged"], /must be an object with: status/],
     ["a safety message not on the list", "safety", { message: "Please call me" }, /one of: self_harm, threat/],
@@ -184,15 +153,19 @@ describe("renderTemplate: refusals", () => {
   });
 
   it("refuses a kind with no template", () => {
-    expect(refused(renderTemplate("apology" as SlottedKind, {}, bug))).toMatch(/welcome, logged, missing_details/);
+    expect(refused(renderTemplate("apology" as SlottedKind, {}, bug))).toMatch(/Templates: welcome, logged, status, duplicate, safety\./);
+    // The liaison writes its own follow-up questions (FOG-186): there is no missing_details template.
+    expect(refused(renderTemplate("missing_details" as SlottedKind, { fields: ["surface"] }, bug))).toMatch(/no template/);
   });
 });
 
 describe("kinds", () => {
   it("wont_do, apology, safety and other are the sensitive kinds", () => {
     expect([...SENSITIVE_KINDS].sort()).toEqual(["apology", "other", "safety", "wont_do"]);
-    expect(REPLY_KINDS.filter((k) => !SENSITIVE_KINDS.has(k))).toEqual([...TEMPLATE_KINDS]);
+    expect(REPLY_KINDS.filter((k) => !SENSITIVE_KINDS.has(k))).toEqual([...ROUTINE_KINDS]);
+    expect(ROUTINE_KINDS.filter((k) => !isTemplateKind(k))).toEqual(["missing_details"]);
     expect(isReplyKind("safety")).toBe(true);
+    expect(isRoutineKind("safety")).toBe(false);
     expect(isTemplateKind("safety")).toBe(false);
   });
 });
@@ -202,7 +175,7 @@ describe("describeTemplates", () => {
     const lines = describeTemplates().split("\n");
     expect(lines.map((l) => l.split(":")[0])).toEqual([...TEMPLATE_KINDS, "safety"]);
     const text = lines.join("\n");
-    for (const key of [...Object.keys(MISSING_FIELDS), ...Object.keys(STATUS_VALUES), "self_harm", "threat"]) {
+    for (const key of [...Object.keys(STATUS_VALUES), "self_harm", "threat"]) {
       expect(text).toContain(key);
     }
   });

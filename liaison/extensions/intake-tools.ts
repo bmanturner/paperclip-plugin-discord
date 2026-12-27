@@ -45,15 +45,16 @@ export default function intakeTools(pi: ExtensionAPI) {
 		label: "Reply in Discord",
 		description: [
 			"Post your reply in the Discord thread of your current task, correct or delete one of your own posts there, or set the thread's forum tag. This is the only way anything you write reaches the reporter.",
-			"Templates (pass slots, not text): welcome (first reply, no slots); logged (only after file_triage succeeded, no slots); missing_details (slots.fields: 1-3 of surface, browser_os, page_url, app_version, device, steps, expected_actual, when, where, game, screenshot); status (slots.status: triaged, planned, in_progress, fix_coming when the fix is done but not released yet, or fixed only once the fix is live; the bot adds the team's public reason itself); duplicate (slots.duplicateOf: the intake task it duplicates, as named in a read_triage verdict or under Possible duplicates on your task); safety (slots.message: self_harm or threat; never write your own).",
+			"missing_details takes text: your own questions, at most 3, for only what the team still needs to act on this report, without restating the problem.",
+			"Templates (pass slots, not text): welcome (first reply, no slots); logged (only after file_triage succeeded, no slots); status (slots.status: triaged, planned, in_progress, fix_coming when the fix is done but not released yet, or fixed only once the fix is live; the bot adds the team's public reason itself); duplicate (slots.duplicateOf: the intake task it duplicates, as named in a read_triage verdict or under Possible duplicates on your task); safety (slots.message: self_harm or threat; never write your own).",
 			"Other kinds take text: wont_do and apology with the approved public reason, other for anything else. Text is at most 1800 characters, with no mentions, task IDs or links outside the allowed hosts. The bot adds the AI disclosure line itself.",
 			"The result says whether it was posted or held for a person to approve, and gives the exact text sent or drafted. Only one reply can wait for approval in a thread at a time.",
 		].join(" "),
 		parameters: z
 			.object({
 				kind: z.enum(REPLY_KINDS).optional().describe("What the reply is. Required for post and correct."),
-				text: z.string().optional().describe("Your reply, for kinds without a template"),
-				slots: z.record(z.string(), z.unknown()).optional().describe("Template slots, for missing_details, status, duplicate and safety"),
+				text: z.string().optional().describe("Your reply: your questions for missing_details, or the text for kinds without a template"),
+				slots: z.record(z.string(), z.unknown()).optional().describe("Template slots, for status, duplicate and safety"),
 				tag: z.string().optional().describe("Forum tag to set: Triaged, Planned, In progress, Fixed, Won't do or Duplicate. Replaces the thread's previous one."),
 				action: z.enum(["post", "correct", "delete"]).optional().describe("post (default) adds a reply; correct replaces one of your posts; delete removes one"),
 				message: z.number().int().positive().optional().describe("For correct and delete: the number of your post in the thread from read_thread"),

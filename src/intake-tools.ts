@@ -9,10 +9,11 @@ export const INTAKE_REPLY_TOOL = {
   displayName: "Reply in Discord Intake Thread",
   description: [
     "The community liaison's only way to speak in a Discord forum intake thread: post a reply, correct or delete one of the bot's own posts, and set the thread's forum tag.",
-    "Only the forum's liaison agent can use it, and only on its intake task. The forum's public-reply mode decides what happens: off refuses; draft sends every reply to a person in the staff channel for approval; templates sends the enabled template kinds on their own from slots and drafts the rest; live sends routine kinds on their own. wont_do, apology, safety and other need a person's approval unless the install turns that off, in which case live sends them on their own too.",
+    "Only the forum's liaison agent can use it, and only on its intake task. The forum's public-reply mode decides what happens: off refuses; draft sends every reply to a person in the staff channel for approval; templates sends the enabled routine kinds on their own (the templates from slots, missing_details as your text) and drafts the rest; live sends routine kinds on their own. wont_do, apology, safety and other need a person's approval unless the install turns that off, in which case live sends them on their own too.",
     "Text is cleaned and checked before anything goes out: no mentions, no task IDs, no internal or unlisted links, at most 1800 characters. The bot adds its AI disclosure line for people it hasn't told yet.",
     "The result quotes the exact text sent (or drafted). A thread has at most one draft waiting for approval; you are woken when staff send or reject it. A tag Discord refuses does not stop the text: the result says the tag was not set.",
     "Each post also moves the bot's status reaction on the post (👀 when filed): missing_details ❓ (back to the previous status when the reporter answers), status triaged, planned, in_progress or fix_coming 🛠️, status fixed ✅, duplicate 🔁, wont_do ➖. Without one of those, the tag decides: Triaged, Planned and In progress 🛠️, Fixed ✅, Won't do ➖, Duplicate 🔁.",
+    "missing_details takes text, not slots: your own questions for what the team still needs to act on this report, at most 3, without restating the problem.",
     `Templates (pass slots, not text): ${describeTemplates()}`,
   ].join(" "),
   parametersSchema: {
@@ -27,12 +28,12 @@ export const INTAKE_REPLY_TOOL = {
       text: {
         type: "string",
         description:
-          "Free text, for kinds without a template or outside templates mode. Leave it out for welcome and logged to post their fixed template.",
+          "Free text: your questions for missing_details, and the reply for kinds without a template or outside templates mode. Leave it out for welcome and logged to post their fixed template.",
       },
       slots: {
         type: "object",
         description:
-          'Fixed slots for missing_details, status, duplicate and safety (welcome and logged take none). A fixed status may name its release: {"status": "fixed", "version": "1.4.2"}',
+          'Fixed slots for status, duplicate and safety (welcome and logged take none). A fixed status may name its release: {"status": "fixed", "version": "1.4.2"}',
       },
       tag: {
         type: "string",
