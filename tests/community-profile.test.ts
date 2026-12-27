@@ -259,6 +259,21 @@ describe("community install", () => {
     expect(gateway).toBeDefined();
   });
 
+  it("passes the settings check with only the settings its form offers", async () => {
+    const properties = communityManifest.instanceConfigSchema?.properties;
+    const offered = properties && typeof properties === "object" ? Object.keys(properties) : [];
+    expect(offered).toContain("discordBotTokenRef");
+    const formConfig = Object.fromEntries(Object.entries(everythingOn()).filter(([key]) => offered.includes(key)));
+    usePluginProfile("community");
+    expect(await definition().onValidateConfig(formConfig)).toEqual({ ok: true });
+    // The team bot posts notifications, so it still needs its default channel.
+    usePluginProfile("full");
+    expect(await definition().onValidateConfig(formConfig)).toEqual({
+      ok: false,
+      errors: ["[paperclip-plugin-discord] defaultChannelId is required"],
+    });
+  });
+
   it("is a separate plugin that declares only the intake surface", () => {
     expect(communityManifest.id).not.toBe(fullManifest.id);
     expect(communityManifest.webhooks).toEqual([]);
