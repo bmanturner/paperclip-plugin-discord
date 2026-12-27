@@ -248,6 +248,8 @@ function buildHost(config: Record<string, unknown> = storedConfig()) {
           return doc ? { key, body: doc.body, latestRevisionNumber: doc.revision } : null;
         }),
         upsert: vi.fn(async (input: { issueId: string; key: string; body: string }) => {
+          // The host refuses to overwrite a document without its latest revision id.
+          if (documents.has(`${input.issueId}:${input.key}`)) throw new Error("Document update requires baseRevisionId.");
           documentRevision += 1;
           documents.set(`${input.issueId}:${input.key}`, { body: input.body, revision: documentRevision });
           return { key: input.key, body: input.body };
@@ -410,6 +412,34 @@ describe("forum intake in the worker", () => {
 
   // FOG-165: the host altered the saved task -> thread link, so after a restart the
   // liaison's tools said every task "is not a Discord forum intake task".
+  it("registers the escalate tool for the liaison: staff are alerted with its reason", async () => {
+    const { host, gw } = await startCommunity();
+    await gw.options.onThreadCreate(newPost(THREAD));
+    const escalate = tool(host, "discord_intake_escalate");
+    expect(await escalate({ task: "FOG-1", reason: "Asks for a refund." }, liaisonRun)).toEqual({
+      content: "Escalated to the team: Asks for a refund. Staff were alerted in Discord.",
+    });
+    expect(String(host.discord.posts(STAFF).at(-1)?.body?.content)).toMatch(/Asks for a refund\.[\s\S]*Paperclip task: FOG-1/);
+    expect((await escalate({ task: "FOG-1", reason: "Again." }, { ...liaisonRun, agentId: "agent-1" })).error).toMatch(
+      /Only this forum's community liaison/,
+    );
+  });
+
+  it("wakes the liaison on /community resume for a reporter who wrote while the bot was stopped", async () => {
+    const { host, gw } = await startCommunity(communityConfig({ intakeWakeCooldownMinutes: 0 }));
+    await gw.options.onThreadCreate(newPost(THREAD));
+    await gw.onInteraction(community("stop"));
+    host.fake.issues.requestWakeup.mockClear();
+    await gw.onMessage(threadMessage("600000000000000020", THREAD, "any news?"));
+    expect(host.documents.get("issue-1:discord-thread")?.body).toContain("any news?");
+    expect(host.fake.issues.requestWakeup).not.toHaveBeenCalled();
+
+    const resumed = (await gw.onInteraction(community("resume"))) as InteractionReply;
+    expect(resumed.data?.content).toContain("can send again");
+    await vi.waitFor(() => expect(host.fake.issues.requestWakeup).toHaveBeenCalledTimes(1));
+    expect(host.fake.issues.requestWakeup).toHaveBeenCalledWith("issue-1", COMPANY, expect.anything());
+  });
+
   it("still finds a task's thread after the worker restarts", async () => {
     const { host, gw } = await startCommunity();
     await gw.options.onThreadCreate(newPost(THREAD));

@@ -141,11 +141,12 @@ afterEach(() => {
 });
 
 describe("community install", () => {
-  it("registers only the liaison's reply and triage tools, and no jobs, actions, data handlers or Paperclip events", async () => {
+  it("registers only the liaison's reply, triage and escalate tools, and no jobs, actions, data handlers or Paperclip events", async () => {
     const { ctx } = await start("community", everythingOn());
     expect(ctx.tools.register.mock.calls.map((call: any[]) => call[0])).toEqual([
       "discord_intake_reply",
       "discord_intake_triage",
+      "discord_intake_escalate",
     ]);
     expect(ctx.jobs.register).not.toHaveBeenCalled();
     expect(ctx.actions.register).not.toHaveBeenCalled();
@@ -278,7 +279,7 @@ describe("community install", () => {
     expect(communityManifest.id).not.toBe(fullManifest.id);
     expect(communityManifest.webhooks).toEqual([]);
     expect(communityManifest.jobs).toEqual([]);
-    expect(communityManifest.tools?.map((tool) => tool.name)).toEqual(["discord_intake_reply", "discord_intake_triage"]);
+    expect(communityManifest.tools?.map((tool) => tool.name)).toEqual(["discord_intake_reply", "discord_intake_triage", "discord_intake_escalate"]);
     // What intake, the outbox audit, purges and the kill switch need, and nothing that runs agents.
     expect(communityManifest.capabilities).toEqual(
       expect.arrayContaining([

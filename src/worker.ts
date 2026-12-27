@@ -41,7 +41,7 @@ import { dmRedirectKey, ForumIntake, parseIntakeSettings, type IntakeSettings } 
 import { CommunityOutbox } from "./community-outbox.js";
 import { dmRedirect } from "./approved-texts.js";
 import { COMMUNITY_COMMAND, handleCommunityCommand, isCommunityCommand } from "./community-command.js";
-import { INTAKE_REPLY_TOOL, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
+import { INTAKE_ESCALATE_TOOL, INTAKE_REPLY_TOOL, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
 import { withExactState } from "./plugin-state.js";
 import { KillSwitch } from "./kill-switch.js";
 import {
@@ -3112,6 +3112,19 @@ const plugin = definePlugin({
         severity: p.severity,
         details: p.details,
         quote: p.quote,
+      });
+    });
+
+    const { name: escalateToolName, ...escalateTool } = INTAKE_ESCALATE_TOOL;
+    ctx.tools.register(escalateToolName, escalateTool, async (params, runCtx) => {
+      const rt = await ensureRuntime(ctx, runCtx.companyId);
+      if (!rt) return { error: RUNTIME_NOT_READY_MESSAGE };
+      if (!rt.intake) return { error: "Forum intake is off in this plugin configuration." };
+      const p = params as Record<string, unknown>;
+      return rt.intake.escalate({
+        agentId: runCtx.agentId,
+        task: typeof p.task === "string" ? p.task : "",
+        reason: p.reason,
       });
     });
 
