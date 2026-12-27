@@ -37,7 +37,7 @@ export const COMMUNITY_FORCED_CONFIG = {
  * until it is listed here on purpose.
  */
 export const COMMUNITY_REGISTRATIONS = {
-  events: new Set<string>(["plugin.stopping"]),
+  events: new Set<string>(["plugin.stopping", "issue.comment.created"]),
   tools: new Set<string>(["discord_intake_reply", "discord_intake_triage", "discord_intake_escalate"]),
   jobs: new Set<string>(["discord-intake-sweep"]),
   actions: new Set<string>(),

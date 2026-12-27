@@ -3193,6 +3193,14 @@ const plugin = definePlugin({
       await rt.intake.sweep();
     });
 
+    // A team verdict on a triage task wakes the thread's liaison straight away (FOG-179).
+    ctx.events.on("issue.comment.created", async (event: PluginEvent) => {
+      const rt = await ensureRuntime(ctx, event.companyId);
+      if (!rt?.intake || !event.entityId) return;
+      const payload = (event.payload ?? {}) as { commentId?: unknown };
+      await rt.intake.handleTriageComment(event.entityId, typeof payload.commentId === "string" ? payload.commentId : null);
+    });
+
     ctx.jobs.register("check-watches", async () => {
       const rt = await ensureRuntime(ctx);
       if (!rt) return;

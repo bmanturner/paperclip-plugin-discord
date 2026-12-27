@@ -33,7 +33,7 @@ export function statusForReply(kind: ReplyKind, slots: unknown): PostStatus | nu
     case "status": {
       const value = slots && typeof slots === "object" && "status" in slots ? slots.status : null;
       if (value === "fixed") return "done";
-      if (value === "triaged" || value === "planned" || value === "in_progress") return "in_progress";
+      if (value === "triaged" || value === "planned" || value === "in_progress" || value === "fix_coming") return "in_progress";
       return null;
     }
     default:

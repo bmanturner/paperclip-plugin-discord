@@ -24,7 +24,7 @@ export default function readThread(pi: ExtensionAPI) {
 					throw new Error(`Could not read the Discord thread (HTTP ${doc.status}).`);
 				case "missing":
 					return text(
-						"The Discord thread isn't available on this task right now: it may not be written yet, or Paperclip couldn't return it. This does not mean the post was deleted. Don't reply and don't finish: call wait_for_reply with hours 1.",
+						"The Discord thread isn't available on this task right now: it may not be written yet, or Paperclip couldn't return it. This does not mean the post was deleted. Don't reply and don't finish: call wait_for_reply.",
 						{ found: false },
 					);
 				case "deleted":

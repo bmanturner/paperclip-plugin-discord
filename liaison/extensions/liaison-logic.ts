@@ -102,10 +102,10 @@ export function endRunRefusal(doc: ThreadRead, read: ReadMessages | null, mode: 
 	}
 	if (mode === "wait") return null;
 	if (doc.kind === "missing") {
-		return "The Discord thread isn't available on this task right now, so the task was not closed. Call wait_for_reply with hours 1.";
+		return "The Discord thread isn't available on this task right now, so the task was not closed. Call wait_for_reply.";
 	}
 	if (doc.kind === "unreadable") {
-		return `Could not re-read the Discord thread (HTTP ${doc.status}), so the task was not closed. Call wait_for_reply with hours 1.`;
+		return `Could not re-read the Discord thread (HTTP ${doc.status}), so the task was not closed. Call wait_for_reply.`;
 	}
 	return null;
 }
@@ -157,7 +157,7 @@ export function isTeamComment(comment: IssueComment): boolean {
 	return false;
 }
 
-export type VerdictKey = "triaged" | "planned" | "in_progress" | "fixed" | "wont_do" | "duplicate";
+export type VerdictKey = "triaged" | "planned" | "in_progress" | "fix_coming" | "fixed" | "wont_do" | "duplicate";
 
 export interface Verdict {
 	key: VerdictKey;
@@ -169,6 +169,7 @@ const VERDICTS: Record<string, VerdictKey> = {
 	triaged: "triaged",
 	planned: "planned",
 	"in progress": "in_progress",
+	"fix coming": "fix_coming",
 	fixed: "fixed",
 	"won't do": "wont_do",
 	"wont do": "wont_do",
@@ -258,6 +259,8 @@ export function verdictReply(verdict: Verdict): string {
 			return 'reply kind status, slots {"status":"planned"}, tag Planned';
 		case "in_progress":
 			return 'reply kind status, slots {"status":"in_progress"}, tag In progress';
+		case "fix_coming":
+			return 'reply kind status, slots {"status":"fix_coming"}, tag In progress (the bot names the app from the triage form)';
 		case "fixed":
 			return 'reply kind status, slots {"status":"fixed"}, tag Fixed';
 		case "wont_do":
@@ -271,10 +274,14 @@ const VERDICT_LABEL: Record<VerdictKey, string> = {
 	triaged: "Triaged",
 	planned: "Planned",
 	in_progress: "In progress",
+	fix_coming: "Fix coming",
 	fixed: "Fixed",
 	wont_do: "Won't do",
 	duplicate: "Duplicate",
 };
+
+/** Verdicts relayed with a `status` reply, which the bot completes with the public reason. */
+const RELAYED_AS_STATUS: ReadonlySet<VerdictKey> = new Set(["triaged", "planned", "in_progress", "fix_coming", "fixed"]);
 
 /** read_triage's answer: the triage task status (for her only), the verdict and its public reason. */
 export function renderTriage(tasks: ChildIssue[], outcome: TriageOutcome): string {
@@ -292,8 +299,105 @@ export function renderTriage(tasks: ChildIssue[], outcome: TriageOutcome): strin
 		lines.push("Verdict: none yet, so there is nothing to post.");
 	}
 	lines.push(outcome.publicReason ? `Public reason: ${outcome.publicReason}` : "Public reason: none yet.");
+	if (outcome.publicReason && outcome.verdict && RELAYED_AS_STATUS.has(outcome.verdict.key)) {
+		lines.push("The bot adds this public reason to your status reply itself, word for word: don't retype it.");
+	}
 	if (outcome.verdict?.key === "wont_do" && !outcome.publicReason) {
 		lines.push("A Won't do verdict needs its public reason before you post it, so wait for the team.");
 	}
 	return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Checking back: wait_for_reply's backoff (FOG-179)
+
+/** Minutes until each check while nothing happens: 15 min, 45 min, 2 h, 6 h, then every 12 h. */
+export const CHECK_BACK_MINUTES = [15, 45, 120, 360, 720] as const;
+
+/** Where the schedule stands, kept on the task in the WAIT_DOC_KEY document. */
+export interface WaitState {
+	/** Index into CHECK_BACK_MINUTES of the check last scheduled. */
+	step: number;
+	/** The newest message number in the thread document then (people's and the bot's), or null. */
+	lastMessage: number | null;
+	/** When the team's newest "Verdict:" comment was written then, or null. */
+	verdictAt: string | null;
+}
+
+export const WAIT_DOC_KEY = "liaison-wait";
+
+/** The newest message number in the thread document, or null when it has none. */
+export function lastMessageNo(body: string): number | null {
+	const numbers = parseThreadMessages(body).map((message) => message.no);
+	return numbers.length ? Math.max(...numbers) : null;
+}
+
+/** When the team's newest comment with a "Verdict:" line was written, or null. Any value counts, recognised or not. */
+export function latestVerdictAt(comments: IssueComment[]): string | null {
+	let newest: { at: number; createdAt: string } | null = null;
+	for (const comment of comments) {
+		if (!isTeamComment(comment) || fieldsOf(comment).verdict === undefined) continue;
+		const at = Date.parse(comment.createdAt);
+		if (!newest || at > newest.at) newest = { at, createdAt: comment.createdAt };
+	}
+	return newest?.createdAt ?? null;
+}
+
+/**
+ * The next check. The schedule starts again at 15 minutes when something new happened
+ * since the last wait (a message from the reporter or a moderator, a reply the bot sent,
+ * or a new verdict); otherwise it moves one step on, staying at 12 hours at the end. A
+ * thread that can't be read right now (`lastMessage` null) counts as unchanged.
+ */
+export function nextWait(
+	previous: WaitState | null,
+	seen: { lastMessage: number | null; verdictAt: string | null },
+	now: number,
+): { state: WaitState; minutes: number; nextCheckAt: string } {
+	const lastMessage = seen.lastMessage ?? previous?.lastMessage ?? null;
+	const unchanged = previous !== null && lastMessage === previous.lastMessage && seen.verdictAt === previous.verdictAt;
+	const step = unchanged ? Math.min(previous.step + 1, CHECK_BACK_MINUTES.length - 1) : 0;
+	const minutes = CHECK_BACK_MINUTES[step]!;
+	return {
+		state: { step, lastMessage, verdictAt: seen.verdictAt },
+		minutes,
+		nextCheckAt: new Date(now + minutes * 60_000).toISOString(),
+	};
+}
+
+/** The WAIT_DOC_KEY document's body. */
+export function renderWaitState(state: WaitState): string {
+	return [
+		"Apron Card's check-back schedule, kept by wait_for_reply. It starts again at 15 minutes when something new happens in the thread or on the triage task.",
+		"",
+		`step: ${state.step}`,
+		`last message: ${state.lastMessage ?? "none"}`,
+		`verdict at: ${state.verdictAt ?? "none"}`,
+	].join("\n");
+}
+
+/** The state in a WAIT_DOC_KEY document, or null when it isn't one (the schedule then starts over). */
+export function parseWaitState(body: string | null | undefined): WaitState | null {
+	const field = (name: string) => new RegExp(`^${name}: (.+)$`, "m").exec(body ?? "")?.[1]?.trim();
+	const step = Number(field("step"));
+	const last = field("last message");
+	const verdictAt = field("verdict at");
+	if (!Number.isInteger(step) || step < 0 || step >= CHECK_BACK_MINUTES.length || !last || !verdictAt) return null;
+	const lastMessage = last === "none" ? null : Number(last);
+	if (lastMessage !== null && !Number.isInteger(lastMessage)) return null;
+	return { step, lastMessage, verdictAt: verdictAt === "none" ? null : verdictAt };
+}
+
+/** "15 minutes", "2 hours". */
+export function describeMinutes(minutes: number): string {
+	if (minutes < 60) return `${minutes} minutes`;
+	const hours = minutes / 60;
+	return `${hours} ${hours === 1 ? "hour" : "hours"}`;
+}
+
+/** The scheduled check's note: what the thread is waiting on. */
+export function waitNote(triageFiled: boolean): string {
+	return triageFiled
+		? "Waiting on a team verdict on the triage task (a message from the reporter wakes Apron Card sooner)."
+		: "Waiting on the reporter in the Discord thread.";
 }

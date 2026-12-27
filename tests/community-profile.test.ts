@@ -148,7 +148,7 @@ afterEach(() => {
 });
 
 describe("community install", () => {
-  it("registers only the liaison's reply, triage and escalate tools and the intake sweep, and no actions, data handlers or Paperclip events", async () => {
+  it("registers only the liaison's reply, triage and escalate tools, the intake sweep and the triage-comment event, and no actions or data handlers", async () => {
     const { ctx } = await start("community", everythingOn());
     expect(ctx.tools.register.mock.calls.map((call: any[]) => call[0])).toEqual([
       "discord_intake_reply",
@@ -158,7 +158,7 @@ describe("community install", () => {
     expect(ctx.jobs.register.mock.calls.map((call: any[]) => call[0])).toEqual(["discord-intake-sweep"]);
     expect(ctx.actions.register).not.toHaveBeenCalled();
     expect(ctx.data.register).not.toHaveBeenCalled();
-    expect(ctx.events.on.mock.calls.map((call: any[]) => call[0])).toEqual(["plugin.stopping"]);
+    expect(ctx.events.on.mock.calls.map((call: any[]) => call[0])).toEqual(["plugin.stopping", "issue.comment.created"]);
   });
 
   it("connects with the direct-message intent (for the one-time redirect) but no voice, and registers exactly the moderators' /community command", async () => {
@@ -305,7 +305,6 @@ describe("community install", () => {
       "agent.sessions.send",
       "webhooks.receive",
       "events.emit",
-      "issue.comments.read",
     ]) {
       expect(communityManifest.capabilities).not.toContain(capability);
     }

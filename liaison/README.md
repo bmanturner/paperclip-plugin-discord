@@ -7,10 +7,10 @@ Apron Card is the Paperclip agent (omp_local adapter, omp profile `flippd-commun
 | File | What it is |
 |---|---|
 | `extensions/read-thread.ts` | Tool `read_thread`: reads the `discord-thread` document on the run's task and remembers each person's message it returned in this run, as shown. A 404 means "not available right now" (wait, never finish); the plugin's deleted-post placeholder means the post is gone (finish). |
-| `extensions/intake-tools.ts` | Tools `reply`, `file_triage`, `escalate` (the plugin's `discord_intake_reply`, `discord_intake_triage`, `discord_intake_escalate`, with the run's task filled in), `read_triage` (status, latest `Verdict:` and `Public reason:` from Skillshot or Brendan on the thread's triage tasks) and `wait_for_reply`. |
+| `extensions/intake-tools.ts` | Tools `reply`, `file_triage`, `escalate` (the plugin's `discord_intake_reply`, `discord_intake_triage`, `discord_intake_escalate`, with the run's task filled in), `read_triage` (status, latest `Verdict:` and `Public reason:` from Skillshot or Brendan on the thread's triage tasks) and `wait_for_reply` (no input; checks back after 15 min, 45 min, 2 h, 6 h, then every 12 h, starting over after a new message, reply or verdict; the step is kept in the task's `liaison-wait` document, and the check's note says whether it waits on the reporter or a team verdict). |
 | `extensions/finish-task.ts` | Tool `finish_task`: marks the run's task done. |
 | `extensions/liaison-run.ts` | Shared by the three files above: the run's own task from the environment (assignee checked), plugin tool calls, reading the thread document, and the read cursor that makes `wait_for_reply` and `finish_task` refuse while a person's new or edited message is unread. |
-| `extensions/liaison-logic.ts` | Pure rules (thread headings, unread and edited messages, triage children by `originKind`, comment authors, verdict parsing), tested by `liaison-logic.test.ts`. |
+| `extensions/liaison-logic.ts` | Pure rules (thread headings, unread and edited messages, triage children by `originKind`, comment authors, verdict parsing, the check-back schedule), tested by `liaison-logic.test.ts`. |
 | `apron-card/AGENTS.md` | Apron Card's full instructions. |
 | `skillshot-community-triage.md` | The "Community triage" section of Skillshot's instructions. |
 
@@ -18,7 +18,7 @@ Every tool works only on the task the run was woken for: the task id, API URL, k
 
 ## Install after merge
 
-Install the plugin build from the same merge first: `escalate` calls `discord_intake_escalate`, and `file_triage` follow-ups, the deleted-post placeholder and the `Verdict:` lines all come from it.
+Install the plugin build from the same merge first: `escalate` calls `discord_intake_escalate`, and `file_triage` follow-ups, the deleted-post placeholder, the `Verdict:` lines, the public reason in status replies, the `fix_coming` status and the wake on a new verdict all come from it. The community plugin now asks for `issue.comments.read` (approve it on upgrade), and only counts Brendan's verdicts once his Paperclip user ID (`sj99CRQL82yr8dkNxWfFHC9TefcZe5WK`) is in its `intakeTeamUserIds` setting; Skillshot, the forum's owner agent, always counts.
 
 1. Copy the extensions into the omp profile (all five files; the three tool files import the other two):
 
