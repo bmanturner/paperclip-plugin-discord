@@ -821,16 +821,33 @@ export class ForumIntake {
 
   /** A new forum post files one task (or takes the private route), however often Discord delivers it. */
   handleThreadCreate(thread: ThreadCreateEvent): Promise<void> {
+    // Every THREAD_CREATE is logged on arrival, so the log shows what Discord
+    // delivered even when the post is skipped or filing it goes wrong.
+    const configuredForumIds = [...this.settings.forums.keys()];
+    this.ctx.logger.info("Discord intake: thread create received", {
+      threadId: thread.id,
+      parentId: thread.parent_id ?? null,
+      newlyCreated: thread.newly_created === true,
+    });
     const forum = thread.parent_id ? this.settings.forums.get(thread.parent_id) : undefined;
-    if (!forum) return Promise.resolve();
+    if (!forum) {
+      this.ctx.logger.info("Discord intake: skipped a thread in a forum that is not configured", {
+        threadId: thread.id,
+        parentId: thread.parent_id ?? null,
+        configuredForumIds,
+      });
+      return Promise.resolve();
+    }
     // Discord also sends THREAD_CREATE when the bot joins a thread that already exists.
     if (thread.newly_created !== true) {
-      this.ctx.logger.debug("Discord intake: ignored a thread event for an existing post", { threadId: thread.id });
+      this.ctx.logger.info("Discord intake: skipped a thread event for a post that already exists", {
+        threadId: thread.id,
+        forumId: forum.channelId,
+      });
       return Promise.resolve();
     }
     const inFlight = this.filing.get(thread.id);
     if (inFlight) return inFlight;
-    // Logged on arrival, so the log shows that Discord delivered a post even if filing it goes wrong.
     this.ctx.logger.info(`Discord intake: new post in the ${forum.kind} forum`, {
       threadId: thread.id,
       forumId: forum.channelId,
@@ -1014,7 +1031,13 @@ export class ForumIntake {
     }
 
     const starter = await this.fetchStarterMessage(thread.id);
-    if (starter?.author.bot) return;
+    if (starter?.author.bot) {
+      this.ctx.logger.info("Discord intake: skipped a post whose first message was written by a bot", {
+        threadId: thread.id,
+        authorId: starter.author.id,
+      });
+      return;
+    }
     const reporterId = starter?.author.id ?? thread.owner_id ?? null;
 
     if (reporterId && !this.limiter.tryConsume(`post:${reporterId}`, this.settings.maxPostsPerUserPerHour)) {
@@ -1196,6 +1219,11 @@ export class ForumIntake {
     category: SensitiveCategory,
   ): Promise<void> {
     const link = threadUrl(guildId, threadId);
+    this.ctx.logger.info("Discord intake: a post matched the sensitive-content screen and was routed privately", {
+      threadId,
+      forumId: forum.channelId,
+      category,
+    });
     const record = this.newRecord(forum, threadId, guildId, "paused", null, reporterId);
     record.pausedFor = category;
     try {

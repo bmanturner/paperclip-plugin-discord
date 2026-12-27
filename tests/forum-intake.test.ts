@@ -460,14 +460,40 @@ describe("filing a forum post", () => {
     expect(rig.ctx.issues.requestWakeup).toHaveBeenCalledTimes(1);
   });
 
-  it("ignores a thread the bot only joined, and logs each new post as it arrives", async () => {
+  it("logs every thread event and why one was skipped or filed", async () => {
     const rig = setup();
-    await rig.intake.handleThreadCreate({ ...rig.discord.newPost(THREAD), newly_created: undefined });
+    const existing = { ...rig.discord.newPost(THREAD), newly_created: undefined };
+    await rig.intake.handleThreadCreate(existing);
     expect(rig.issues).toHaveLength(0);
-    await post(rig, THREAD_B);
+    expect(rig.ctx.logger.info).toHaveBeenCalledWith("Discord intake: thread create received", {
+      threadId: THREAD,
+      parentId: BUG_FORUM,
+      newlyCreated: false,
+    });
+    expect(rig.ctx.logger.info).toHaveBeenCalledWith("Discord intake: skipped a thread event for a post that already exists", {
+      threadId: THREAD,
+      forumId: BUG_FORUM,
+    });
+
+    await rig.intake.handleThreadCreate({ ...rig.discord.newPost(THREAD), parent_id: "999999999999999999" });
+    expect(rig.issues).toHaveLength(0);
+    expect(rig.ctx.logger.info).toHaveBeenCalledWith("Discord intake: skipped a thread in a forum that is not configured", {
+      threadId: THREAD,
+      parentId: "999999999999999999",
+      configuredForumIds: [BUG_FORUM, FEATURE_FORUM],
+    });
+
+    await post(rig, THREAD_B, { author: { id: "400000000000000009", username: "helper", bot: true } });
+    expect(rig.issues).toHaveLength(0);
+    expect(rig.ctx.logger.info).toHaveBeenCalledWith(
+      "Discord intake: skipped a post whose first message was written by a bot",
+      { threadId: THREAD_B, authorId: "400000000000000009" },
+    );
+
+    await post(rig, "500000000000000003");
     expect(rig.issues).toHaveLength(1);
     expect(rig.ctx.logger.info).toHaveBeenCalledWith("Discord intake: new post in the bug forum", {
-      threadId: THREAD_B,
+      threadId: "500000000000000003",
       forumId: BUG_FORUM,
     });
   });
