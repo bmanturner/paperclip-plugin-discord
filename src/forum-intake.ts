@@ -2913,11 +2913,12 @@ export class ForumIntake {
    * A comment was added to a task (the host's issue.comment.created event). When
    * the task is a thread's triage task and the comment is the team's "Verdict:"
    * (FOG-179) or "Question for reporter:" (FOG-173), the thread's liaison is
-   * woken to relay it. Returns whether it was. Like the release sweep, it does
-   * nothing while the kill switch is not running.
+   * woken to relay it. Returns whether it was. While the kill switch is not
+   * running the wake is owed instead, and `/community resume` pays it: the
+   * liaison has no timed check-backs to notice the comment later (FOG-188).
    */
   async handleTriageComment(issueId: string, commentId: string | null): Promise<boolean> {
-    if (!issueId || !commentId || this.outbox.blocked()) return false;
+    if (!issueId || !commentId) return false;
     const triage = await this.ctx.issues.get(issueId, this.companyId);
     if (!triage || triage.originKind !== this.triageOriginKind || !triage.originId) return false;
     const record = await this.threadRecord(triage.originId);
@@ -2939,6 +2940,10 @@ export class ForumIntake {
       record.issueId,
       `The team posted ${what} on ${taskLink(triage.identifier ?? null)}. Call \`read_triage\` and relay it to the reporter.`,
     );
+    if (this.outbox.blocked()) {
+      await this.oweWake(record.threadId);
+      return false;
+    }
     const key = fields.verdict === undefined ? `discord-intake-question:${commentId}` : `discord-intake-verdict:${commentId}`;
     const woken = await this.wakeIssue(record.issueId, key);
     return woken.queued;
@@ -3967,7 +3972,7 @@ export class ForumIntake {
     return "queued";
   }
 
-  /** Remember a thread that got a waking message while the bot was stopped, with when. */
+  /** Remember a thread that got a waking message or team comment while the bot was stopped, with when. */
   private oweWake(threadId: string): Promise<void> {
     return this.serialOn(this.wakeQueues, OWED_WAKES_KEY, async () => {
       const owed = await this.owedWakes();

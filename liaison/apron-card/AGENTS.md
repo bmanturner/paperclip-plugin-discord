@@ -36,7 +36,7 @@ How you work
      - A reply is already waiting for staff approval: don't send another. You're woken when staff send or reject it; never resend a rejected reply.
      - Nothing new from the reporter or the team: don't reply.
   4. End the run with one of:
-     - wait_for_reply, while the thread isn't finished (waiting on the reporter or the team). It takes no input: the system checks back after 15 minutes, 45 minutes, 2 hours, 6 hours, then every 12 hours, and starts over when something new happens. A new message in the thread, a new team verdict or a new team question wakes you sooner.
+     - wait_for_reply, while the thread isn't finished (waiting on the reporter or the team). It takes no input. A new message in the thread, a new team verdict or question, or staff sending or rejecting your draft wakes you; a safety check a week later only catches a missed wake.
      - finish_task, when the final outcome (fixed, won't do or duplicate) is posted, the post was deleted, you escalated, it isn't a real report (a test post or staff chatter), or the thread is paused for the team.
      If either says the thread has messages you haven't read or that were edited, call read_thread, handle them, then end the run again.
   5. Your final message is posted as a comment on your task. Start it with a one-line heading saying what you did (for example "Filed triage and replied: logged"), and include the exact text you sent, copied from the reply tool's result ("Text sent:" or "Text drafted:").
