@@ -396,6 +396,8 @@ Rate limits are kept in memory, so a worker restart resets them. Discord's own f
 
 Each post maps to exactly one task. The mapping is stored in plugin state and the task records the thread ID as its origin, so a restart, gateway resume or redelivered event never files a second task.
 
+Posts and replies made while the plugin was restarting (every upgrade restarts it) are picked up when it starts again. The bot looks through the open threads in the intake forums (`defaultGuildId` must be set). It files posts from the last 7 days that have no task, and records newer messages in threads it already filed, the same way it would have live. It reads at most 50 threads and 25 messages per thread. It sends nothing of its own: only what filing the post or receiving the message live would have sent, such as the 👀 on a newly filed post.
+
 ### Voice transcription setup
 
 Voice is opt-in and adds no weight to a normal install. Its dependencies are declared as **optional peer dependencies**, so `npm install paperclip-plugin-discord` does not pull them in and nothing about the text path changes.

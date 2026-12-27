@@ -56,10 +56,11 @@ interface ReadyEvent {
   resume_gateway_url: string;
 }
 
-interface InteractionCreateEvent {
+export interface InteractionCreateEvent {
   id: string;
   token: string;
   type: number;
+  application_id?: string;
   data?: Record<string, unknown>;
   member?: { user: { username: string } };
   guild_id?: string;
@@ -239,8 +240,105 @@ export interface GatewayOptions {
    * silently running without a gateway connection.
    */
   onPermanentFailure?: (message: string, details?: Record<string, unknown>) => void;
+  /**
+   * Runs every dispatch handler (interactions, messages, threads, edits and
+   * deletes) as background work, so none starts while an agent's tool call is
+   * running on the host (src/host-access.ts). Omitted, handlers run at once.
+   */
+  hostAccess?: GatewayHostAccess;
+  /**
+   * Sees every interaction the moment it arrives, before it may wait behind a
+   * tool call. Must not call the host. The community kill switch stops sends
+   * here, so `/community stop` never waits to take effect.
+   */
+  onInteractionArrived?: (interaction: InteractionCreateEvent) => void;
   /** Test seam — production callers omit this. */
   reconnectPolicy?: ReconnectPolicy;
+}
+
+/** The part of src/host-access.ts the gateway uses. */
+export interface GatewayHostAccess {
+  admitsBackground(): boolean;
+  background<T>(label: string, work: () => Promise<T>): Promise<T>;
+}
+
+/** Interaction types (Discord API). */
+const APPLICATION_COMMAND = 2;
+const AUTOCOMPLETE = 4;
+/** Interaction response types (Discord API). */
+const CHANNEL_MESSAGE = 4;
+const DEFERRED_CHANNEL_MESSAGE = 5;
+const DEFERRED_UPDATE_MESSAGE = 6;
+const UPDATE_MESSAGE = 7;
+const AUTOCOMPLETE_RESULT = 8;
+const MODAL = 9;
+const EPHEMERAL_FLAG = 64;
+
+/**
+ * Deliver an interaction's answer after it was acknowledged with a deferral,
+ * through the interaction's own webhook. Like the callback, this answers the
+ * person who pressed or typed and does not go through the host.
+ *
+ * - a message answer to a command edits the deferred "thinking" reply;
+ * - a message answer to a button or form is a private follow-up;
+ * - a message update edits the message the button is on;
+ * - a form (modal) cannot open after a deferral: the person is told to press again;
+ * - a deferral of the handler's own already delivers itself.
+ */
+export async function deliverDeferredResponse(
+  ctx: PluginContext,
+  interaction: { type: number; token: string; application_id?: string },
+  response: unknown,
+): Promise<void> {
+  const answer = (response ?? {}) as { type?: number; data?: Record<string, unknown> };
+  const webhook = interaction.application_id
+    ? `${DISCORD_API_BASE}/webhooks/${interaction.application_id}/${interaction.token}`
+    : null;
+  let request: { method: string; url: string; body: unknown } | null = null;
+  if (webhook && answer.type === CHANNEL_MESSAGE) {
+    request =
+      interaction.type === APPLICATION_COMMAND
+        ? { method: "PATCH", url: `${webhook}/messages/@original`, body: answer.data ?? {} }
+        : { method: "POST", url: webhook, body: { ...answer.data, flags: EPHEMERAL_FLAG } };
+  } else if (webhook && answer.type === UPDATE_MESSAGE) {
+    request = { method: "PATCH", url: `${webhook}/messages/@original`, body: answer.data ?? {} };
+  } else if (webhook && answer.type === MODAL) {
+    request = {
+      method: "POST",
+      url: webhook,
+      body: {
+        content: "The bot was busy for a moment, so the form could not open. Press the button again.",
+        flags: EPHEMERAL_FLAG,
+        allowed_mentions: { parse: [] },
+      },
+    };
+  } else if (answer.type === DEFERRED_CHANNEL_MESSAGE || answer.type === DEFERRED_UPDATE_MESSAGE) {
+    return;
+  }
+  if (!request) {
+    ctx.logger.warn("Discord interaction: the answer could not be delivered after the deferral", {
+      responseType: answer.type ?? null,
+      hasApplicationId: Boolean(interaction.application_id),
+    });
+    return;
+  }
+  try {
+    const res = await fetch(request.url, {
+      method: request.method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request.body),
+    });
+    if (!res.ok) {
+      ctx.logger.warn("Discord interaction: the deferred answer was refused", {
+        status: res.status,
+        body: await res.text().catch(() => ""),
+      });
+    }
+  } catch (error) {
+    ctx.logger.error("Discord interaction: the deferred answer could not be sent", {
+      errorMessage: error instanceof Error ? error.message : String(error),
+    });
+  }
 }
 
 /**
@@ -399,12 +497,58 @@ export async function connectGateway(
    */
   let gatewayReady = false;
 
+  const hostAccess = options.hostAccess ?? null;
+
+  /** Run a handler as background work (see `GatewayOptions.hostAccess`). */
+  function inBackground<T>(label: string, handler: () => Promise<T>): Promise<T> {
+    return hostAccess ? hostAccess.background(`the gateway ${label} handler`, handler) : handler();
+  }
+
   /** Run one dispatch handler; a throwing handler is logged and never breaks the dispatch loop. */
-  async function runDispatch(label: string, handler: () => Promise<void>): Promise<void> {
+  async function runDispatch(label: string, handler: () => Promise<void>, errorLabel = `Gateway ${label} handler error`): Promise<void> {
     try {
-      await handler();
+      await inBackground(label, handler);
     } catch (error) {
-      ctx.logger.error(`Gateway ${label} handler error`, {
+      ctx.logger.error(errorLabel, {
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * Answer an interaction. Discord drops one not acknowledged within 3
+   * seconds, and a tool call can hold background work for longer. So when the
+   * handler cannot start at once, the interaction is acknowledged first (a
+   * private "thinking" reply for a command, a silent deferral for a button or
+   * form), with no host call, and the handler's answer follows through the
+   * interaction's webhook once it has run. Autocomplete cannot be deferred: it
+   * gets no suggestions.
+   */
+  async function dispatchInteraction(interaction: InteractionCreateEvent): Promise<void> {
+    try {
+      options.onInteractionArrived?.(interaction);
+      if (!hostAccess || hostAccess.admitsBackground()) {
+        const response = await inBackground("interaction", () => onInteraction(interaction));
+        await respondViaCallback(ctx, interaction.id, interaction.token, response);
+        return;
+      }
+      if (interaction.type === AUTOCOMPLETE) {
+        await respondViaCallback(ctx, interaction.id, interaction.token, { type: AUTOCOMPLETE_RESULT, data: { choices: [] } });
+        return;
+      }
+      await respondViaCallback(
+        ctx,
+        interaction.id,
+        interaction.token,
+        interaction.type === APPLICATION_COMMAND
+          ? // Private: the answer may be meant for the moderator alone, and a deferral fixes who sees it.
+            { type: DEFERRED_CHANNEL_MESSAGE, data: { flags: EPHEMERAL_FLAG } }
+          : { type: DEFERRED_UPDATE_MESSAGE },
+      );
+      const response = await inBackground("interaction", () => onInteraction(interaction));
+      await deliverDeferredResponse(ctx, interaction, response);
+    } catch (error) {
+      ctx.logger.error("Gateway interaction handler error", {
         errorMessage: error instanceof Error ? error.message : String(error),
       });
     }
@@ -704,14 +848,7 @@ export async function connectGateway(
               name: interaction.data?.name ?? null,
               guildId: interaction.guild_id ?? null,
             });
-            try {
-              const response = await onInteraction(interaction);
-              await respondViaCallback(ctx, interaction.id, interaction.token, response);
-            } catch (error) {
-              ctx.logger.error("Gateway interaction handler error", {
-                errorMessage: error instanceof Error ? error.message : String(error),
-              });
-            }
+            await dispatchInteraction(interaction);
           }
 
           if (enableVoice && payload.t === "VOICE_STATE_UPDATE") {
@@ -731,13 +868,11 @@ export async function connectGateway(
           }
 
           if (payload.t === "THREAD_CREATE" && options.onThreadCreate) {
-            try {
-              await options.onThreadCreate(payload.d as ThreadCreateEvent);
-            } catch (error) {
-              ctx.logger.error("Gateway thread handler error", {
-                errorMessage: error instanceof Error ? error.message : String(error),
-              });
-            }
+            await runDispatch(
+              "thread create",
+              () => options.onThreadCreate!(payload.d as ThreadCreateEvent),
+              "Gateway thread handler error",
+            );
           }
 
           if (payload.t === "THREAD_UPDATE" && options.onThreadUpdate) {
@@ -762,13 +897,7 @@ export async function connectGateway(
 
           if (payload.t === "MESSAGE_CREATE" && onMessage) {
             const message = payload.d as MessageCreateEvent;
-            try {
-              await onMessage(message);
-            } catch (error) {
-              ctx.logger.error("Gateway message handler error", {
-                errorMessage: error instanceof Error ? error.message : String(error),
-              });
-            }
+            await runDispatch("message", () => onMessage(message));
           }
           break;
         }

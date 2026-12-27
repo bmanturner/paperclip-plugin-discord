@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 // ---------------------------------------------------------------------------
 // Company-scoped config bootstrap — issues #61, #72.
@@ -238,6 +238,12 @@ function buildHost(options: HostOptions = {}) {
     issues: { list: vi.fn(async () => []), get: vi.fn(async () => null), listComments: vi.fn(async () => []) },
     http: { fetch: vi.fn(async () => ({ ok: true, json: async () => ({}), text: async () => "" })) },
   } as any;
+  // Discord is called with the runtime's fetch (src/discord-api.ts); the
+  // Paperclip API keeps whatever fetch was there.
+  const otherFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    String(url).startsWith("https://discord.com/") ? ctx.http.fetch(url, init) : otherFetch(url, init),
+  );
 
   return {
     ctx,
@@ -315,6 +321,10 @@ beforeEach(() => {
   gatewayConnects.length = 0;
   gatewayCloses.count = 0;
   vi.clearAllMocks();
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
 });
 
 describe("host matrix: pre-2026.720.0 (secret-ref kill switch)", () => {

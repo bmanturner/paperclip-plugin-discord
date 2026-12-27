@@ -96,6 +96,13 @@ function buildHost() {
       })),
     },
   } as any;
+  // Discord calls use native fetch (src/discord-api.ts); route them to the fake Discord.
+  {
+    const otherFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+      String(url).startsWith("https://discord.com/") ? ctx.http.fetch(url, init) : otherFetch(url, init),
+    );
+  }
   return ctx;
 }
 

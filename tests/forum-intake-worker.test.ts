@@ -259,6 +259,13 @@ function buildHost(config: Record<string, unknown> = storedConfig()) {
     },
     http: { fetch: discord.fetch },
   };
+  // Discord calls use native fetch (src/discord-api.ts); route them to the fake Discord.
+  {
+    const otherFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+      String(url).startsWith("https://discord.com/") ? fake.http.fetch(url, init) : otherFetch(url, init),
+    );
+  }
   return {
     // The fake implements the host clients the worker reaches.
     ctx: fake as unknown as PluginContext,

@@ -40,9 +40,15 @@ import { isFreshDirectMessage, handleFreshDirectMessage } from "./direct-message
 import { dmRedirectKey, ForumIntake, parseIntakeSettings, type IntakeSettings } from "./forum-intake.js";
 import { CommunityOutbox } from "./community-outbox.js";
 import { dmRedirect } from "./approved-texts.js";
-import { COMMUNITY_COMMAND, handleCommunityCommand, isCommunityCommand } from "./community-command.js";
+import {
+  COMMUNITY_COMMAND,
+  handleCommunityCommand,
+  isCommunityCommand,
+  type CommunityInteraction,
+} from "./community-command.js";
 import { INTAKE_ESCALATE_TOOL, INTAKE_REPLY_TOOL, INTAKE_TRIAGE_TOOL } from "./intake-tools.js";
 import { withExactState } from "./plugin-state.js";
+import { hostAccess, withHostAccess } from "./host-access.js";
 import { KillSwitch } from "./kill-switch.js";
 import {
   handleAcpOutput,
@@ -1694,6 +1700,22 @@ async function bootstrapRuntime(
                 await runtime?.intake?.handleMessageDelete(event);
               }
             : undefined,
+          // Handlers run as background work, clear of agents' tool calls.
+          hostAccess,
+          // A moderator's /community stop blocks sends at once, even when the
+          // command itself has to wait for a tool call to finish.
+          onInteractionArrived: (interaction) => {
+            const command = interaction as CommunityInteraction;
+            const userId = command.member?.user?.id ?? command.user?.id ?? "";
+            if (
+              communityKillSwitch &&
+              isCommunityCommand(command) &&
+              command.data?.options?.[0]?.name === "stop" &&
+              runtime?.cmdCtx.moderatorUserIds.has(userId)
+            ) {
+              communityKillSwitch.halt();
+            }
+          },
           // Fatal close codes and identify-budget exhaustion stop the gateway
           // permanently; report it through plugin health instead of running
           // silently without realtime Discord connectivity.
@@ -1723,7 +1745,13 @@ async function bootstrapRuntime(
   if (runtimeHealth.status !== "ok") {
     setRuntimeHealth({ status: "ok" });
   }
-  if (rt.intake) await reportIntakeSetup(ctx, rt.intake, companyId);
+  if (rt.intake) {
+    await reportIntakeSetup(ctx, rt.intake, companyId);
+    // A new connection means events were missed while there was none (every
+    // upgrade restarts the worker): file the posts and record the replies made
+    // in that gap. A reused connection missed nothing.
+    if (!reuseGateway && rt.gateway) startIntakeCatchUp(ctx, rt.intake);
+  }
 
   await startVoiceIfConfigured(ctx, rt, voiceEnv);
   // The reset above cleared health wholesale. Voice's own notes are not the
@@ -1739,6 +1767,13 @@ async function bootstrapRuntime(
 
   startBackfillIfEnabled(ctx, rt);
   return rt;
+}
+
+/** Forum intake's catch-up after a (re)connect, as background work. Never throws. */
+function startIntakeCatchUp(ctx: PluginContext, intake: ForumIntake): void {
+  void hostAccess.background("forum intake catch-up", () => intake.catchUp()).catch((err) => {
+    ctx.logger.error("Discord intake: the catch-up after start failed", { errorMessage: summarizeError(err) });
+  });
 }
 
 /** How long a failed webhook lookup is left alone before it is tried again. */
@@ -2439,7 +2474,9 @@ const plugin = definePlugin({
   async setup(hostCtx) {
     // The community install registers only its allowlisted handlers (src/profile.ts).
     // State reads back exactly what was saved (src/plugin-state.ts).
-    const ctx = withExactState(restrictRegistrations(hostCtx, activeProfile));
+    // Host calls and tool handlers go through the gate that keeps background
+    // work clear of agents' tool calls (src/host-access.ts).
+    const ctx = withExactState(withHostAccess(restrictRegistrations(hostCtx, activeProfile), hostAccess));
     _pluginCtx = ctx;
 
     // Handlers are registered unconditionally.

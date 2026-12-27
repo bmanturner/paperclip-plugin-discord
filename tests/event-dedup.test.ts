@@ -1,4 +1,9 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+
+// Discord is called with the runtime's fetch (src/discord-api.ts).
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 // ---------------------------------------------------------------------------
 // These tests verify that duplicate event deliveries (same eventId) produce
@@ -159,6 +164,11 @@ function buildPluginContext(configOverrides: Record<string, unknown> = {}) {
       fetch: mockDiscordFetch,
     },
   } as any;
+  // The Paperclip API keeps whatever fetch was there.
+  const otherFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    String(url).startsWith("https://discord.com/") ? mockDiscordFetch(url, init) : otherFetch(url, init),
+  );
 
   return { ctx, eventHandlers, getDiscordMessageCount: () => discordMessageCount, mockDiscordFetch };
 }

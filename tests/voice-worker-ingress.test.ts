@@ -183,6 +183,12 @@ function buildHost() {
       })),
     },
   } as any;
+  // Discord is called with the runtime's fetch (src/discord-api.ts); the
+  // webhook and the Paperclip API keep the fetch the test installed.
+  const otherFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    String(url).startsWith("https://discord.com/") ? ctx.http.fetch(url, init) : otherFetch(url, init),
+  );
 
   return {
     ctx,

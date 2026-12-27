@@ -28,6 +28,8 @@ function makeCtx() {
     agents: { pause: vi.fn(async (id: string) => ({ id, status: "paused" })) },
     http: { fetch: vi.fn(async () => new Response(JSON.stringify({ id: "1" }), { status: 200 })) },
   };
+  // Discord is called with the runtime's fetch (src/discord-api.ts).
+  vi.stubGlobal("fetch", fake.http.fetch);
   // Only what /community touches.
   return { ctx: fake as unknown as PluginContext, fake };
 }
@@ -97,6 +99,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   setDiscordSendGate(null);
+  vi.unstubAllGlobals();
 });
 
 describe("/community", () => {

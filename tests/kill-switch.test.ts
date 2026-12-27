@@ -19,12 +19,15 @@ function makeCtx(saved: unknown = null) {
       fetch: vi.fn(async () => new Response(JSON.stringify({ id: "1" }), { status: 200 })),
     },
   };
+  // Discord is called with the runtime's fetch (src/discord-api.ts).
+  vi.stubGlobal("fetch", fake.http.fetch);
   // The fake implements only what the kill switch and discordFetch touch.
   return Object.assign(fake as unknown as PluginContext, { fake });
 }
 
 afterEach(() => {
   setDiscordSendGate(null);
+  vi.unstubAllGlobals();
 });
 
 describe("KillSwitch state", () => {

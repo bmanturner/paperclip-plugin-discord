@@ -49,6 +49,12 @@ export interface Transcript {
   title: string;
   entries: TranscriptEntry[];
   nextNo: number;
+  /**
+   * The newest person's message ever stored, kept when the entry is purged, so
+   * the catch-up after start never fetches a purged message back from Discord.
+   * Absent on transcripts saved before it existed.
+   */
+  seenThrough?: string;
 }
 
 /** Escape text so community content cannot restyle the surrounding Markdown. */

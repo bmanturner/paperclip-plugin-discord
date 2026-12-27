@@ -1,4 +1,9 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
+
+// Discord is called with the runtime's fetch (src/discord-api.ts).
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 // ---------------------------------------------------------------------------
 // Public-server safety for agent tools:
@@ -135,6 +140,11 @@ async function startPlugin(configOverrides: Record<string, unknown> = {}) {
     },
     http: { fetch },
   } as any;
+  // The Paperclip API keeps whatever fetch was there.
+  const otherFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    String(url).startsWith("https://discord.com/") ? fetch(url, init) : otherFetch(url, init),
+  );
 
   _resetRuntimeForTests();
   await definition().setup(ctx);
@@ -417,6 +427,7 @@ describe("check-watches honours the allowlist when it fires", () => {
         set: vi.fn(),
       },
     } as any;
+    vi.stubGlobal("fetch", fetch);
     const posts = () =>
       (fetch.mock.calls as Array<[string, RequestInit | undefined]>).filter(([, init]) => init?.method === "POST");
     return { ctx, fetch, posts };
