@@ -12,6 +12,7 @@ Apron Card is the Paperclip agent (omp_local adapter, omp profile `flippd-commun
 | `extensions/liaison-run.ts` | Shared by the three files above: the run's own task from the environment (assignee checked), plugin tool calls, reading the thread document, the read cursor that makes `wait_for_reply` and `finish_task` refuse while a person's new or edited message is unread, and the images view_attachment holds for the run. |
 | `extensions/attachment-image.ts` | Used by `view_attachment`: checks the plugin's CDN link and the file's type and size, downloads the image, and adds it to the model request through omp's `context` hook, so the bytes never reach a tool result, omp's output or Paperclip's run log. Tested by `attachment-image.test.ts`. |
 | `extensions/liaison-logic.ts` | Pure rules (thread headings, unread and edited messages, triage children by `originKind`, comment authors, verdict and team-question parsing, the check-back schedule), tested by `liaison-logic.test.ts`. |
+| `extensions/read-code.ts` | Tools `search_code` and `read_code`: read-only access to Flippd's committed code at `origin/main` of `~/Code/Flippd/flippd-app` (override with `FLIPPD_CODE_REPO` and `FLIPPD_CODE_REF` in the adapter's env). They read through git at that ref, never the working tree, take only a pattern or a repo-relative path, and leave out files that hold settings or keys (`.env*`, `.npmrc`, key and certificate files, Firebase configs) even though some are committed. Every result names the commit it came from. Tested by `read-code.test.ts`. |
 | `apron-card/AGENTS.md` | Apron Card's full instructions. |
 | `skillshot-community-triage.md` | The "Community triage" section of Skillshot's instructions. |
 
@@ -19,7 +20,7 @@ Every tool works only on the task the run was woken for: the task id, API URL, k
 
 ## Questions to the reporter
 
-Apron Card can't check code or data, so it files triage as soon as a report says what went wrong and doesn't collect a checklist first. The plugin enforces the question budget on `discord_intake_reply`:
+Apron Card can read the code but not the data, so it files triage as soon as a report says what went wrong and doesn't collect a checklist first. The plugin enforces the question budget on `discord_intake_reply`:
 
 - Before a triage task is filed, one `missing_details` reply per thread (for a post that doesn't say what went wrong). A second is refused with "call file_triage".
 - After that, `missing_details` only relays the team: Skillshot or Brendan writes a line `Question for reporter: <text>` on the triage task, the comment wakes Apron Card, `read_triage` shows the question, and Apron Card asks it in its own words. A question is refused unless such a comment is newer than the thread's last `missing_details`. A question a person approved counts from when it was drafted (the thread document's heading shows `drafted <time>`), so a team question written while it waited is still asked.
@@ -31,18 +32,16 @@ Only comments from the forum's owner agent (Skillshot) and the users in `intakeT
 
 Install the plugin build from the same merge first: `escalate` calls `discord_intake_escalate`, and `file_triage` follow-ups, the deleted-post placeholder, the `Verdict:` lines, the public reason in status replies, the `fix_coming` status, the wake on a new verdict or team question, and the question budget on `missing_details` all come from it. The community plugin now asks for `issue.comments.read` (approve it on upgrade), and only counts Brendan's verdicts once his Paperclip user ID (`sj99CRQL82yr8dkNxWfFHC9TefcZe5WK`) is in its `intakeTeamUserIds` setting; Skillshot, the forum's owner agent, always counts.
 
-1. Copy the extensions into the omp profile (all six files; the three tool files import the other three):
+1. Copy the extensions into the omp profile (all seven files; the four tool files import the other three):
 
    ```sh
-   cp liaison/extensions/{read-thread,intake-tools,finish-task,liaison-run,liaison-logic,attachment-image}.ts ~/.omp/profiles/flippd-community-liaison/
+   cp liaison/extensions/{read-thread,intake-tools,finish-task,read-code,liaison-run,liaison-logic,attachment-image}.ts ~/.omp/profiles/flippd-community-liaison/
    ```
 
-   The adapter's `extensions` paths (`finish-task.ts`, `read-thread.ts`, `intake-tools.ts` in that folder) stay the same.
-
-2. In Apron Card's omp_local adapter config in Paperclip, add `view_attachment` to `tools` (and to the tool list in the comment at the top of `~/.omp/profiles/flippd-community-liaison/agent/config.yml`):
+2. In Apron Card's omp_local adapter config in Paperclip, the `extensions` paths are `finish-task.ts`, `read-thread.ts`, `intake-tools.ts` and `read-code.ts` in that folder, and `tools` is (also in the comment at the top of `~/.omp/profiles/flippd-community-liaison/agent/config.yml`):
 
    ```text
-   read_thread,reply,file_triage,read_triage,escalate,view_attachment,wait_for_reply,finish_task
+   read_thread,reply,file_triage,read_triage,escalate,view_attachment,search_code,read_code,wait_for_reply,finish_task
    ```
 
 3. Replace Apron Card's instructions:
