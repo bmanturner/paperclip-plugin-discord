@@ -1,8 +1,9 @@
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import manifest from "../src/manifest.js";
+import communityManifest from "../src/community-manifest.js";
 import { PLUGIN_VERSION } from "../src/constants.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -36,6 +37,21 @@ describe("capabilities the bootstrap depends on", () => {
   it("declares secrets.read-ref", () => {
     expect(manifest.capabilities).toContain("secrets.read-ref");
   });
+});
+
+describe("heartbeat run reads (model mismatch alert)", () => {
+  for (const [name, declared, packageRoot] of [
+    ["team", manifest, repoRoot],
+    ["community", communityManifest, join(repoRoot, "community")],
+  ] as const) {
+    it(`${name} install declares read access to heartbeat_runs the way the host accepts it`, () => {
+      expect(declared.database?.coreReadTables).toEqual(["heartbeat_runs"]);
+      // The host rejects a manifest that declares a database without both capabilities.
+      expect(declared.capabilities).toEqual(expect.arrayContaining(["database.namespace.read", "database.namespace.migrate"]));
+      // The host reads the migrations directory at install time; a missing one fails the install.
+      expect(existsSync(join(packageRoot, declared.database!.migrationsDir))).toBe(true);
+    });
+  }
 });
 
 describe("secret-ref config schema (issues #61, #72)", () => {

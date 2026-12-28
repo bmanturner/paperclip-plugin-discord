@@ -76,6 +76,7 @@ function buildHost() {
     actions: { register: vi.fn() },
     events: { on: vi.fn(), emit: vi.fn() },
     companies: { get: vi.fn(async () => ({ id: COMPANY, issuePrefix: "FOG" })) },
+    db: { namespace: "plugin_discord_community", query: vi.fn(async () => []) },
     agents: { list: vi.fn(async () => []) },
     issues: {
       list: vi.fn(async () => []),
@@ -147,7 +148,7 @@ afterEach(() => {
 });
 
 describe("community install", () => {
-  it("registers only the liaison's reply, triage, escalate and view-attachment tools, the intake sweep and the triage-comment event, and no actions or data handlers", async () => {
+  it("registers only the liaison's reply, triage, escalate and view-attachment tools, the intake sweep, the triage-comment and run events, and no actions or data handlers", async () => {
     const { ctx } = await start("community", everythingOn());
     expect(ctx.tools.register.mock.calls.map((call: any[]) => call[0])).toEqual([
       "discord_intake_reply",
@@ -158,7 +159,59 @@ describe("community install", () => {
     expect(ctx.jobs.register.mock.calls.map((call: any[]) => call[0])).toEqual(["discord-intake-sweep"]);
     expect(ctx.actions.register).not.toHaveBeenCalled();
     expect(ctx.data.register).not.toHaveBeenCalled();
-    expect(ctx.events.on.mock.calls.map((call: any[]) => call[0])).toEqual(["plugin.stopping", "issue.comment.created"]);
+    expect(ctx.events.on.mock.calls.map((call: any[]) => call[0])).toEqual([
+      "plugin.stopping",
+      "agent.run.failed",
+      "agent.run.finished",
+      "agent.run.finished",
+      "agent.run.failed",
+      "issue.comment.created",
+    ]);
+  });
+
+  it("files a task for a run on the wrong model but posts nothing about runs to Discord", async () => {
+    const { ctx } = await start("community", everythingOn());
+    ctx.agents.get = vi.fn(async () => ({
+      id: "agent-1",
+      name: "Tilt Bob",
+      urlKey: "tilt-bob",
+      adapterConfig: { model: "anthropic/claude-opus-5-5" },
+    }));
+    ctx.db.query.mockImplementation(async () => [
+      { usage_json: { provider: "openrouter", model: "openai/gpt-5.5" }, responsible_user_id: "user-1" },
+    ]);
+    const state = new Map<string, unknown>();
+    ctx.state.get.mockImplementation(async (key: any) => state.get(`${key.scopeId}:${key.stateKey}`) ?? null);
+    ctx.state.set.mockImplementation(async (key: any, value: unknown) => void state.set(`${key.scopeId}:${key.stateKey}`, value));
+    ctx.issues.create.mockImplementation(async (input: any) => ({ ...input, id: "alert-1", identifier: "FOG-9", status: "todo" }));
+    ctx.issues.get.mockImplementation(async (id: string) => (id === "alert-1" ? { id, status: "todo" } : null));
+    ctx.http.fetch.mockClear();
+    const handlers = (name: string) =>
+      ctx.events.on.mock.calls.filter((call: any[]) => call[0] === name).map((call: any[]) => call[1]);
+    for (const eventType of ["agent.run.finished", "agent.run.failed"]) {
+      for (const handler of handlers(eventType)) {
+        await handler({
+          eventId: `evt-${eventType}`,
+          eventType,
+          occurredAt: "2026-12-27T03:35:00.000Z",
+          companyId: COMPANY,
+          actorId: "agent-1",
+          entityId: "run-1",
+          entityType: "heartbeat_run",
+          payload: { runId: "run-1", agentId: "agent-1", status: "failed", error: "boom" },
+        });
+      }
+    }
+    expect(ctx.issues.create).toHaveBeenCalledTimes(1);
+    expect(ctx.issues.createComment).toHaveBeenCalledTimes(1);
+    expect(ctx.issues.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Tilt Bob ran on openrouter/openai/gpt-5.5 instead of anthropic/claude-opus-5-5",
+        assigneeUserId: "user-1",
+        originKind: "plugin:paperclip-plugin-discord-community:model-mismatch",
+      }),
+    );
+    expect(ctx.http.fetch).not.toHaveBeenCalled();
   });
 
   it("connects with the direct-message intent (for the one-time redirect) but no voice, and registers exactly the moderators' /community command", async () => {

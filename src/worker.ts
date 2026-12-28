@@ -36,7 +36,13 @@ import {
 } from "./formatters.js";
 import { resolveCompanyIssuePrefix } from "./company-prefix.js";
 import { fetchApprovalRecord } from "./approval-details.js";
-import { fetchRunUsage, findModelMismatch, type ModelMismatch } from "./model-pin.js";
+import {
+  findModelMismatch,
+  readRunModelRecord,
+  recordModelMismatchTask,
+  type ModelMismatch,
+  type RunModelRecord,
+} from "./model-pin.js";
 import { handleInteraction, SLASH_COMMANDS, type CommandContext } from "./commands.js";
 import { DISCORD_PUBLIC_KEY, verifyDiscordInteraction } from "./interaction-signature.js";
 import { runIntelligenceScan, runBackfill } from "./intelligence.js";
@@ -957,7 +963,10 @@ const RUN_USAGE_REREAD_DELAY_MS = 3_000;
 
 /**
  * Alert when a finished or failed run used a model other than the one its agent
- * is pinned to (`adapterConfig.model`). Never throws.
+ * is pinned to (`adapterConfig.model`): a Paperclip task for the run's
+ * responsible user in both profiles, and on the team bot also a post to the
+ * errors channel. The community bot sits on a public server, so it never posts
+ * this to Discord. Never throws.
  */
 async function checkRunModel(ctx: PluginContext, rt: DiscordRuntime, event: PluginEvent): Promise<void> {
   const payload = event.payload as AgentRunNotificationPayload;
@@ -968,17 +977,18 @@ async function checkRunModel(ctx: PluginContext, rt: DiscordRuntime, event: Plug
   if (isDuplicate(event.eventId ? `model-check:${event.eventId}` : undefined)) return;
 
   let agent: Agent | null;
+  let run: RunModelRecord | null;
   let mismatch: ModelMismatch | null;
   try {
     agent = await ctx.agents.get(agentId, event.companyId);
     const pinned = agent?.adapterConfig?.model;
     if (!agent || typeof pinned !== "string" || !pinned.trim()) return;
-    let usage = await fetchRunUsage(rt.baseUrl, runId, rt.paperclipBoardApiKey);
-    if (!usage || !("model" in usage)) {
+    run = await readRunModelRecord(ctx.db, runId, event.companyId);
+    if (!run?.usage || !("model" in run.usage)) {
       await delay(RUN_USAGE_REREAD_DELAY_MS);
-      usage = await fetchRunUsage(rt.baseUrl, runId, rt.paperclipBoardApiKey);
+      run = await readRunModelRecord(ctx.db, runId, event.companyId);
     }
-    mismatch = findModelMismatch(pinned, usage);
+    mismatch = findModelMismatch(pinned, run?.usage);
   } catch (error) {
     ctx.logger.warn("Could not check which model a run used", {
       runId,
@@ -990,9 +1000,10 @@ async function checkRunModel(ctx: PluginContext, rt: DiscordRuntime, event: Plug
   if (!mismatch) return;
 
   const enriched = await enrichRunPayload(ctx, { ...event, payload: { ...payload, agentName: agent.name } });
-  const base = rt.linkBaseUrl || rt.baseUrl;
-  const runUrl = `${base}/agents/${encodeURIComponent(agent.urlKey || agent.id)}/runs/${encodeURIComponent(runId)}`;
   const issueIdentifier = typeof enriched.issueIdentifier === "string" ? enriched.issueIdentifier : null;
+  const issueTitle = typeof enriched.issueTitle === "string" ? enriched.issueTitle : null;
+  const runPath = `/agents/${encodeURIComponent(agent.urlKey || agent.id)}/runs/${encodeURIComponent(runId)}`;
+  const issuePath = issueIdentifier ? `/issues/${encodeURIComponent(issueIdentifier)}` : null;
   ctx.logger.warn(`${agent.name} ran on ${mismatch.actual} instead of its pinned model ${mismatch.pinned}`, {
     agentId,
     runId,
@@ -1001,6 +1012,31 @@ async function checkRunModel(ctx: PluginContext, rt: DiscordRuntime, event: Plug
     actualModel: mismatch.actual,
   });
 
+  // In-app links: the task renders inside Paperclip, under the company prefix.
+  const appPrefix = rt.issuePrefix ? `/${encodeURIComponent(rt.issuePrefix)}` : "";
+  try {
+    await recordModelMismatchTask(ctx, {
+      ...mismatch,
+      companyId: event.companyId,
+      agentId,
+      agentName: agent.name,
+      runPath: `${appPrefix}${runPath}`,
+      issueIdentifier,
+      issueTitle,
+      issuePath: issuePath ? `${appPrefix}${issuePath}` : null,
+      responsibleUserId: run?.responsibleUserId ?? null,
+      originKind: `plugin:${activeProfile === "community" ? COMMUNITY_PLUGIN_ID : PLUGIN_ID}:model-mismatch`,
+    });
+  } catch (error) {
+    ctx.logger.error("Could not file or update the model mismatch task", {
+      agentId,
+      runId,
+      errorMessage: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  if (activeProfile === "community") return;
+  const base = rt.linkBaseUrl || rt.baseUrl;
   const channelId = await resolveChannel(ctx, event.companyId, rt.errorsChannelId ?? rt.defaultChannelId);
   if (!channelId) return;
   await postEmbed(
@@ -1011,10 +1047,10 @@ async function checkRunModel(ctx: PluginContext, rt: DiscordRuntime, event: Plug
       agentName: agent.name,
       pinnedModel: mismatch.pinned,
       actualModel: mismatch.actual,
-      runUrl,
+      runUrl: `${base}${runPath}`,
       issueIdentifier,
-      issueTitle: typeof enriched.issueTitle === "string" ? enriched.issueTitle : null,
-      issueUrl: issueIdentifier ? `${base}/issues/${encodeURIComponent(issueIdentifier)}` : null,
+      issueTitle,
+      issueUrl: issuePath ? `${base}${issuePath}` : null,
       occurredAt: event.occurredAt,
     }),
   );

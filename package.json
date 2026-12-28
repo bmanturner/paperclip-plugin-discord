@@ -56,7 +56,8 @@
   },
   "files": [
     "dist/",
-    "community/"
+    "community/",
+    "migrations/"
   ],
   "repository": {
     "type": "git",

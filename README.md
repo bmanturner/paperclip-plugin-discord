@@ -30,6 +30,14 @@ This is that plugin.
 - **Agent error** - Red embed with error message (truncated to 1024 chars)
 - **Agent run started/finished** - Blue/green lifecycle embeds
 
+### Model mismatch alerts
+- When a run finishes or fails, the plugin compares the model the run used (Paperclip records its provider and model) with the model pinned in the agent's settings. A thinking level on the pin (`:medium`) is ignored, and a pin without a provider is compared with the bare model
+- On a mismatch it files a Paperclip task, assigned to the run's responsible user (unassigned when the run has none), naming the agent, both models, the run and the task the run worked on. While that task is open, further mismatches for the same agent are added to it as comments
+- The team bot also posts the alert to the errors channel; the community bot never posts it to Discord
+- Runs that recorded no model (for example ones that failed before their first turn) and agents with no pinned model are skipped
+- Both installs read the run from Paperclip's `heartbeat_runs` table, read-only and limited to the event's company, which needs the `database.namespace.read` and `database.namespace.migrate` capabilities. The plugin creates no tables of its own
+- Turn it off with `alertOnModelMismatch`
+
 ### Interactive approvals
 - Approve/reject buttons on every approval notification
 - Works via Discord Gateway (WebSocket) so buttons work in local deployments without a public URL
@@ -191,13 +199,13 @@ curl -X POST http://127.0.0.1:3100/api/plugins/install \
 
 The repository also builds a second, stripped-down plugin for a bot that sits on a public Discord server: **Discord Community Bot** (`paperclip-plugin-discord-community`). It installs next to the team bot, with its own Discord application, bot token and settings.
 
-- It runs [forum intake](#forum-intake-community-bug-reports-and-feature-requests), the `discord_intake_reply`, `discord_intake_triage`, `discord_intake_escalate` and `discord_intake_view_attachment` tools, the draft buttons and the moderators' `/community` command, nothing else.
+- It runs [forum intake](#forum-intake-community-bug-reports-and-feature-requests), the `discord_intake_reply`, `discord_intake_triage`, `discord_intake_escalate` and `discord_intake_view_attachment` tools, the draft buttons, the moderators' `/community` command and the [model mismatch alert](#model-mismatch-alerts) (as a Paperclip task only), nothing else.
 - `/community` is its only slash command (it replaces any others registered in its server). It has no other buttons, notifications, digests, `escalate_to_human` escalations, reply routing, ACP, workflows, handoffs, discussions, watches, custom commands, intelligence scans or voice, and no interactions webhook. Its settings can't turn any of these on.
 - It has a [kill switch](#the-kill-switch) under every request it makes to Discord.
 - It doesn't ask for the direct-messages intent, so Discord doesn't deliver DMs to it, and it never answers one.
 - It doesn't use a Paperclip board API key.
 
-To install it, build this repository (`npm install && npm run build`), then install the **`community/`** directory as a plugin from a local path, for example in Paperclip's plugin settings or with `{"localPath": "/path/to/paperclip-plugin-discord/community"}`. Its settings are the bot token, the server ID (`defaultGuildId`), `moderatorUserIds` and the `intake*` settings.
+To install it, build this repository (`npm install && npm run build`), then install the **`community/`** directory as a plugin from a local path, for example in Paperclip's plugin settings or with `{"localPath": "/path/to/paperclip-plugin-discord/community"}`. Its settings are the bot token, the server ID (`defaultGuildId`), `moderatorUserIds`, `alertOnModelMismatch` and the `intake*` settings.
 
 ## Troubleshooting: confirm your Paperclip host
 
@@ -244,7 +252,7 @@ The bot can act with your Paperclip board API key, so it trusts people by their 
 | `notifyOnIssueDone` | No | Post when issues complete (default: true) |
 | `notifyOnApprovalCreated` | No | Post when approvals are needed (default: true) |
 | `notifyOnAgentError` | No | Post when agents error (default: true) |
-| `alertOnModelMismatch` | No | Post to the errors channel when an agent's run used a model other than the one pinned in its settings (default: true) |
+| `alertOnModelMismatch` | No | When an agent's run used a model other than the one pinned in its settings, file a Paperclip task for the run's responsible user and, on the team bot, post to the errors channel (default: true). See [Model mismatch alerts](#model-mismatch-alerts) |
 | `enableEscalations` | No | Enable escalation features (default: true) |
 | `escalationTimeoutMinutes` | No | Timeout before marking escalation timed out (default: 30, min: 5, max: 1440) |
 | `enableIntelligence` | No | Enable community signal scanning (default: false) |

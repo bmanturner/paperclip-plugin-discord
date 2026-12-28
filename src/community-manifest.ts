@@ -34,6 +34,8 @@ const CAPABILITIES: PaperclipPluginManifestV1["capabilities"] = [
   "metrics.write",
   "agent.tools.register",
   "jobs.schedule",
+  "database.namespace.read",
+  "database.namespace.migrate",
 ];
 
 const fullSchema = fullManifest.instanceConfigSchema as {
@@ -44,7 +46,11 @@ const fullSchema = fullManifest.instanceConfigSchema as {
 const properties = Object.fromEntries(
   Object.entries(fullSchema.properties).filter(
     ([key]) =>
-      key === "discordBotTokenRef" || key === "defaultGuildId" || key === "moderatorUserIds" || key.startsWith("intake"),
+      key === "discordBotTokenRef" ||
+      key === "defaultGuildId" ||
+      key === "moderatorUserIds" ||
+      key === "alertOnModelMismatch" ||
+      key.startsWith("intake"),
   ),
 );
 properties.defaultGuildId = {
@@ -58,7 +64,7 @@ const manifest: PaperclipPluginManifestV1 = {
   id: COMMUNITY_PLUGIN_ID,
   displayName: "Discord Community Bot",
   description:
-    "Community-facing Discord bot for a public server: forum posts become triage tasks, and only the configured liaison agent can answer in their threads, with drafts approved by people and a moderator kill switch (/community). No other slash commands, notifications or direct messages.",
+    "Community-facing Discord bot for a public server: forum posts become triage tasks, and only the configured liaison agent can answer in their threads, with drafts approved by people and a moderator kill switch (/community). It also files a Paperclip task when an agent runs on a model other than its pinned one. No other slash commands, Discord notifications or direct messages.",
   categories: ["connector"],
   capabilities: CAPABILITIES,
   entrypoints: { worker: "./worker.js" },

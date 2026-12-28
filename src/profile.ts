@@ -26,7 +26,6 @@ export const COMMUNITY_FORCED_CONFIG = {
   notifyOnApprovalCreated: false,
   notifyOnAgentError: false,
   notifyOnAgentRun: false,
-  alertOnModelMismatch: false,
   topicRouting: false,
   digestMode: "off",
 } as const;
@@ -37,7 +36,10 @@ export const COMMUNITY_FORCED_CONFIG = {
  * until it is listed here on purpose.
  */
 export const COMMUNITY_REGISTRATIONS = {
-  events: new Set<string>(["plugin.stopping", "issue.comment.created"]),
+  // agent.run.*: the model-mismatch check, which files a Paperclip task and posts
+  // nothing to Discord here. The run notifications on these events stay off
+  // through notifyOnAgentRun / notifyOnAgentError above.
+  events: new Set<string>(["plugin.stopping", "issue.comment.created", "agent.run.finished", "agent.run.failed"]),
   tools: new Set<string>([
     "discord_intake_reply",
     "discord_intake_triage",

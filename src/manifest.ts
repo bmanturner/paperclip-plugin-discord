@@ -53,7 +53,16 @@ const manifest: PaperclipPluginManifestV1 = {
     "issue.documents.write",
     "jobs.schedule",
     "events.emit",
+    "database.namespace.read",
+    "database.namespace.migrate",
   ],
+  // Read-only access to heartbeat runs: the model-mismatch alert reads the model
+  // and responsible user a run recorded. The plugin keeps no tables of its own,
+  // so the migrations directory is empty.
+  database: {
+    migrationsDir: "migrations",
+    coreReadTables: ["heartbeat_runs"],
+  },
   entrypoints: {
     worker: "./dist/worker.js",
   },
@@ -167,7 +176,7 @@ const manifest: PaperclipPluginManifestV1 = {
         type: "boolean",
         title: "Alert on model mismatch",
         description:
-          "Post to the errors channel when an agent's run used a model other than the one pinned in the agent's settings.",
+          "When an agent's run used a model other than the one pinned in its settings, file a Paperclip task for the run's responsible user (further mismatches are added to it while it is open). The team bot also posts to the errors channel.",
         default: DEFAULT_CONFIG.alertOnModelMismatch,
       },
       enableIntelligence: {
