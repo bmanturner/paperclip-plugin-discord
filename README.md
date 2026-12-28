@@ -244,6 +244,7 @@ The bot can act with your Paperclip board API key, so it trusts people by their 
 | `notifyOnIssueDone` | No | Post when issues complete (default: true) |
 | `notifyOnApprovalCreated` | No | Post when approvals are needed (default: true) |
 | `notifyOnAgentError` | No | Post when agents error (default: true) |
+| `alertOnModelMismatch` | No | Post to the errors channel when an agent's run used a model other than the one pinned in its settings (default: true) |
 | `enableEscalations` | No | Enable escalation features (default: true) |
 | `escalationTimeoutMinutes` | No | Timeout before marking escalation timed out (default: 30, min: 5, max: 1440) |
 | `enableIntelligence` | No | Enable community signal scanning (default: false) |

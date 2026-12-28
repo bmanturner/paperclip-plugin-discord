@@ -511,6 +511,41 @@ export function formatAgentRunStarted(event: PluginEvent): DiscordMessage {
   };
 }
 
+export type ModelMismatchAlert = {
+  agentName: string;
+  pinnedModel: string;
+  actualModel: string;
+  runUrl: string;
+  issueIdentifier?: string | null;
+  issueTitle?: string | null;
+  issueUrl?: string | null;
+  occurredAt?: string;
+};
+
+/** An agent's run used a model other than the one the agent is pinned to. */
+export function formatModelMismatch(alert: ModelMismatchAlert): DiscordMessage {
+  const lines = [
+    `**${alert.agentName}** ran on \`${alert.actualModel}\` instead of its pinned model \`${alert.pinnedModel}\`.`,
+  ];
+  if (alert.issueIdentifier) {
+    const task = alert.issueUrl ? `[${alert.issueIdentifier}](${alert.issueUrl})` : `**${alert.issueIdentifier}**`;
+    lines.push(`Task: ${task}${alert.issueTitle ? ` — ${alert.issueTitle}` : ""}`);
+  }
+  lines.push(`Run: ${alert.runUrl}`);
+
+  return {
+    embeds: [
+      {
+        title: `Model Mismatch: ${alert.agentName}`,
+        description: lines.join("\n"),
+        color: COLORS.ORANGE,
+        footer: { text: "Paperclip" },
+        timestamp: alert.occurredAt,
+      },
+    ],
+  };
+}
+
 export function formatAgentRunFinished(event: PluginEvent): DiscordMessage {
   const p = event.payload as Payload;
   const agentName = resolveRunAgentLabel(event, p);

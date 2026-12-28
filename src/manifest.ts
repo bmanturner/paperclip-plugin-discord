@@ -163,6 +163,13 @@ const manifest: PaperclipPluginManifestV1 = {
         title: "Notify on agent run started/finished",
         default: DEFAULT_CONFIG.notifyOnAgentRun,
       },
+      alertOnModelMismatch: {
+        type: "boolean",
+        title: "Alert on model mismatch",
+        description:
+          "Post to the errors channel when an agent's run used a model other than the one pinned in the agent's settings.",
+        default: DEFAULT_CONFIG.alertOnModelMismatch,
+      },
       enableIntelligence: {
         type: "boolean",
         title: "Enable community intelligence",

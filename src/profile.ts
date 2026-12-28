@@ -26,6 +26,7 @@ export const COMMUNITY_FORCED_CONFIG = {
   notifyOnApprovalCreated: false,
   notifyOnAgentError: false,
   notifyOnAgentRun: false,
+  alertOnModelMismatch: false,
   topicRouting: false,
   digestMode: "off",
 } as const;

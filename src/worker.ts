@@ -5,7 +5,9 @@ import {
   type PluginEvent,
   type PluginWebhookInput,
   type PluginHealthDiagnostics,
+  type Agent,
 } from "@paperclipai/plugin-sdk";
+import { setTimeout as delay } from "node:timers/promises";
 import { DEFAULT_CONFIG, COLORS, METRIC_NAMES, PLUGIN_ID, COMMUNITY_PLUGIN_ID, WEBHOOK_KEYS, ACP_PLUGIN_EVENT_PREFIX, BUDGET_ALERT_THRESHOLD } from "./constants.js";
 import { paperclipFetch } from "./paperclip-fetch.js";
 import { resolveUntrustedInputLabelId } from "./untrusted-label.js";
@@ -28,11 +30,13 @@ import {
   formatBudgetWarning,
   formatAgentRunStarted,
   formatAgentRunFinished,
+  formatModelMismatch,
   humanizePriority,
   buildLinkBaseUrl,
 } from "./formatters.js";
 import { resolveCompanyIssuePrefix } from "./company-prefix.js";
 import { fetchApprovalRecord } from "./approval-details.js";
+import { fetchRunUsage, findModelMismatch, type ModelMismatch } from "./model-pin.js";
 import { handleInteraction, SLASH_COMMANDS, type CommandContext } from "./commands.js";
 import { DISCORD_PUBLIC_KEY, verifyDiscordInteraction } from "./interaction-signature.js";
 import { runIntelligenceScan, runBackfill } from "./intelligence.js";
@@ -115,6 +119,7 @@ type DiscordConfig = {
   notifyOnApprovalCreated: boolean;
   notifyOnAgentError: boolean;
   notifyOnAgentRun: boolean;
+  alertOnModelMismatch: boolean;
   enableIntelligence: boolean;
   intelligenceChannelIds: string[];
   backfillDays: number;
@@ -939,6 +944,80 @@ async function notify(
       await onPosted(channelId, messageId);
     }
   }
+}
+
+/**
+ * How long to wait before reading a run's usage a second time. Paperclip writes
+ * the usage in the same update that makes the run terminal and publishes the
+ * event after it, so the first read normally has it. The exception is a run
+ * whose terminal status another path wrote first: the adapter's usage lands a
+ * moment after that event.
+ */
+const RUN_USAGE_REREAD_DELAY_MS = 3_000;
+
+/**
+ * Alert when a finished or failed run used a model other than the one its agent
+ * is pinned to (`adapterConfig.model`). Never throws.
+ */
+async function checkRunModel(ctx: PluginContext, rt: DiscordRuntime, event: PluginEvent): Promise<void> {
+  const payload = event.payload as AgentRunNotificationPayload;
+  const runId = (typeof payload.runId === "string" && payload.runId) || event.entityId;
+  const agentId = (typeof payload.agentId === "string" && payload.agentId) || event.actorId;
+  if (!runId || !agentId || !event.companyId) return;
+  // notify() dedups on the bare event id; this check is a second consumer of the same event.
+  if (isDuplicate(event.eventId ? `model-check:${event.eventId}` : undefined)) return;
+
+  let agent: Agent | null;
+  let mismatch: ModelMismatch | null;
+  try {
+    agent = await ctx.agents.get(agentId, event.companyId);
+    const pinned = agent?.adapterConfig?.model;
+    if (!agent || typeof pinned !== "string" || !pinned.trim()) return;
+    let usage = await fetchRunUsage(rt.baseUrl, runId, rt.paperclipBoardApiKey);
+    if (!usage || !("model" in usage)) {
+      await delay(RUN_USAGE_REREAD_DELAY_MS);
+      usage = await fetchRunUsage(rt.baseUrl, runId, rt.paperclipBoardApiKey);
+    }
+    mismatch = findModelMismatch(pinned, usage);
+  } catch (error) {
+    ctx.logger.warn("Could not check which model a run used", {
+      runId,
+      agentId,
+      errorMessage: error instanceof Error ? error.message : String(error),
+    });
+    return;
+  }
+  if (!mismatch) return;
+
+  const enriched = await enrichRunPayload(ctx, { ...event, payload: { ...payload, agentName: agent.name } });
+  const base = rt.linkBaseUrl || rt.baseUrl;
+  const runUrl = `${base}/agents/${encodeURIComponent(agent.urlKey || agent.id)}/runs/${encodeURIComponent(runId)}`;
+  const issueIdentifier = typeof enriched.issueIdentifier === "string" ? enriched.issueIdentifier : null;
+  ctx.logger.warn(`${agent.name} ran on ${mismatch.actual} instead of its pinned model ${mismatch.pinned}`, {
+    agentId,
+    runId,
+    issueIdentifier,
+    pinnedModel: mismatch.pinned,
+    actualModel: mismatch.actual,
+  });
+
+  const channelId = await resolveChannel(ctx, event.companyId, rt.errorsChannelId ?? rt.defaultChannelId);
+  if (!channelId) return;
+  await postEmbed(
+    ctx,
+    rt.token,
+    channelId,
+    formatModelMismatch({
+      agentName: agent.name,
+      pinnedModel: mismatch.pinned,
+      actualModel: mismatch.actual,
+      runUrl,
+      issueIdentifier,
+      issueTitle: typeof enriched.issueTitle === "string" ? enriched.issueTitle : null,
+      issueUrl: issueIdentifier ? `${base}/issues/${encodeURIComponent(issueIdentifier)}` : null,
+      occurredAt: event.occurredAt,
+    }),
+  );
 }
 
 function buildEscalationEmbed(payload: EscalationCreatedPayload): {
@@ -2660,6 +2739,14 @@ const plugin = definePlugin({
       const payload = await enrichRunPayload(ctx, event);
       await notify(ctx, rt, { ...event, payload }, formatAgentRunFinished, rt.bdPipelineChannelId ?? undefined);
     });
+
+    for (const eventType of ["agent.run.finished", "agent.run.failed"] as const) {
+      ctx.events.on(eventType, async (event: PluginEvent) => {
+        const rt = await ensureRuntime(ctx, event.companyId);
+        if (!rt || rt.config.alertOnModelMismatch === false) return;
+        await checkRunModel(ctx, rt, event);
+      });
+    }
 
     // ===================================================================
     // Phase 1: Escalation - human-in-the-loop support

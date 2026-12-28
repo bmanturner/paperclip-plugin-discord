@@ -32,6 +32,7 @@ export const DEFAULT_CONFIG = {
   notifyOnApprovalCreated: true,
   notifyOnAgentError: true,
   notifyOnAgentRun: true,
+  alertOnModelMismatch: true,
   enableIntelligence: false,
   intelligenceChannelIds: [] as string[],
   escalationChannelId: "",
