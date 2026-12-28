@@ -40,6 +40,7 @@ const DISCLOSURE = "-# Apron Card is an AI assistant for the Flippd team. People
 const PRIVATE_ORIGIN = "plugin:paperclip-plugin-discord:forum-intake-private";
 const INTAKE_ORIGIN = "plugin:paperclip-plugin-discord:forum-intake";
 const TRIAGE_ORIGIN = "plugin:paperclip-plugin-discord:forum-triage";
+const UNTRUSTED_LABEL = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 /** U+200B, U+202E, U+2066..U+2069, U+FEFF. */
 const INVISIBLES = ["\u200B", "\u202E", "\u2066", "\u2067", "\u2068", "\u2069", "\uFEFF"];
 const INVISIBLE_RE = /[\u200B\u202E\u2066-\u2069\uFEFF]/;
@@ -449,7 +450,7 @@ type Host = ReturnType<typeof buildHost>;
 function makeIntake(
   host: Host,
   config: Json = {},
-  opts: { killSwitch?: KillSwitch; now?: () => number; guildId?: string | null } = {},
+  opts: { killSwitch?: KillSwitch; now?: () => number; guildId?: string | null; untrustedLabel?: string | null } = {},
 ) {
   const { settings, errors } = parseIntakeSettings({
     intakeForums: [
@@ -470,12 +471,13 @@ function makeIntake(
     issuePrefix: "FOG",
     internalHosts: ["paperclip.example.com"],
     guildId: opts.guildId === undefined ? GUILD : opts.guildId,
+    untrustedInputLabel: async () => (opts.untrustedLabel === undefined ? UNTRUSTED_LABEL : opts.untrustedLabel),
     now: opts.now ?? (() => Date.now()),
     sleep: async () => {},
   });
 }
 
-function setup(config: Json = {}, opts: { killSwitch?: KillSwitch; now?: () => number } = {}) {
+function setup(config: Json = {}, opts: { killSwitch?: KillSwitch; now?: () => number; untrustedLabel?: string | null } = {}) {
   const host = buildHost();
   const intake = makeIntake(host, config, opts);
   return { ...host, host, intake };
@@ -2019,6 +2021,31 @@ describe("sensitive content", () => {
     await post(rig);
     await rig.intake.handleThreadUpdate({ id: THREAD, guild_id: GUILD, parent_id: BUG_FORUM, name: "  Settings\u200b   crash " });
     expect(rig.issues[0]!.title).toBe("Community bug report: Settings crash");
+  });
+
+  it("labels the intake and triage tasks untrusted-input, so agents treat the Discord text as data", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig);
+    await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "Settings crash on open", details: { steps: "open settings" } });
+    expect(rig.issues.map((i) => [i.originKind, i.labelIds])).toEqual([
+      [INTAKE_ORIGIN, [UNTRUSTED_LABEL]],
+      [TRIAGE_ORIGIN, [UNTRUSTED_LABEL]],
+    ]);
+  });
+
+  it("labels the private-route stub untrusted-input", async () => {
+    const rig = setup(modeConfig("live"));
+    await post(rig, THREAD, { title: "app is broken", content: "honestly I want to die, nothing works" });
+    expect(rig.issues).toHaveLength(1);
+    expect(rig.issues[0]).toMatchObject({ originKind: PRIVATE_ORIGIN, labelIds: [UNTRUSTED_LABEL] });
+  });
+
+  it("still files the intake and triage tasks, unlabelled, when the label can't be resolved", async () => {
+    const rig = setup(modeConfig("live"), { untrustedLabel: null });
+    await post(rig);
+    await rig.intake.fileTriage({ agentId: LIAISON, task: "FOG-1", summary: "Settings crash on open", details: { steps: "open settings" } });
+    expect(rig.issues.map((i) => i.originKind)).toEqual([INTAKE_ORIGIN, TRIAGE_ORIGIN]);
+    for (const issue of rig.issues) expect(issue).not.toHaveProperty("labelIds");
   });
 
   it("keeps the thread-name title when the triage task is filed", async () => {

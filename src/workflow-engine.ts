@@ -2,6 +2,7 @@ import type { PluginContext } from "@paperclipai/plugin-sdk";
 import { postEmbedWithId } from "./discord-api.js";
 import { COLORS } from "./constants.js";
 import { paperclipFetch } from "./paperclip-fetch.js";
+import { resolveUntrustedInputLabelId, untrustedLabelIds } from "./untrusted-label.js";
 import { ISSUE_REF } from "./id-formats.js";
 
 // ---------------------------------------------------------------------------
@@ -249,6 +250,8 @@ async function execCreateIssue(
   if (step.projectId) payload.projectId = interpolate(step.projectId, wfCtx);
   if (step.parentId) payload.parentId = interpolate(step.parentId, wfCtx);
   if (step.assigneeAgentId) payload.assigneeAgentId = interpolate(step.assigneeAgentId, wfCtx);
+  // Workflows run from Discord commands, and the title and description can carry the caller's arguments.
+  Object.assign(payload, untrustedLabelIds(await resolveUntrustedInputLabelId(ctx, companyId, baseUrl, apiKey)));
 
   try {
     const resp = await paperclipFetch(`${baseUrl}/api/companies/${companyId}/issues`, {

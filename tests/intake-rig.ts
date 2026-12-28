@@ -16,6 +16,7 @@ export const BUG_FORUM = "200000000000000001";
 export const STAFF = "600000000000000001";
 export const REPORTER = { id: "300000000000000001", username: "casey", global_name: "Casey" };
 export const INTAKE_ORIGIN = "plugin:paperclip-plugin-discord:forum-intake";
+export const UNTRUSTED_LABEL = "bf658b12-8b0d-4a98-976c-6c312e7bda6b";
 
 type Json = Record<string, any>;
 
@@ -224,6 +225,7 @@ export function makeIntake(ctx: PluginContext, config: Json = {}, now: () => num
     issuePrefix: "FOG",
     internalHosts: ["paperclip.example.com"],
     guildId: GUILD,
+    untrustedInputLabel: async () => UNTRUSTED_LABEL,
     now,
     sleep: async () => {},
   });
