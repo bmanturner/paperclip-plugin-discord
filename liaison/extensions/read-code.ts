@@ -2,10 +2,12 @@
 // Flippd works before it tells anyone. They read Flippd's committed code at one ref (origin/main
 // of the local clone by default) through git, never the working tree, so untracked and edited
 // files on disk are out of reach. The model passes a search pattern or a path inside the repo,
-// never a repo, ref, or absolute path. Files that hold settings or keys (.env files, .npmrc,
-// key and certificate files, Firebase configs) are off limits even though some are committed:
-// search skips them, read refuses them, and folder listings leave them out.
-import { execFile } from "node:child_process";
+// never a repo, ref, or absolute path. Only source code is readable: files with a code
+// extension (CODE_EXTENSIONS) outside any dot-folder. The repo also commits settings and key
+// files (.env.production, .npmrc, google-services.json) and production data dumps (.jsonl,
+// .json under scripts/ and .planning/), so everything else is off limits: search never looks
+// in it, read refuses it, and folder listings leave it out.
+import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
@@ -25,24 +27,22 @@ export function codeSource(env: NodeJS.ProcessEnv = process.env): CodeSource {
 }
 
 export const MAX_MATCHES = 60;
+/** search_code stops counting, and stops git, at this many matches. */
+export const COUNT_LIMIT = 1000;
 export const MAX_READ_LINES = 300;
 const MAX_LINE_CHARS = 300;
+const TIMEOUT_MS = 15_000;
 
-const OFF_LIMITS = [
-	/^\.env(\..*)?$/i,
-	/^\.npmrc$/i,
-	/^\.netrc$/i,
-	/\.(pem|key|p8|p12|pfx|jks|keystore|mobileprovision|cer|crt)$/i,
-	/^id_(rsa|dsa|ecdsa|ed25519)/i,
-	/^google-services\.json$/i,
-	/^GoogleService-Info\.plist$/i,
-	/^credentials.*\.json$/i,
-	/^service-account.*\.json$/i,
-];
+const CODE_EXTENSIONS = ["ts", "tsx", "js", "jsx", "mjs", "cjs", "css", "scss", "md", "mdx", "swift", "kt", "html", "yml", "yaml", "toml"];
 
-/** Whether a repo path is a file that holds settings or keys, judged by any of its path parts. */
-export function isOffLimits(path: string): boolean {
-	return path.split("/").some((part) => OFF_LIMITS.some((re) => re.test(part)));
+function inDotFolder(path: string): boolean {
+	return path.split("/").some((part) => part.startsWith("."));
+}
+
+/** Whether a repo path is a source-code file Apron Card may read. */
+export function isReadable(path: string): boolean {
+	const ext = /\.([^./]+)$/.exec(path)?.[1]?.toLowerCase();
+	return ext !== undefined && CODE_EXTENSIONS.includes(ext) && !inDotFolder(path);
 }
 
 /** The model's path as a clean repo-relative path ("" for the root); a string says why it was refused. */
@@ -55,7 +55,7 @@ export function repoPath(input: string): string | { refused: string } {
 	const parts = trimmed.split("/").filter((part) => part !== "" && part !== ".");
 	if (parts.includes("..")) return { refused: "Paths can't leave the Flippd repo." };
 	const path = parts.join("/");
-	if (isOffLimits(path)) return { refused: `${path} holds settings or keys and is off limits.` };
+	if (inDotFolder(path)) return { refused: `${path} is a settings file or folder, and off limits.` };
 	return path;
 }
 
@@ -74,17 +74,10 @@ function git(source: CodeSource, args: string[]): Promise<GitResult> {
 	execFile(
 		"git",
 		["-C", source.repo, "-c", "core.quotePath=false", ...args],
-		// Pathspecs are literal, so a path like ":(exclude)x" or "*" is just a name.
-		{ env: { ...process.env, GIT_LITERAL_PATHSPECS: "1" }, timeout: 15_000, maxBuffer: 8 * 1024 * 1024 },
+		{ timeout: TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
 		(error, stdout, stderr) => {
 			if (error && typeof error.code !== "number") {
-				const why =
-					error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
-						? "too much came back: narrow it with path or a longer pattern"
-						: error.killed
-							? "it took too long"
-							: error.message;
-				reject(new Error(`Could not read the Flippd code (${why}).`));
+				reject(new Error(`Could not read the Flippd code (${error.killed ? "it took too long" : error.message}).`));
 				return;
 			}
 			resolve({ code: error ? Number(error.code) : 0, stdout, stderr });
@@ -108,30 +101,101 @@ export interface SearchParams {
 	ignoreCase?: boolean;
 }
 
-/** Matching lines as "path:line: text", off-limits files left out, capped at MAX_MATCHES. */
+/**
+ * Pathspecs that keep git grep to code files under scope, so it never opens data dumps or
+ * settings: an exact code file as a literal, else one glob per code extension under the folder.
+ */
+function codePathspecs(scope: string): string[] {
+	if (isReadable(scope)) return [`:(literal)${scope}`];
+	const base = scope ? `${scope.replace(/[*?[\]\\]/g, "\\$&")}/**/` : "**/";
+	return [
+		...CODE_EXTENSIONS.map((ext) => `:(glob)${base}*.${ext}`),
+		":(exclude,glob)**/.*",
+		":(exclude,glob)**/.*/**",
+	];
+}
+
+interface GrepResult {
+	/** Readable matches, "path:line:text", at most MAX_MATCHES. */
+	matches: string[];
+	total: number;
+	/** git was stopped at COUNT_LIMIT matches. */
+	capped: boolean;
+	timedOut: boolean;
+	code: number | null;
+	stderr: string;
+}
+
+/** Streams git grep's output and stops git once COUNT_LIMIT matches are counted, so no output is buffered whole. */
+function grep(source: CodeSource, args: string[]): Promise<GrepResult> {
+	const { promise, resolve, reject } = Promise.withResolvers<GrepResult>();
+	const child = spawn("git", ["-C", source.repo, "-c", "core.quotePath=false", ...args], {
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const prefix = `${source.ref}:`;
+	const result: GrepResult = { matches: [], total: 0, capped: false, timedOut: false, code: null, stderr: "" };
+	let partial = "";
+	const timer = setTimeout(() => {
+		result.timedOut = true;
+		child.kill();
+	}, TIMEOUT_MS);
+	const take = (line: string) => {
+		if (result.capped || !line.startsWith(prefix)) return;
+		const hit = line.slice(prefix.length);
+		// Defense in depth: the pathspecs already keep git to readable files.
+		if (!isReadable(hit.slice(0, hit.search(/:\d+:/)))) return;
+		result.total++;
+		if (result.matches.length < MAX_MATCHES) result.matches.push(hit);
+		if (result.total >= COUNT_LIMIT) {
+			result.capped = true;
+			child.kill();
+		}
+	};
+	child.stdout.setEncoding("utf8");
+	child.stdout.on("data", (chunk: string) => {
+		const lines = (partial + chunk).split("\n");
+		partial = lines.pop() ?? "";
+		for (const line of lines) take(line);
+	});
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk: string) => {
+		if (result.stderr.length < 2000) result.stderr += chunk;
+	});
+	child.on("error", (error) => {
+		clearTimeout(timer);
+		reject(new Error(`Could not read the Flippd code (${error.message}).`));
+	});
+	child.on("close", (code) => {
+		clearTimeout(timer);
+		take(partial);
+		result.code = code;
+		resolve(result);
+	});
+	return promise;
+}
+
+/** Matching lines as "path:line: text" from code files only, capped at MAX_MATCHES. */
 export async function searchCode(source: CodeSource, params: SearchParams): Promise<string> {
 	const scope = repoPath(params.path ?? "");
 	if (typeof scope !== "string") throw new Error(scope.refused);
 	const header = await asOf(source);
 	const args = ["grep", "-n", "-I", "--full-name", params.regex ? "-E" : "-F"];
 	if (params.ignoreCase) args.push("-i");
-	args.push("-e", params.pattern, source.ref, "--");
-	if (scope) args.push(scope);
-	const res = await git(source, args);
-	if (res.code === 1) return `${header}\nNo matches for "${params.pattern}"${scope ? ` in ${scope}` : ""}.`;
-	if (res.code !== 0) throw new Error(`The search failed: ${res.stderr.trim().split("\n")[0] || `git exited ${res.code}`}.`);
-	const prefix = `${source.ref}:`;
-	const matches = res.stdout
-		.split("\n")
-		.filter((line) => line.startsWith(prefix))
-		.map((line) => line.slice(prefix.length))
-		.filter((line) => !isOffLimits(line.slice(0, line.search(/:\d+:/))));
-	if (matches.length === 0) return `${header}\nNo matches for "${params.pattern}"${scope ? ` in ${scope}` : ""}.`;
-	const shown = matches.slice(0, MAX_MATCHES).map((line) => clip(line.replace(/^(.*?:\d+):/, "$1: ")));
-	const more =
-		matches.length > MAX_MATCHES
-			? `\nShowing the first ${MAX_MATCHES} of ${matches.length} matches. Narrow it with path or a longer pattern.`
-			: "";
+	args.push("-e", params.pattern, source.ref, "--", ...codePathspecs(scope));
+	const res = await grep(source, args);
+	if (res.timedOut && res.total === 0) throw new Error("The search took too long. Narrow it with path or a longer pattern.");
+	if (!res.capped && !res.timedOut && res.code !== 0 && res.code !== 1) {
+		throw new Error(`The search failed: ${res.stderr.trim().split("\n")[0] || `git exited ${res.code}`}.`);
+	}
+	if (res.total === 0) return `${header}\nNo matches for "${params.pattern}" in code${scope ? ` under ${scope}` : ""}.`;
+	const shown = res.matches.map((line) => clip(line.replace(/^(.*?:\d+):/, "$1: ")));
+	const more = res.capped
+		? `\nShowing the first ${MAX_MATCHES} of more than ${COUNT_LIMIT} matches. Narrow it with path or a longer pattern.`
+		: res.timedOut
+			? `\nThe search stopped after ${TIMEOUT_MS / 1000} seconds; these are the first ${res.matches.length} of ${res.total} found by then. Narrow it with path.`
+			: res.total > MAX_MATCHES
+				? `\nShowing the first ${MAX_MATCHES} of ${res.total} matches. Narrow it with path or a longer pattern.`
+				: "";
 	return `${header}\n${shown.join("\n")}${more}`;
 }
 
@@ -153,15 +217,17 @@ export async function readCode(source: CodeSource, params: ReadParams): Promise<
 		const entries = listing.stdout
 			.split("\n")
 			.filter(Boolean)
-			.map((line) => {
+			.flatMap((line) => {
 				const [meta, name] = line.split("\t");
-				return meta.split(" ")[1] === "tree" ? `${name}/` : name;
-			})
-			.filter((name) => !isOffLimits(name.replace(/\/$/, "")));
-		return `${header}\n${path || "Repo root"}:\n${entries.join("\n")}`;
+				if (meta.split(" ")[1] === "tree") return name.startsWith(".") ? [] : [`${name}/`];
+				return isReadable(name) ? [name] : [];
+			});
+		return `${header}\n${path || "Repo root"} (code files and folders only):\n${entries.join("\n")}`;
+	}
+	if (!isReadable(path)) {
+		throw new Error(`Only source code can be read: ${path} is a data, image or settings file, and off limits.`);
 	}
 	const blob = await git(source, ["cat-file", "blob", object]);
-	if (blob.stdout.slice(0, 8000).includes("\0")) return `${header}\n${path} is a binary file, not code.`;
 	const lines = blob.stdout.replace(/\n$/, "").split("\n");
 	const start = Math.min(Math.max(params.startLine ?? 1, 1), lines.length);
 	const end = Math.min(start + MAX_READ_LINES - 1, lines.length);
